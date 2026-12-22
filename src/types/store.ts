@@ -58,6 +58,7 @@ export interface Product {
   warehouseNumber?: string;
   aisleNumber?: string; // شماره لاین
   shelfNumber?: string; // شماره قفسه
+  imageUrl?: string; // تصویر کالا / غذا (URL یا Data URL)
   notes?: string;
   createdAt: string;
 }
@@ -103,6 +104,7 @@ export interface Invoice {
   taxPercent: number;
   taxAmount: number;
   serviceFee?: number;
+  hourlyFee?: number;
   packagingFee?: number;
   deliveryFee?: number;
   totalAmount: number;
@@ -118,6 +120,9 @@ export interface Invoice {
   screenMode?: SalesScreenMode;
   orderType?: RestaurantOrderType;
   tableNumber?: number;
+  guestCount?: number;
+  waiterName?: string;
+  pickupNumber?: string;
   notes?: string;
   createdAt: string;
 }
@@ -195,10 +200,29 @@ export interface StoreSettings {
   // تنظیمات اختصاصی فروش رستورانی
   restaurantTableCount?: number;
   restaurantDefaultOrderType?: RestaurantOrderType;
+  restaurantServiceEnabled?: boolean;
+  restaurantServiceMode?: 'percent' | 'fixed' | 'per_guest';
   restaurantServicePercent?: number;
+  restaurantServiceFixedAmount?: number;
+  restaurantServiceApplyTo?: 'dine_in' | 'all';
   restaurantPackagingFee?: number;
   restaurantDeliveryFee?: number;
   restaurantPrintKitchenSlip?: boolean;
+  restaurantAutoRevisionSlip?: boolean;
+  restaurantKitchenNotePresets?: string[];
+  restaurantAutoExpandKitchenNotes?: boolean;
+  restaurantShowProductImages?: boolean;
+  // محاسبه ساعتی بعد از زمان ثابت
+  restaurantHourlyEnabled?: boolean;
+  restaurantBaseMinutes?: number;
+  restaurantHourlyRate?: number;
+  restaurantHourlyRoundMode?: 'per_minute' | 'half_hour' | 'full_hour';
+  // کالر آی‌دی و اعلام شماره سفارش تحویل
+  restaurantCallerIdEnabled?: boolean;
+  restaurantCallerIdAutoOpen?: boolean;
+  restaurantPickupCalloutEnabled?: boolean;
+  restaurantPickupPrefix?: string;
+  restaurantPickupStartNumber?: number;
   // تنظیمات اختصاصی فروش هایپرمارکتی
   hyperAutoFocusBarcode?: boolean;
   hyperDefaultWalkIn?: boolean;
@@ -256,8 +280,44 @@ export interface StoreSettings {
   // تنظیمات قالب‌های چاپی فاکتور
   printSettings?: InvoicePrintSettings;
 
+  // تنظیمات چاپگرها و تخصیص ایستگاه‌های چاپ (صندوق، کانتر، آشپزخانه، کافه)
+  printerSettings?: PrinterRoutingSettings;
+
   // تنظیمات ارسال لینک و پیام‌رسان‌ها
   sharingSettings?: InvoiceSharingSettings;
+}
+
+export type PrintConnectionType = 'network_lan' | 'usb' | 'bluetooth' | 'browser';
+
+export type PrintStationRole = 'cashier' | 'counter' | 'kitchen' | 'cafe';
+
+export type PrinterPaperSize = 'roll_80mm' | 'roll_58mm' | 'a5' | 'a4';
+
+export interface PrinterDevice {
+  id: string;
+  name: string;
+  connectionType: PrintConnectionType;
+  ipAddress?: string;
+  port?: number;
+  paperSize: PrinterPaperSize;
+  copies: number;
+  isActive: boolean;
+  bridgeUrl?: string;
+  notes?: string;
+}
+
+export interface StationPrinterAssignment {
+  station: PrintStationRole;
+  printerId: string | null;
+  copies: number;
+  autoPrint: boolean;
+  showPrices?: boolean;
+  categories?: string[];
+}
+
+export interface PrinterRoutingSettings {
+  printers: PrinterDevice[];
+  assignments: StationPrinterAssignment[];
 }
 
 export type InvoicePrintTemplate = 'roll_80mm' | 'a5' | 'a4';
@@ -511,6 +571,7 @@ export interface StoreState {
 export type ViewTab =
   | 'dashboard'
   | 'sales'
+  | 'offline_pos'
   | 'purchases'
   | 'inventory'
   | 'treasury'

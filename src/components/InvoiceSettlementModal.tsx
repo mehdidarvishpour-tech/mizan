@@ -35,6 +35,10 @@ export interface PendingInvoiceDraft {
   discount: number;
   taxPercent: number;
   taxAmount: number;
+  serviceFee?: number;
+  hourlyFee?: number;
+  packagingFee?: number;
+  deliveryFee?: number;
   totalAmount: number;
   initialSettlementMode: 'full' | 'partial' | 'credit';
   initialPaymentMethod: PaymentMethod;
@@ -120,6 +124,10 @@ export const InvoiceSettlementModal: React.FC<InvoiceSettlementModalProps> = ({
       subtotal: draft.subtotal,
       discount: draft.discount,
       taxAmount: draft.taxAmount,
+      serviceFee: draft.serviceFee,
+      hourlyFee: draft.hourlyFee,
+      packagingFee: draft.packagingFee,
+      deliveryFee: draft.deliveryFee,
       settlementLines: isCreditMode ? [] : lines,
       financialAccounts: state.financialAccounts,
     });

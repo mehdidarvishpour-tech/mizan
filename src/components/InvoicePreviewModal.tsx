@@ -31,10 +31,18 @@ import {
   buildMessengerActionLink,
   copyTextSafely,
   PRINT_TEMPLATE_META,
-  printInvoiceWithTemplate,
   resolvePrintSettings,
   resolveSharingSettings,
 } from '../utils/printAndShare';
+import {
+  dispatchPrintJob,
+  formatPrinterEndpoint,
+  getPrinterForStation,
+  getStationAssignment,
+  paperSizeToPrintTemplate,
+  PRINTER_PAPER_META,
+  resolvePrinterSettings,
+} from '../utils/printers';
 import { Modal } from './Modal';
 import { PrintableInvoiceSheet } from './PrintableInvoiceSheet';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
@@ -64,10 +72,24 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
 }) => {
   const { state, notify } = useStore();
   const printSettings = useMemo(() => resolvePrintSettings(state.settings), [state.settings]);
+  const printerSettings = useMemo(() => resolvePrinterSettings(state.settings), [state.settings]);
+  const cashierAssignment = useMemo(
+    () => getStationAssignment(state.settings, 'cashier'),
+    [state.settings]
+  );
+  const defaultCashierPrinter = useMemo(
+    () => getPrinterForStation(state.settings, 'cashier'),
+    [state.settings]
+  );
   const sharingSettings = useMemo(() => resolveSharingSettings(state.settings), [state.settings]);
 
+  const [selectedPrinterId, setSelectedPrinterId] = useState<string>(
+    defaultCashierPrinter?.id ?? ''
+  );
   const [selectedTemplate, setSelectedTemplate] = useState<InvoicePrintTemplate>(
-    printSettings.defaultTemplate
+    defaultCashierPrinter
+      ? paperSizeToPrintTemplate(defaultCashierPrinter.paperSize)
+      : printSettings.defaultTemplate
   );
   const [actionMode, setActionMode] = useState<InvoiceActionMode>(
     sharedView ? 'print_only' : printSettings.defaultActionMode
@@ -76,6 +98,14 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
   const [customMessage, setCustomMessage] = useState('');
   const [copiedKey, setCopiedKey] = useState<'link' | 'message' | MessengerChannelId | null>(null);
   const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
+
+  const activePrinter = useMemo(
+    () =>
+      selectedPrinterId
+        ? printerSettings.printers.find((p) => p.id === selectedPrinterId) ?? null
+        : null,
+    [selectedPrinterId, printerSettings.printers]
+  );
 
   const contact = useMemo(
     () => (invoice ? state.contacts.find((c) => c.id === invoice.contactId) : undefined),
@@ -100,7 +130,12 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
 
   useEffect(() => {
     if (!invoice) return;
-    setSelectedTemplate(printSettings.defaultTemplate);
+    setSelectedPrinterId(defaultCashierPrinter?.id ?? '');
+    setSelectedTemplate(
+      defaultCashierPrinter
+        ? paperSizeToPrintTemplate(defaultCashierPrinter.paperSize)
+        : printSettings.defaultTemplate
+    );
     if (sharedView || !sharingSettings.enabled) {
       setActionMode('print_only');
     } else {
@@ -121,6 +156,7 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
     invoice,
     contact,
     linkedVoucher,
+    defaultCashierPrinter,
     printSettings.defaultTemplate,
     printSettings.defaultActionMode,
     sharingSettings.enabled,
@@ -199,15 +235,40 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
     }
   };
 
-  const handlePrintNow = () => {
-    printInvoiceWithTemplate(selectedTemplate, printSettings.rollWidthMm);
+  const handlePrintNow = async () => {
+    const fallbackPaper =
+      selectedTemplate === 'roll_80mm'
+        ? printSettings.rollWidthMm <= 60
+          ? 'roll_58mm'
+          : 'roll_80mm'
+        : selectedTemplate;
+    const res = await dispatchPrintJob({
+      elementId: 'printable-invoice',
+      printer: activePrinter,
+      fallbackPaperSize: fallbackPaper,
+      station: 'cashier',
+      copies: cashierAssignment.copies,
+      title: `فاکتور ${invoice.invoiceNumber}`,
+      payload: {
+        invoiceId: invoice.id,
+        invoiceNumber: invoice.invoiceNumber,
+        template: selectedTemplate,
+      },
+    });
+    notify(
+      res.message,
+      res.status === 'bridge_sent'
+        ? 'success'
+        : res.status === 'bridge_failed_fallback'
+          ? 'error'
+          : 'info'
+    );
   };
 
   const handlePrintAndSend = async () => {
     await copyTextSafely(customMessage);
     markCopied('message');
-    notify('متن و لینک فاکتور کپی شد و پنجره چاپ باز می‌شود.', 'info');
-    printInvoiceWithTemplate(selectedTemplate, printSettings.rollWidthMm);
+    await handlePrintNow();
   };
 
   const canShare = sharingSettings.enabled && !sharedView;
@@ -250,6 +311,35 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
             <span className="text-[11px] text-slate-500 hidden xl:inline tabular-nums">
               {PRINT_TEMPLATE_META[selectedTemplate].dimensions}
             </span>
+          </div>
+
+          {/* Cashier Printer Selector */}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-slate-600 inline-flex items-center gap-1.5">
+              <Printer className="w-3.5 h-3.5 text-teal-700" />
+              پرینتر:
+            </span>
+            <select
+              value={selectedPrinterId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedPrinterId(nextId);
+                const found = printerSettings.printers.find((p) => p.id === nextId);
+                if (found) {
+                  setSelectedTemplate(paperSizeToPrintTemplate(found.paperSize));
+                }
+              }}
+              className="px-2.5 py-1.5 text-xs font-medium bg-white border border-slate-200 rounded-lg max-w-[230px]"
+            >
+              <option value="">پرینتر پیش‌فرض سیستم</option>
+              {printerSettings.printers
+                .filter((p) => p.isActive)
+                .map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} ({PRINTER_PAPER_META[p.paperSize].shortLabel} · {formatPrinterEndpoint(p)})
+                  </option>
+                ))}
+            </select>
           </div>
 
           {/* Action Mode Selector */}
@@ -513,7 +603,7 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={handlePrintNow}
+                  onClick={() => void handlePrintNow()}
                   className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
                 >
                   <Printer className="w-4 h-4" />
@@ -521,7 +611,7 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={handlePrintAndSend}
+                  onClick={() => void handlePrintAndSend()}
                   className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
                 >
                   <Printer className="w-4 h-4" />
@@ -531,11 +621,15 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
             ) : (
               <button
                 type="button"
-                onClick={handlePrintNow}
+                onClick={() => void handlePrintNow()}
                 className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
               >
                 <Printer className="w-4 h-4" />
-                <span>چاپ فاکتور ({PRINT_TEMPLATE_META[selectedTemplate].shortLabel})</span>
+                <span>
+                  {activePrinter
+                    ? `چاپ در ${activePrinter.name}`
+                    : `چاپ فاکتور (${PRINT_TEMPLATE_META[selectedTemplate].shortLabel})`}
+                </span>
               </button>
             )}
           </div>

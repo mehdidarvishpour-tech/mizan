@@ -79,6 +79,7 @@ export interface BuildInvoiceJournalParams {
   discount: number;
   taxAmount: number;
   serviceFee?: number;
+  hourlyFee?: number;
   packagingFee?: number;
   deliveryFee?: number;
   settlementLines: InvoiceSettlementLine[];
@@ -102,6 +103,7 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
     discount,
     taxAmount,
     serviceFee = 0,
+    hourlyFee = 0,
     packagingFee = 0,
     deliveryFee = 0,
     settlementLines,
@@ -113,6 +115,7 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
   const safeTax = Math.max(0, Math.round(taxAmount));
   const extras =
     Math.max(0, Math.round(serviceFee)) +
+    Math.max(0, Math.round(hourlyFee)) +
     Math.max(0, Math.round(packagingFee)) +
     Math.max(0, Math.round(deliveryFee));
   const totalAmount = safeSubtotal - safeDiscount + safeTax + extras;
@@ -302,6 +305,7 @@ export function buildVouchersForExistingInvoices(
       discount: inv.discount,
       taxAmount: inv.taxAmount,
       serviceFee: inv.serviceFee,
+      hourlyFee: inv.hourlyFee,
       packagingFee: inv.packagingFee,
       deliveryFee: inv.deliveryFee,
       settlementLines: settlements,

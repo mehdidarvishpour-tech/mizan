@@ -63,8 +63,12 @@ export interface CreateInvoiceInput {
   discount: number;
   taxPercent: number;
   serviceFee?: number;
+  hourlyFee?: number;
   packagingFee?: number;
   deliveryFee?: number;
+  guestCount?: number;
+  waiterName?: string;
+  pickupNumber?: string;
   paidAmount: number;
   cashReceived?: number;
   changeAmount?: number;
@@ -537,9 +541,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const afterDiscount = subtotal - discount;
       const taxAmount = Math.round((afterDiscount * input.taxPercent) / 100);
       const serviceFee = Math.max(0, Math.round(input.serviceFee ?? 0));
+      const hourlyFee = Math.max(0, Math.round(input.hourlyFee ?? 0));
       const packagingFee = Math.max(0, Math.round(input.packagingFee ?? 0));
       const deliveryFee = Math.max(0, Math.round(input.deliveryFee ?? 0));
-      const totalAmount = afterDiscount + taxAmount + serviceFee + packagingFee + deliveryFee;
+      const totalAmount =
+        afterDiscount + taxAmount + serviceFee + hourlyFee + packagingFee + deliveryFee;
 
       // Normalize settlement lines (supports both split multi-account and single-method calls)
       let normalizedSettlements: InvoiceSettlementLine[] = [];
@@ -604,6 +610,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         discount,
         taxAmount,
         serviceFee,
+        hourlyFee,
         packagingFee,
         deliveryFee,
         settlementLines: normalizedSettlements,
@@ -643,8 +650,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         taxPercent: input.taxPercent,
         taxAmount,
         serviceFee: serviceFee > 0 ? serviceFee : undefined,
+        hourlyFee: hourlyFee > 0 ? hourlyFee : undefined,
         packagingFee: packagingFee > 0 ? packagingFee : undefined,
         deliveryFee: deliveryFee > 0 ? deliveryFee : undefined,
+        guestCount: input.guestCount,
+        waiterName: input.waiterName?.trim() || undefined,
+        pickupNumber: input.pickupNumber?.trim() || undefined,
         totalAmount,
         paidAmount,
         cashReceived: input.cashReceived,

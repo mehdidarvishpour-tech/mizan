@@ -4,6 +4,7 @@ import {
   RotateCcw,
   Save,
   Upload,
+  X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type {
@@ -14,6 +15,7 @@ import type {
   MessengerChannelConfig,
   MessengerChannelId,
   PaymentMethod,
+  PrinterRoutingSettings,
   StoreSettings,
 } from '../types/store';
 import { toPersianDigits } from '../utils/format';
@@ -25,6 +27,9 @@ import {
   resolveSharingSettings,
 } from '../utils/printAndShare';
 import { PrintableInvoiceSheet } from './PrintableInvoiceSheet';
+import { PrinterSettingsSection } from './PrinterSettingsSection';
+import { resolvePrinterSettings } from '../utils/printers';
+import { DEFAULT_KITCHEN_NOTE_PRESETS } from '../utils/restaurant';
 
 type SettingsTab =
   | 'sales'
@@ -33,6 +38,7 @@ type SettingsTab =
   | 'tax'
   | 'pos_scale'
   | 'print_templates'
+  | 'printers'
   | 'messengers'
   | 'sms'
   | 'general';
@@ -44,6 +50,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'tax', label: 'تنظیمات مالیاتی' },
   { id: 'pos_scale', label: 'تنظیمات پوز و ترازو' },
   { id: 'print_templates', label: 'قالب‌های چاپی' },
+  { id: 'printers', label: 'پرینترها و ایستگاه‌های چاپ' },
   { id: 'messengers', label: 'ارسال لینک و پیام‌رسان‌ها' },
   { id: 'sms', label: 'تنظیمات پیامک' },
   { id: 'general', label: 'تنظیمات کلی' },
@@ -94,17 +101,23 @@ const ToggleRow: React.FC<ToggleRowProps> = ({ title, description, checked, onCh
 );
 
 export const SettingsView: React.FC = () => {
-  const { state, updateSettings, exportBackup, importBackup, resetSampleData } = useStore();
+  const { state, updateSettings, exportBackup, importBackup, resetSampleData, notify } = useStore();
   const [activeTab, setActiveTab] = useState<SettingsTab>('sales');
   const [draft, setDraft] = useState<StoreSettings>(() => ({
     ...state.settings,
     printSettings: resolvePrintSettings(state.settings),
+    printerSettings: resolvePrinterSettings(state.settings),
     sharingSettings: resolveSharingSettings(state.settings),
   }));
+  const [newKitchenPreset, setNewKitchenPreset] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const printDraft = resolvePrintSettings(draft);
+  const printerDraft: PrinterRoutingSettings = resolvePrinterSettings(draft);
   const sharingDraft = resolveSharingSettings(draft);
+  const availableCategories = Array.from(
+    new Set(state.products.map((p) => p.category?.trim()).filter(Boolean) as string[])
+  );
 
   const setField = <K extends keyof StoreSettings>(key: K, value: StoreSettings[K]) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
@@ -310,10 +323,12 @@ export const SettingsView: React.FC = () => {
                 )}
 
                 {(draft.salesScreenMode ?? 'simple') === 'restaurant' && (
-                  <>
+                  <div className="space-y-5">
                     <div className="text-xs font-bold text-slate-900">
                       تنظیمات اختصاصی مدل رستورانی
                     </div>
+
+                    {/* پایه: میزها، نوع سفارش، بسته‌بندی، پیک */}
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
@@ -354,24 +369,6 @@ export const SettingsView: React.FC = () => {
                       </div>
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                          درصد حق سرویس سالن
-                        </label>
-                        <input
-                          type="number"
-                          min={0}
-                          max={50}
-                          value={draft.restaurantServicePercent ?? 10}
-                          onChange={(e) =>
-                            setField(
-                              'restaurantServicePercent',
-                              Math.max(0, Math.min(50, Number(e.target.value) || 0))
-                            )
-                          }
-                          className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                           هزینه بسته‌بندی (تومان)
                         </label>
                         <input
@@ -387,8 +384,6 @@ export const SettingsView: React.FC = () => {
                           className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
                         />
                       </div>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-end">
                       <div>
                         <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                           هزینه پیک پیش‌فرض (تومان)
@@ -407,15 +402,296 @@ export const SettingsView: React.FC = () => {
                         />
                       </div>
                     </div>
-                    <div className="pt-2 border-t border-slate-200">
+
+                    {/* ۱. تنظیمات حق سرویس */}
+                    <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3">
+                      <ToggleRow
+                        title="محاسبه حق سرویس"
+                        description="اعمال خودکار حق سرویس به صورت درصدی، مبلغ ثابت یا به ازای هر نفر."
+                        checked={draft.restaurantServiceEnabled !== false}
+                        onChange={(v) => setField('restaurantServiceEnabled', v)}
+                      />
+                      {draft.restaurantServiceEnabled !== false && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              روش محاسبه حق سرویس
+                            </label>
+                            <select
+                              value={draft.restaurantServiceMode ?? 'percent'}
+                              onChange={(e) =>
+                                setField(
+                                  'restaurantServiceMode',
+                                  e.target.value as 'percent' | 'fixed' | 'per_guest'
+                                )
+                              }
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                            >
+                              <option value="percent">درصدی از مبلغ سفارش</option>
+                              <option value="fixed">مبلغ ثابت روی کل فاکتور</option>
+                              <option value="per_guest">مبلغ ثابت به ازای هر نفر</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              {(draft.restaurantServiceMode ?? 'percent') === 'percent'
+                                ? 'درصد حق سرویس (٪)'
+                                : (draft.restaurantServiceMode ?? 'percent') === 'per_guest'
+                                  ? 'مبلغ به ازای هر نفر (تومان)'
+                                  : 'مبلغ ثابت حق سرویس (تومان)'}
+                            </label>
+                            {(draft.restaurantServiceMode ?? 'percent') === 'percent' ? (
+                              <input
+                                type="number"
+                                min={0}
+                                max={50}
+                                value={draft.restaurantServicePercent ?? 10}
+                                onChange={(e) =>
+                                  setField(
+                                    'restaurantServicePercent',
+                                    Math.max(0, Math.min(50, Number(e.target.value) || 0))
+                                  )
+                                }
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                              />
+                            ) : (
+                              <input
+                                type="number"
+                                min={0}
+                                value={draft.restaurantServiceFixedAmount ?? 50000}
+                                onChange={(e) =>
+                                  setField(
+                                    'restaurantServiceFixedAmount',
+                                    Math.max(0, Number(e.target.value) || 0)
+                                  )
+                                }
+                                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                              />
+                            )}
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              مشمول کدام سفارش‌ها
+                            </label>
+                            <select
+                              value={draft.restaurantServiceApplyTo ?? 'dine_in'}
+                              onChange={(e) =>
+                                setField(
+                                  'restaurantServiceApplyTo',
+                                  e.target.value as 'dine_in' | 'all'
+                                )
+                              }
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                            >
+                              <option value="dine_in">فقط سرو در سالن</option>
+                              <option value="all">همه سفارش‌ها (سالن، بیرون‌بر و پیک)</option>
+                            </select>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* ۲. محاسبه ساعتی بعد از زمان ثابت */}
+                    <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3">
+                      <ToggleRow
+                        title="محاسبه ساعتی میز پس از زمان ثابت"
+                        description="مناسب کافه، اتاق بازی و سالن‌های VIP — پس از پایان زمان پایه، هزینه ساعت اضافه روی فاکتور محاسبه شود."
+                        checked={Boolean(draft.restaurantHourlyEnabled)}
+                        onChange={(v) => setField('restaurantHourlyEnabled', v)}
+                      />
+                      {draft.restaurantHourlyEnabled && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2">
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              مدت زمان پایه ثابت (دقیقه)
+                            </label>
+                            <input
+                              type="number"
+                              min={15}
+                              max={480}
+                              value={draft.restaurantBaseMinutes ?? 60}
+                              onChange={(e) =>
+                                setField(
+                                  'restaurantBaseMinutes',
+                                  Math.max(15, Math.min(480, Number(e.target.value) || 60))
+                                )
+                              }
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              نرخ هر ساعت اضافه (تومان)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              value={draft.restaurantHourlyRate ?? 120000}
+                              onChange={(e) =>
+                                setField(
+                                  'restaurantHourlyRate',
+                                  Math.max(0, Number(e.target.value) || 0)
+                                )
+                              }
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                              نحوه گرد کردن زمان اضافه
+                            </label>
+                            <select
+                              value={draft.restaurantHourlyRoundMode ?? 'half_hour'}
+                              onChange={(e) =>
+                                setField(
+                                  'restaurantHourlyRoundMode',
+                                  e.target.value as 'per_minute' | 'half_hour' | 'full_hour'
+                                )
+                              }
+                              className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                            >
+                              <option value="per_minute">دقیقه‌ای (محاسبه دقیق)</option>
+                              <option value="half_hour">رند به نیم‌ساعت</option>
+                              <option value="full_hour">رند به ساعت کامل</option>
+                            </select>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* ۳. توضیحات اضافه غذا برای آشپزخانه */}
+                    <div className="p-4 bg-white border border-slate-200 rounded-xl space-y-3">
+                      <div className="text-xs font-bold text-slate-900">
+                        برچسب‌های آماده توضیحات هر غذا برای آشپزخانه
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(draft.restaurantKitchenNotePresets ?? DEFAULT_KITCHEN_NOTE_PRESETS).map(
+                          (preset) => (
+                            <span
+                              key={preset}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium bg-slate-100 text-slate-800 border border-slate-200 rounded-md"
+                            >
+                              <span>{preset}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setField(
+                                    'restaurantKitchenNotePresets',
+                                    (
+                                      draft.restaurantKitchenNotePresets ??
+                                      DEFAULT_KITCHEN_NOTE_PRESETS
+                                    ).filter((p) => p !== preset)
+                                  )
+                                }
+                                className="text-slate-400 hover:text-red-700"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          )
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 max-w-md">
+                        <input
+                          type="text"
+                          value={newKitchenPreset}
+                          onChange={(e) => setNewKitchenPreset(e.target.value)}
+                          placeholder="مثلاً: بدون قارچ، کباب آبدار..."
+                          className="flex-1 px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const val = newKitchenPreset.trim();
+                            if (!val) return;
+                            const curr =
+                              draft.restaurantKitchenNotePresets ?? DEFAULT_KITCHEN_NOTE_PRESETS;
+                            if (!curr.includes(val)) {
+                              setField('restaurantKitchenNotePresets', [...curr, val]);
+                            }
+                            setNewKitchenPreset('');
+                          }}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg shrink-0"
+                        >
+                          افزودن برچسب
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* ۴. سایر امکانات رستوران: فیش آشپزخانه، اصلاحیه، عکس غذا، کالر آی‌دی، اعلام نوبت */}
+                    <div className="divide-y divide-slate-200/80 bg-white border border-slate-200 rounded-xl px-4">
                       <ToggleRow
                         title="صدور فیش آشپزخانه همراه با فاکتور"
                         description="درج توضیحات پخت و آماده‌سازی آیتم‌ها جهت ارسال به بخش آماده‌سازی."
                         checked={draft.restaurantPrintKitchenSlip !== false}
                         onChange={(v) => setField('restaurantPrintKitchenSlip', v)}
                       />
+                      <ToggleRow
+                        title="هشدار و ارسال خودکار فاکتور اصلاحی هنگام تغییر سفارش"
+                        description="پس از تغییر سفارش ارسال‌شده (افزودن، حذف، تغییر تعداد یا توضیح)، دکمه صدور فیش اصلاحی با شرح تغییرات برای آشپزخانه و کانتر فعال شود."
+                        checked={draft.restaurantAutoRevisionSlip !== false}
+                        onChange={(v) => setField('restaurantAutoRevisionSlip', v)}
+                      />
+                      <ToggleRow
+                        title="نمایش باز توضیحات و برچسب‌های آشپزخانه روی هر ردیف"
+                        description="تنظیمات و برچسب‌های آماده هر غذا بدون نیاز به کلیک اضافه نمایش داده شوند."
+                        checked={Boolean(draft.restaurantAutoExpandKitchenNotes)}
+                        onChange={(v) => setField('restaurantAutoExpandKitchenNotes', v)}
+                      />
+                      <ToggleRow
+                        title="نمایش عکس غذا روی کارت‌های منوی رستورانی"
+                        description="تصاویر ثبت‌شده برای هر کالا در منوی لمسی سفارش‌گیری نمایش داده شوند."
+                        checked={draft.restaurantShowProductImages !== false}
+                        onChange={(v) => setField('restaurantShowProductImages', v)}
+                      />
+                      <ToggleRow
+                        title="فعال‌سازی کالر آی‌دی (شناسایی تماس ورودی)"
+                        description="نمایش پنل تشخیص شماره تماس، سوابق مشتری و ثبت سریع سفارش پیک یا بیرون‌بر."
+                        checked={draft.restaurantCallerIdEnabled !== false}
+                        onChange={(v) => setField('restaurantCallerIdEnabled', v)}
+                      />
+                      <ToggleRow
+                        title="فعال‌سازی اعلام شماره سفارش تحویل"
+                        description="شماره‌گذاری نوبت تحویل بیرون‌بر و پیک همراه با تابلوی اعلام صوتی و نمایشگر سالن."
+                        checked={draft.restaurantPickupCalloutEnabled !== false}
+                        onChange={(v) => setField('restaurantPickupCalloutEnabled', v)}
+                      />
                     </div>
-                  </>
+
+                    {draft.restaurantPickupCalloutEnabled !== false && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            پیشوند شماره سفارش تحویل (اختیاری)
+                          </label>
+                          <input
+                            type="text"
+                            value={draft.restaurantPickupPrefix ?? ''}
+                            onChange={(e) => setField('restaurantPickupPrefix', e.target.value)}
+                            placeholder="مثلاً: A-"
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            شماره شروع نوبت روزانه تحویل
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            value={draft.restaurantPickupStartNumber ?? 101}
+                            onChange={(e) =>
+                              setField(
+                                'restaurantPickupStartNumber',
+                                Math.max(1, Number(e.target.value) || 101)
+                              )
+                            }
+                            className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg tabular-nums"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 {(draft.salesScreenMode ?? 'simple') === 'hypermarket' && (
@@ -1210,6 +1486,29 @@ export const SettingsView: React.FC = () => {
                   </div>
                 </div>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* 6.5. پرینترها و ایستگاه‌های چاپ (صندوق، کانتر، آشپزخانه، کافه) */}
+        {activeTab === 'printers' && (
+          <div>
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h2 className="text-sm font-bold text-slate-900">
+                پرینترها و تخصیص ایستگاه‌های چاپ
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                تعریف پرینترهای مختلف و تعیین پرینتر اختصاصی برای صندوق، کانتر، آشپزخانه و کافه / بار.
+              </p>
+            </div>
+            <div className="p-6">
+              <PrinterSettingsSection
+                value={printerDraft}
+                onChange={(next) => setField('printerSettings', next)}
+                availableCategories={availableCategories}
+                storeName={draft.storeName || state.settings.storeName}
+                notify={notify}
+              />
             </div>
           </div>
         )}

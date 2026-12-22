@@ -872,7 +872,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             ? 'مدل پیش‌فرض در «اطلاعات اولیه / تنظیمات نرم‌افزار / تنظیمات فروش» قابل تغییر است.'
             : 'با ثبت فاکتور خرید، موجودی انبار افزایش یافته و آخرین قیمت خرید کالا بروزرسانی می‌شود.'
         }
-        size="xl"
+        size={isSale && (activeMode === 'restaurant' || activeMode === 'hypermarket') ? '2xl' : 'xl'}
       >
         {isSale && (
           <div className="mb-4 flex items-center justify-between gap-3 flex-wrap pb-3 border-b border-slate-200">

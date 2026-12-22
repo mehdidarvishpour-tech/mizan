@@ -51,7 +51,11 @@
     visibility: hidden;
   }
   #printable-invoice,
-  #printable-invoice * {
+  #printable-invoice *,
+  #printable-kitchen-slip,
+  #printable-kitchen-slip *,
+  #printable-test-slip,
+  #printable-test-slip * {
     visibility: visible;
   }
   [role="dialog"],
@@ -71,7 +75,9 @@
     box-shadow: none !important;
     background: transparent !important;
   }
-  #printable-invoice {
+  #printable-invoice,
+  #printable-kitchen-slip,
+  #printable-test-slip {
     position: absolute;
     top: 0;
     left: 0;

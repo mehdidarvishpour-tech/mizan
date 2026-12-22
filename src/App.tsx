@@ -19,6 +19,7 @@ import {
   Settings,
   ShieldCheck,
   ShoppingCart,
+  Smartphone,
   Upload,
   Users,
   Warehouse as WarehouseIcon,
@@ -26,7 +27,8 @@ import {
 } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import type { Invoice, TransactionType, ViewTab } from './types/store';
-import { formatJalaliDate, todayISODate } from './utils/format';
+import { formatJalaliDate, todayISODate, toPersianDigits } from './utils/format';
+import { getPendingOfflineCount, OFFLINE_QUEUE_EVENT } from './utils/offlineSales';
 import { DashboardView } from './components/DashboardView';
 import { InvoicesView } from './components/InvoicesView';
 import { InventoryView } from './components/InventoryView';
@@ -41,6 +43,8 @@ import { MasterDataOverviewView } from './components/MasterDataOverviewView';
 import { UsersView } from './components/UsersView';
 import { JournalVouchersView } from './components/JournalVouchersView';
 import { InvoicePreviewModal } from './components/InvoicePreviewModal';
+import { OfflineSalesView } from './components/OfflineSalesView';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
 
 interface NavItem {
   id: ViewTab;
@@ -51,6 +55,7 @@ interface NavItem {
 const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'پیشخوان', icon: LayoutDashboard },
   { id: 'sales', label: 'فاکتور فروش', icon: ReceiptText },
+  { id: 'offline_pos', label: 'فروش آفلاین موبایل', icon: Smartphone },
   { id: 'purchases', label: 'فاکتور خرید', icon: ShoppingCart },
 ];
 
@@ -78,6 +83,7 @@ const FINANCE_IDS = new Set<ViewTab>(['treasury', 'journal_vouchers', 'checks'])
 const PAGE_TITLES: Record<ViewTab, string> = {
   dashboard: 'پیشخوان مدیریت فروشگاه',
   sales: 'فروش و صدور فاکتور',
+  offline_pos: 'فروش آفلاین با موبایل و انتقال به سیستم اصلی',
   purchases: 'خرید کالا و فاکتور تأمین‌کنندگان',
   treasury: 'خزانه‌داری، دریافت و پرداخت',
   journal_vouchers: 'دفتر اسناد حسابداری (صدور خودکار)',
@@ -113,8 +119,22 @@ const StoreWorkspace: React.FC = () => {
   const [triggerCheckCreate, setTriggerCheckCreate] = useState(false);
   const [prefillTx, setPrefillTx] = useState<PrefillTransactionRequest | null>(null);
   const [sharedInvoice, setSharedInvoice] = useState<Invoice | null>(null);
+  const [pendingOfflineCount, setPendingOfflineCount] = useState<number>(() =>
+    getPendingOfflineCount()
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Keep sidebar/banner pending offline invoice badge synced
+  useEffect(() => {
+    const refreshPending = () => setPendingOfflineCount(getPendingOfflineCount());
+    window.addEventListener(OFFLINE_QUEUE_EVENT, refreshPending);
+    window.addEventListener('storage', refreshPending);
+    return () => {
+      window.removeEventListener(OFFLINE_QUEUE_EVENT, refreshPending);
+      window.removeEventListener('storage', refreshPending);
+    };
+  }, []);
 
   // Support opening shared invoice links like /#invoice=<id>
   useEffect(() => {
@@ -258,6 +278,7 @@ const StoreWorkspace: React.FC = () => {
         {PRIMARY_NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
+          const showPendingBadge = item.id === 'offline_pos' && pendingOfflineCount > 0;
           return (
             <button
               key={item.id}
@@ -266,16 +287,23 @@ const StoreWorkspace: React.FC = () => {
                 setActiveTab(item.id);
                 setMobileNavOpen(false);
               }}
-              className={`w-full flex items-center gap-3 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
                 isActive
                   ? 'bg-teal-50 text-teal-800 font-semibold'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
               }`}
             >
-              <Icon
-                className={`w-4 h-4 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`}
-              />
-              <span className="truncate">{item.label}</span>
+              <span className="flex items-center gap-3 min-w-0">
+                <Icon
+                  className={`w-4 h-4 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`}
+                />
+                <span className="truncate">{item.label}</span>
+              </span>
+              {showPendingBadge && (
+                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 tabular-nums leading-none shrink-0">
+                  {toPersianDigits(pendingOfflineCount)}
+                </span>
+              )}
             </button>
           );
         })}
@@ -468,6 +496,7 @@ const StoreWorkspace: React.FC = () => {
 
       {/* Store Info & Data Backup Controls */}
       <div className="p-4 border-t border-slate-200 space-y-3 shrink-0">
+        <PWAInstallButton variant="sidebar" />
         <div className="text-xs">
           <div className="font-semibold text-slate-800 truncate">{state.settings.storeName}</div>
           <div className="text-slate-500 mt-0.5 tabular-nums">
@@ -586,6 +615,11 @@ const StoreWorkspace: React.FC = () => {
           )}
         </header>
 
+        <OfflineIndicator
+          pendingCount={pendingOfflineCount}
+          onOpenOfflineView={() => setActiveTab('offline_pos')}
+        />
+
         {/* Active Module Viewport */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {activeTab === 'dashboard' && (
@@ -604,6 +638,8 @@ const StoreWorkspace: React.FC = () => {
               onQuickTransaction={handleQuickTransaction}
             />
           )}
+
+          {activeTab === 'offline_pos' && <OfflineSalesView />}
 
           {activeTab === 'purchases' && (
             <InvoicesView

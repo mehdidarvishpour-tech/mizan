@@ -11,6 +11,8 @@ import { daysAgoISO } from '../utils/format';
 import { buildAllPermissions, buildPermissionMap } from '../utils/permissions';
 import { buildVouchersForExistingInvoices } from '../utils/journal';
 import { DEFAULT_PRINT_SETTINGS, DEFAULT_SHARING_SETTINGS } from '../utils/printAndShare';
+import { DEFAULT_PRINTER_SETTINGS } from '../utils/printers';
+import { DEFAULT_KITCHEN_NOTE_PRESETS } from '../utils/restaurant';
 
 export function createDefaultFinancialAccounts(): FinancialAccount[] {
   const now = new Date().toISOString();
@@ -454,10 +456,27 @@ export const DEFAULT_SETTINGS_EXTENDED = {
   simpleShowDescription: true,
   restaurantTableCount: 12,
   restaurantDefaultOrderType: 'dine_in' as const,
+  restaurantServiceEnabled: true,
+  restaurantServiceMode: 'percent' as const,
   restaurantServicePercent: 10,
+  restaurantServiceFixedAmount: 50_000,
+  restaurantServiceApplyTo: 'dine_in' as const,
   restaurantPackagingFee: 35_000,
   restaurantDeliveryFee: 60_000,
   restaurantPrintKitchenSlip: true,
+  restaurantAutoRevisionSlip: true,
+  restaurantKitchenNotePresets: [...DEFAULT_KITCHEN_NOTE_PRESETS],
+  restaurantAutoExpandKitchenNotes: false,
+  restaurantShowProductImages: true,
+  restaurantHourlyEnabled: false,
+  restaurantBaseMinutes: 60,
+  restaurantHourlyRate: 120_000,
+  restaurantHourlyRoundMode: 'half_hour' as const,
+  restaurantCallerIdEnabled: true,
+  restaurantCallerIdAutoOpen: true,
+  restaurantPickupCalloutEnabled: true,
+  restaurantPickupPrefix: '',
+  restaurantPickupStartNumber: 101,
   hyperAutoFocusBarcode: true,
   hyperDefaultWalkIn: true,
   hyperMergeDuplicates: true,
@@ -511,8 +530,15 @@ export const DEFAULT_SETTINGS_EXTENDED = {
   smsSaleTemplate: '{نام} عزیز، فاکتور فروش شماره {شماره_فاکتور} به مبلغ {مبلغ} تومان با موفقیت ثبت شد. سپاس از خرید شما.',
   smsReceiptTemplate: '{نام} عزیز، مبلغ {مبلغ} تومان بابت تسویه حساب شما دریافت و در سامانه ثبت گردید.',
 
-  // قالب‌های چاپی و ارسال لینک فاکتور
+  // قالب‌های چاپی، پرینترها و ارسال لینک فاکتور
   printSettings: { ...DEFAULT_PRINT_SETTINGS },
+  printerSettings: {
+    printers: DEFAULT_PRINTER_SETTINGS.printers.map((p) => ({ ...p })),
+    assignments: DEFAULT_PRINTER_SETTINGS.assignments.map((a) => ({
+      ...a,
+      categories: [...(a.categories ?? [])],
+    })),
+  },
   sharingSettings: {
     ...DEFAULT_SHARING_SETTINGS,
     channels: DEFAULT_SHARING_SETTINGS.channels.map((c) => ({ ...c })),

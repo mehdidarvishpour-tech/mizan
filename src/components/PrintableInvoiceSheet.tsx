@@ -99,6 +99,11 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
             {isSale ? 'فیش فروش کالا' : 'فیش خرید کالا'}
             {orderTypeLabel ? ` · ${orderTypeLabel}` : ''}
           </div>
+          {invoice.pickupNumber && (
+            <div className="text-center py-1 my-1 bg-slate-900 text-white rounded text-xs font-extrabold tabular-nums">
+              شماره نوبت تحویل: {invoice.pickupNumber}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2 tabular-nums">
             <span className="text-slate-600">شماره فاکتور:</span>
             <span className="font-bold text-slate-900">{invoice.invoiceNumber}</span>
@@ -186,6 +191,12 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
             <div className="flex items-center justify-between">
               <span>حق سرویس:</span>
               <span>{formatToman(invoice.serviceFee)}</span>
+            </div>
+          )}
+          {invoice.hourlyFee && invoice.hourlyFee > 0 && (
+            <div className="flex items-center justify-between">
+              <span>هزینه ساعت اضافه:</span>
+              <span>{formatToman(invoice.hourlyFee)}</span>
             </div>
           )}
           {invoice.packagingFee && invoice.packagingFee > 0 && (
@@ -295,6 +306,11 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
             <div className="text-xs font-extrabold text-teal-800">
               {isSale ? 'صورتحساب فروش' : 'صورتحساب خرید'}
             </div>
+            {invoice.pickupNumber && (
+              <div className="inline-block px-2 py-0.5 bg-slate-900 text-white rounded text-[11px] font-bold tabular-nums">
+                نوبت تحویل: {invoice.pickupNumber}
+              </div>
+            )}
             <div className="text-[11px] tabular-nums">
               شماره: <span className="font-bold">{invoice.invoiceNumber}</span>
             </div>
@@ -436,6 +452,12 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                 <span>{formatToman(invoice.serviceFee)}</span>
               </div>
             )}
+            {invoice.hourlyFee && invoice.hourlyFee > 0 && (
+              <div className="flex justify-between">
+                <span className="text-slate-600">ساعت اضافه:</span>
+                <span>{formatToman(invoice.hourlyFee)}</span>
+              </div>
+            )}
             {invoice.packagingFee && invoice.packagingFee > 0 && (
               <div className="flex justify-between">
                 <span className="text-slate-600">بسته‌بندی:</span>
@@ -522,6 +544,11 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
             {isSale ? 'صورتحساب فروش کالا' : 'صورتحساب خرید کالا'}
             {orderTypeLabel ? ` · ${orderTypeLabel}` : ''}
           </div>
+          {invoice.pickupNumber && (
+            <div className="inline-block px-2.5 py-0.5 bg-slate-900 text-white rounded text-xs font-bold tabular-nums">
+              شماره نوبت تحویل: {invoice.pickupNumber}
+            </div>
+          )}
           <div className="text-xs text-slate-600 tabular-nums">
             شماره فاکتور: <span className="font-bold text-slate-900">{invoice.invoiceNumber}</span>
           </div>
@@ -690,6 +717,12 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
             <div className="flex items-center justify-between text-slate-600">
               <span>حق سرویس سالن:</span>
               <span className="tabular-nums font-medium">{formatToman(invoice.serviceFee)}</span>
+            </div>
+          )}
+          {invoice.hourlyFee && invoice.hourlyFee > 0 && (
+            <div className="flex items-center justify-between text-slate-600">
+              <span>هزینه ساعت اضافه:</span>
+              <span className="tabular-nums font-medium">{formatToman(invoice.hourlyFee)}</span>
             </div>
           )}
           {invoice.packagingFee && invoice.packagingFee > 0 && (
