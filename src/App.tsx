@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
+  BarChart3,
   BookOpen,
+  Briefcase,
   ChevronDown,
   Database,
   Download,
@@ -20,13 +22,14 @@ import {
   ShieldCheck,
   ShoppingCart,
   Smartphone,
+  Sparkles,
   Upload,
   Users,
   Warehouse as WarehouseIcon,
   X,
 } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
-import type { Invoice, TransactionType, ViewTab } from './types/store';
+import type { Invoice, ReportCategory, TransactionType, ViewTab } from './types/store';
 import { formatJalaliDate, todayISODate, toPersianDigits } from './utils/format';
 import { getPendingOfflineCount, OFFLINE_QUEUE_EVENT } from './utils/offlineSales';
 import { DashboardView } from './components/DashboardView';
@@ -45,6 +48,7 @@ import { JournalVouchersView } from './components/JournalVouchersView';
 import { InvoicePreviewModal } from './components/InvoicePreviewModal';
 import { OfflineSalesView } from './components/OfflineSalesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
+import { ReportsView } from './components/ReportsView';
 
 interface NavItem {
   id: ViewTab;
@@ -77,6 +81,20 @@ const CHECK_SUB_ITEMS: { id: CheckTabFilter; label: string }[] = [
   { id: 'in_transit', label: 'چک‌های بین راهی' },
 ];
 
+const REPORT_SUB_ITEMS: {
+  id: ReportCategory;
+  label: string;
+  icon: React.FC<{ className?: string }>;
+}[] = [
+  { id: 'sales', label: 'گزارش‌های فروش', icon: ReceiptText },
+  { id: 'purchases', label: 'گزارش‌های خرید', icon: ShoppingCart },
+  { id: 'contacts', label: 'گزارش‌های اشخاص', icon: Users },
+  { id: 'accounting', label: 'گزارش‌های حسابداری', icon: BookOpen },
+  { id: 'management', label: 'گزارش‌های مدیریتی', icon: Briefcase },
+  { id: 'other', label: 'سایر گزارش‌ها', icon: Layers },
+  { id: 'builder', label: 'گزارش‌ساز پیشرفته', icon: Sparkles },
+];
+
 const MASTER_DATA_IDS = new Set<ViewTab>(MASTER_DATA_ITEMS.map((i) => i.id));
 const FINANCE_IDS = new Set<ViewTab>(['treasury', 'journal_vouchers', 'checks']);
 
@@ -87,6 +105,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   purchases: 'خرید کالا و فاکتور تأمین‌کنندگان',
   treasury: 'خزانه‌داری، دریافت و پرداخت',
   journal_vouchers: 'دفتر اسناد حسابداری (صدور خودکار)',
+  reports: 'گزارشات جامع و گزارش‌ساز',
   master_overview: 'نمای جامع اطلاعات اولیه (کالا، کدینگ، اشخاص و چک‌ها)',
   settings: 'تنظیمات نرم‌افزار',
   accounting_coding: 'کدینگ حسابداری (درخت حساب‌ها)',
@@ -105,6 +124,8 @@ const StoreWorkspace: React.FC = () => {
   const [financeMenuOpen, setFinanceMenuOpen] = useState(true);
   const [notesMenuOpen, setNotesMenuOpen] = useState(true);
   const [activeCheckTab, setActiveCheckTab] = useState<CheckTabFilter>('all');
+  const [reportsMenuOpen, setReportsMenuOpen] = useState(true);
+  const [activeReportCategory, setActiveReportCategory] = useState<ReportCategory>('sales');
   const [masterMenuOpen, setMasterMenuOpen] = useState(true);
 
   // Cross-module quick trigger states
@@ -165,6 +186,9 @@ const StoreWorkspace: React.FC = () => {
     }
     if (activeTab === 'checks') {
       setNotesMenuOpen(true);
+    }
+    if (activeTab === 'reports') {
+      setReportsMenuOpen(true);
     }
   }, [activeTab]);
 
@@ -434,6 +458,66 @@ const StoreWorkspace: React.FC = () => {
           )}
         </div>
 
+        {/* Collapsible Section: گزارشات */}
+        <div className="pt-2 mt-2 border-t border-slate-100">
+          <button
+            type="button"
+            onClick={() => setReportsMenuOpen((open) => !open)}
+            aria-expanded={reportsMenuOpen}
+            className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+              activeTab === 'reports'
+                ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="flex items-center gap-3 min-w-0">
+              <BarChart3
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'reports' ? 'text-teal-700' : 'text-slate-400'
+                }`}
+              />
+              <span className="truncate">گزارشات</span>
+            </span>
+            <ChevronDown
+              className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                reportsMenuOpen ? 'rotate-180' : 'rotate-0'
+              }`}
+            />
+          </button>
+
+          {reportsMenuOpen && (
+            <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+              {REPORT_SUB_ITEMS.map((sub) => {
+                const SubIcon = sub.icon;
+                const isSubActive = activeTab === 'reports' && activeReportCategory === sub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveReportCategory(sub.id);
+                      setActiveTab('reports');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      isSubActive
+                        ? 'bg-teal-50 text-teal-800 font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <SubIcon
+                      className={`w-4 h-4 shrink-0 ${
+                        isSubActive ? 'text-teal-700' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">{sub.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
         {/* Collapsible Section: اطلاعات اولیه */}
         <div className="pt-2 mt-2 border-t border-slate-100">
           <button
@@ -584,7 +668,9 @@ const StoreWorkspace: React.FC = () => {
                   ? 'اطلاعات اولیه'
                   : isFinanceChildActive
                     ? 'مالی و حسابداری'
-                    : 'سامانه میزان'}
+                    : activeTab === 'reports'
+                      ? 'گزارشات'
+                      : 'سامانه میزان'}
               </span>
               {activeTab === 'checks' && (
                 <>
@@ -598,7 +684,10 @@ const StoreWorkspace: React.FC = () => {
               <h1 className="font-bold text-slate-900 truncate">
                 {activeTab === 'checks'
                   ? CHECK_SUB_ITEMS.find((i) => i.id === activeCheckTab)?.label ?? PAGE_TITLES.checks
-                  : PAGE_TITLES[activeTab]}
+                  : activeTab === 'reports'
+                    ? REPORT_SUB_ITEMS.find((i) => i.id === activeReportCategory)?.label ??
+                      PAGE_TITLES.reports
+                    : PAGE_TITLES[activeTab]}
               </h1>
             </div>
           </div>
@@ -670,6 +759,13 @@ const StoreWorkspace: React.FC = () => {
           )}
 
           {activeTab === 'journal_vouchers' && <JournalVouchersView />}
+
+          {activeTab === 'reports' && (
+            <ReportsView
+              activeCategory={activeReportCategory}
+              onCategoryChange={setActiveReportCategory}
+            />
+          )}
 
           {activeTab === 'contacts' && (
             <ContactsView

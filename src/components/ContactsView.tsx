@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  BookOpen,
   FileSpreadsheet,
   FileText,
   Pencil,
@@ -10,7 +11,7 @@ import {
   ArrowUpRight,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import type { Contact, ContactRole, TransactionType } from '../types/store';
+import type { Contact, ContactRole, Invoice, JournalVoucher, TransactionType } from '../types/store';
 import {
   computeContactBalance,
   computeContactLedger,
@@ -21,6 +22,8 @@ import {
 } from '../utils/format';
 import { Modal } from './Modal';
 import { ExcelImportModal } from './ExcelImportModal';
+import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
+import { InvoicePreviewModal } from './InvoicePreviewModal';
 
 type ContactFilter = 'all' | 'buyer' | 'seller' | 'debtors' | 'creditors';
 
@@ -68,6 +71,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   const [formError, setFormError] = useState('');
 
   const [ledgerContactId, setLedgerContactId] = useState<string | null>(null);
+  const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
 
   React.useEffect(() => {
     if (externalOpenCreate) {
@@ -677,6 +682,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
                       <th className="py-2.5 px-3 whitespace-nowrap">تاریخ</th>
                       <th className="py-2.5 px-3 whitespace-nowrap">شماره سند</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">سند حسابداری</th>
                       <th className="py-2.5 px-3">شرح عملیات</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap">بدهکار (تومان)</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap">بستانکار (تومان)</th>
@@ -684,37 +690,79 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {ledgerRows.map((row) => (
-                      <tr key={row.id} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
-                          {formatJalaliDate(row.date)}
-                        </td>
-                        <td className="py-2.5 px-3 font-medium text-slate-800 tabular-nums whitespace-nowrap">
-                          {row.reference}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-700">{row.description}</td>
-                        <td className="py-2.5 px-3 text-left text-slate-900 tabular-nums whitespace-nowrap">
-                          {row.debit > 0 ? formatToman(row.debit) : '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-left text-slate-900 tabular-nums whitespace-nowrap">
-                          {row.credit > 0 ? formatToman(row.credit) : '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-left font-semibold tabular-nums whitespace-nowrap">
-                          <span
-                            className={
-                              row.runningBalance > 0
-                                ? 'text-emerald-700'
-                                : row.runningBalance < 0
-                                  ? 'text-red-700'
-                                  : 'text-slate-600'
-                            }
-                          >
-                            {formatToman(Math.abs(row.runningBalance))}{' '}
-                            {row.runningBalance > 0 ? 'بد' : row.runningBalance < 0 ? 'بس' : ''}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {ledgerRows.map((row) => {
+                      const invMatch = row.id.startsWith('inv-')
+                        ? state.invoices.find((i) => i.id === row.id.slice(4))
+                        : undefined;
+                      const txMatch = row.id.startsWith('tx-')
+                        ? state.transactions.find((t) => t.id === row.id.slice(3))
+                        : undefined;
+                      const jvMatch = invMatch
+                        ? state.journalVouchers.find(
+                            (v) => v.id === invMatch.journalVoucherId || v.linkedInvoiceId === invMatch.id
+                          )
+                        : txMatch
+                          ? state.journalVouchers.find(
+                              (v) => v.id === txMatch.journalVoucherId || v.linkedTransactionId === txMatch.id
+                            )
+                          : undefined;
+
+                      return (
+                        <tr key={row.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
+                            {formatJalaliDate(row.date)}
+                          </td>
+                          <td className="py-2.5 px-3 font-medium text-slate-800 tabular-nums whitespace-nowrap">
+                            {invMatch ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewInvoice(invMatch)}
+                                className="text-teal-800 font-semibold hover:underline"
+                              >
+                                {row.reference}
+                              </button>
+                            ) : (
+                              row.reference
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+                            {jvMatch ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewVoucher(jvMatch)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-semibold"
+                              >
+                                <BookOpen className="w-2.5 h-2.5" />
+                                <span>{jvMatch.voucherNumber}</span>
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700">{row.description}</td>
+                          <td className="py-2.5 px-3 text-left text-slate-900 tabular-nums whitespace-nowrap">
+                            {row.debit > 0 ? formatToman(row.debit) : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-left text-slate-900 tabular-nums whitespace-nowrap">
+                            {row.credit > 0 ? formatToman(row.credit) : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-left font-semibold tabular-nums whitespace-nowrap">
+                            <span
+                              className={
+                                row.runningBalance > 0
+                                  ? 'text-emerald-700'
+                                  : row.runningBalance < 0
+                                    ? 'text-red-700'
+                                    : 'text-slate-600'
+                              }
+                            >
+                              {formatToman(Math.abs(row.runningBalance))}{' '}
+                              {row.runningBalance > 0 ? 'بد' : row.runningBalance < 0 ? 'بس' : ''}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -727,6 +775,18 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         open={excelModalOpen}
         onClose={() => setExcelModalOpen(false)}
         entityType="contacts"
+      />
+      <JournalVoucherPreviewModal
+        voucher={previewVoucher}
+        onClose={() => setPreviewVoucher(null)}
+        onOpenInvoice={(invId) => {
+          const found = state.invoices.find((i) => i.id === invId);
+          if (found) setPreviewInvoice(found);
+        }}
+      />
+      <InvoicePreviewModal
+        invoice={previewInvoice}
+        onClose={() => setPreviewInvoice(null)}
       />
     </div>
   );

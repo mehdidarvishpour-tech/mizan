@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
+  BookOpen,
   FileSpreadsheet,
   History,
   Pencil,
@@ -10,7 +11,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import type { Product } from '../types/store';
+import type { Invoice, JournalVoucher, Product } from '../types/store';
 import {
   computeProductKardex,
   formatJalaliDate,
@@ -22,6 +23,8 @@ import {
 import { Modal } from './Modal';
 import { ExcelImportModal } from './ExcelImportModal';
 import { ProductEditorModal } from './ProductEditorModal';
+import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
+import { InvoicePreviewModal } from './InvoicePreviewModal';
 
 type StockFilter = 'all' | 'low' | 'out' | 'inactive';
 
@@ -51,6 +54,8 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [adjustNote, setAdjustNote] = useState('');
 
   const [kardexProductId, setKardexProductId] = useState<string | null>(null);
+  const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
 
   React.useEffect(() => {
     if (externalOpenCreate) {
@@ -547,6 +552,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                       <th className="py-2.5 px-3 whitespace-nowrap">تاریخ</th>
                       <th className="py-2.5 px-3 whitespace-nowrap">نوع حرکت</th>
                       <th className="py-2.5 px-3 whitespace-nowrap">شماره سند</th>
+                      <th className="py-2.5 px-3 whitespace-nowrap">سند حسابداری</th>
                       <th className="py-2.5 px-3">شرح</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap">وارده</th>
                       <th className="py-2.5 px-3 text-left whitespace-nowrap">صادره</th>
@@ -554,29 +560,67 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {kardexRows.map((m) => (
-                      <tr key={m.id} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
-                          {formatJalaliDate(m.date)}
-                        </td>
-                        <td className="py-2.5 px-3 font-medium text-slate-800 whitespace-nowrap">
-                          {getMovementTypeLabel(m.type)}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
-                          {m.referenceNumber ?? '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-700">{m.note}</td>
-                        <td className="py-2.5 px-3 text-left font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
-                          {m.quantityDelta > 0 ? `+${toPersianDigits(m.quantityDelta)}` : '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-left font-semibold text-red-700 tabular-nums whitespace-nowrap">
-                          {m.quantityDelta < 0 ? toPersianDigits(Math.abs(m.quantityDelta)) : '—'}
-                        </td>
-                        <td className="py-2.5 px-3 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
-                          {toPersianDigits(m.runningStock)} {kardexProduct.unit}
-                        </td>
-                      </tr>
-                    ))}
+                    {kardexRows.map((m) => {
+                      const matchedInv = m.referenceNumber
+                        ? state.invoices.find((inv) => inv.invoiceNumber === m.referenceNumber)
+                        : undefined;
+                      const matchedVoucher =
+                        (m.journalVoucherId
+                          ? state.journalVouchers.find((v) => v.id === m.journalVoucherId)
+                          : undefined) ??
+                        state.journalVouchers.find((v) => v.linkedStockMovementId === m.id) ??
+                        (matchedInv
+                          ? state.journalVouchers.find((v) => v.linkedInvoiceId === matchedInv.id)
+                          : undefined);
+
+                      return (
+                        <tr key={m.id} className="hover:bg-slate-50">
+                          <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
+                            {formatJalaliDate(m.date)}
+                          </td>
+                          <td className="py-2.5 px-3 font-medium text-slate-800 whitespace-nowrap">
+                            {getMovementTypeLabel(m.type)}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
+                            {matchedInv ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewInvoice(matchedInv)}
+                                className="text-teal-800 font-semibold hover:underline"
+                              >
+                                {m.referenceNumber}
+                              </button>
+                            ) : (
+                              m.referenceNumber ?? '—'
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums">
+                            {matchedVoucher ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewVoucher(matchedVoucher)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-semibold"
+                              >
+                                <BookOpen className="w-2.5 h-2.5" />
+                                <span>{matchedVoucher.voucherNumber}</span>
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700">{m.note}</td>
+                          <td className="py-2.5 px-3 text-left font-semibold text-emerald-700 tabular-nums whitespace-nowrap">
+                            {m.quantityDelta > 0 ? `+${toPersianDigits(m.quantityDelta)}` : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-left font-semibold text-red-700 tabular-nums whitespace-nowrap">
+                            {m.quantityDelta < 0 ? toPersianDigits(Math.abs(m.quantityDelta)) : '—'}
+                          </td>
+                          <td className="py-2.5 px-3 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                            {toPersianDigits(m.runningStock)} {kardexProduct.unit}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -589,6 +633,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         open={excelModalOpen}
         onClose={() => setExcelModalOpen(false)}
         entityType="products"
+      />
+      <JournalVoucherPreviewModal
+        voucher={previewVoucher}
+        onClose={() => setPreviewVoucher(null)}
+        onOpenInvoice={(invId) => {
+          const found = state.invoices.find((i) => i.id === invId);
+          if (found) setPreviewInvoice(found);
+        }}
+      />
+      <InvoicePreviewModal
+        invoice={previewInvoice}
+        onClose={() => setPreviewInvoice(null)}
       />
     </div>
   );

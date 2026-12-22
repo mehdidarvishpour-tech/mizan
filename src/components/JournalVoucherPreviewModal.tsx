@@ -1,34 +1,61 @@
 import React from 'react';
-import { CheckCircle2, Printer } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  CheckCircle2,
+  FileCheck2,
+  Package,
+  Printer,
+  ReceiptText,
+} from 'lucide-react';
 import type { JournalVoucher } from '../types/store';
 import { useStore } from '../context/StoreContext';
-import { formatJalaliDate, formatToman } from '../utils/format';
+import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
 import { Modal } from './Modal';
 
 interface JournalVoucherPreviewModalProps {
   voucher: JournalVoucher | null;
   onClose: () => void;
+  onOpenInvoice?: (invoiceId: string) => void;
+  onOpenTransaction?: (txId: string) => void;
+  onOpenCheck?: (checkId: string) => void;
 }
 
-const SOURCE_LABELS: Record<JournalVoucher['source'], string> = {
+export const JOURNAL_SOURCE_LABELS: Record<JournalVoucher['source'], string> = {
   sale_invoice: 'صدور خودکار — فاکتور فروش',
   purchase_invoice: 'صدور خودکار — فاکتور خرید',
+  receipt: 'صدور خودکار — دریافت وجه (خزانه)',
+  payment: 'صدور خودکار — پرداخت وجه (خزانه)',
+  check: 'صدور خودکار — عملیات چک',
+  stock_adjustment: 'صدور خودکار — تعدیلات انبار',
   manual: 'سند حسابداری دستی',
 };
 
 export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProps> = ({
   voucher,
   onClose,
+  onOpenInvoice,
+  onOpenTransaction,
+  onOpenCheck,
 }) => {
   const { state } = useStore();
   if (!voucher) return null;
+
+  const hasTraceLinks = Boolean(
+    voucher.linkedInvoiceId ||
+      voucher.linkedInvoiceNumber ||
+      voucher.linkedTransactionId ||
+      voucher.linkedTransactionNumber ||
+      voucher.linkedCheckId ||
+      voucher.linkedCheckSerial ||
+      voucher.linkedStockMovementId
+  );
 
   return (
     <Modal
       open={Boolean(voucher)}
       onClose={onClose}
       title={`سند حسابداری شماره ${voucher.voucherNumber}`}
-      subtitle={SOURCE_LABELS[voucher.source]}
+      subtitle={JOURNAL_SOURCE_LABELS[voucher.source]}
       size="xl"
     >
       <div className="space-y-5">
@@ -39,6 +66,11 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
                 {state.settings.storeName}
               </h3>
               <p className="text-xs text-slate-600 mt-1">{voucher.description}</p>
+              {voucher.contactName && (
+                <p className="text-xs text-slate-500 mt-1">
+                  طرف‌حساب: <strong className="text-slate-800">{voucher.contactName}</strong>
+                </p>
+              )}
             </div>
             <div className="sm:text-left space-y-1 text-xs">
               <div className="tabular-nums text-slate-600">
@@ -49,13 +81,56 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
                 تاریخ سند:{' '}
                 <strong className="text-slate-900">{formatJalaliDate(voucher.date)}</strong>
               </div>
-              {voucher.linkedInvoiceNumber && (
-                <div className="tabular-nums text-teal-800 font-medium">
-                  فاکتور مرتبط: {voucher.linkedInvoiceNumber}
-                </div>
-              )}
             </div>
           </div>
+
+          {/* Traceability Reference Strip */}
+          {hasTraceLinks && (
+            <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs no-print">
+              <span className="font-semibold text-slate-600 ml-1">ردگیری اسناد مرتبط:</span>
+              {(voucher.linkedInvoiceId || voucher.linkedInvoiceNumber) && (
+                <button
+                  type="button"
+                  disabled={!voucher.linkedInvoiceId || !onOpenInvoice}
+                  onClick={() => voucher.linkedInvoiceId && onOpenInvoice?.(voucher.linkedInvoiceId)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-teal-200 text-teal-800 font-semibold hover:bg-teal-50 disabled:cursor-default tabular-nums"
+                >
+                  <ReceiptText className="w-3.5 h-3.5" />
+                  <span>فاکتور {voucher.linkedInvoiceNumber ?? 'مرتبط'}</span>
+                </button>
+              )}
+              {(voucher.linkedTransactionId || voucher.linkedTransactionNumber) && (
+                <button
+                  type="button"
+                  disabled={!voucher.linkedTransactionId || !onOpenTransaction}
+                  onClick={() =>
+                    voucher.linkedTransactionId && onOpenTransaction?.(voucher.linkedTransactionId)
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-slate-800 font-semibold hover:bg-slate-100 disabled:cursor-default tabular-nums"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                  <span>سند خزانه {voucher.linkedTransactionNumber ?? 'مرتبط'}</span>
+                </button>
+              )}
+              {(voucher.linkedCheckId || voucher.linkedCheckSerial) && (
+                <button
+                  type="button"
+                  disabled={!voucher.linkedCheckId || !onOpenCheck}
+                  onClick={() => voucher.linkedCheckId && onOpenCheck?.(voucher.linkedCheckId)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-amber-200 text-amber-900 font-semibold hover:bg-amber-50 disabled:cursor-default tabular-nums"
+                >
+                  <FileCheck2 className="w-3.5 h-3.5" />
+                  <span>چک {voucher.linkedCheckSerial ?? 'مرتبط'}</span>
+                </button>
+              )}
+              {voucher.linkedStockMovementId && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-200 text-slate-700 font-medium">
+                  <Package className="w-3.5 h-3.5" />
+                  <span>سند تعدیل انبار</span>
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="border border-slate-200 rounded-lg overflow-x-auto">
             <table className="w-full text-xs text-right">
@@ -72,7 +147,9 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
               <tbody className="divide-y divide-slate-200">
                 {voucher.lines.map((line, idx) => (
                   <tr key={line.id}>
-                    <td className="py-2.5 px-3 text-slate-500 tabular-nums">{idx + 1}</td>
+                    <td className="py-2.5 px-3 text-slate-500 tabular-nums">
+                      {toPersianDigits(idx + 1)}
+                    </td>
                     <td className="py-2.5 px-3 text-slate-600 tabular-nums whitespace-nowrap">
                       {line.accountCode}
                     </td>

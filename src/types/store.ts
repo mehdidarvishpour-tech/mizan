@@ -153,8 +153,14 @@ export interface Transaction {
   financialAccountName?: string;
   referenceNumber?: string;
   dueDate?: string; // For checks
+  bankName?: string;
+  branchName?: string;
+  sayadId?: string;
   linkedInvoiceId?: string;
   linkedInvoiceNumber?: string;
+  linkedCheckId?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
   description: string;
   createdAt: string;
 }
@@ -170,6 +176,8 @@ export interface StockMovement {
   quantityDelta: number; // + for in, - for out
   unitPrice: number;
   referenceNumber?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
   note: string;
   createdAt: string;
 }
@@ -436,6 +444,11 @@ export interface CheckRecord {
   endorsedTo?: string;
   description?: string;
   isOpening?: boolean;
+  linkedTransactionId?: string;
+  linkedInvoiceId?: string;
+  linkedInvoiceNumber?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
   createdAt: string;
 }
 
@@ -524,7 +537,14 @@ export interface AppUser {
   createdAt: string;
 }
 
-export type JournalVoucherSource = 'sale_invoice' | 'purchase_invoice' | 'manual';
+export type JournalVoucherSource =
+  | 'sale_invoice'
+  | 'purchase_invoice'
+  | 'receipt'
+  | 'payment'
+  | 'check'
+  | 'stock_adjustment'
+  | 'manual';
 
 export interface JournalEntryLine {
   id: string;
@@ -542,6 +562,11 @@ export interface JournalVoucher {
   source: JournalVoucherSource;
   linkedInvoiceId?: string;
   linkedInvoiceNumber?: string;
+  linkedTransactionId?: string;
+  linkedTransactionNumber?: string;
+  linkedCheckId?: string;
+  linkedCheckSerial?: string;
+  linkedStockMovementId?: string;
   contactId?: string;
   contactName?: string;
   description: string;
@@ -568,6 +593,15 @@ export interface StoreState {
   stockMovements: StockMovement[];
 }
 
+export type ReportCategory =
+  | 'sales'
+  | 'purchases'
+  | 'contacts'
+  | 'accounting'
+  | 'management'
+  | 'other'
+  | 'builder';
+
 export type ViewTab =
   | 'dashboard'
   | 'sales'
@@ -576,6 +610,7 @@ export type ViewTab =
   | 'inventory'
   | 'treasury'
   | 'journal_vouchers'
+  | 'reports'
   | 'contacts'
   | 'master_overview'
   | 'settings'

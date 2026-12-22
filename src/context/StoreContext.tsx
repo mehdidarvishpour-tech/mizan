@@ -36,9 +36,15 @@ import {
 } from '../data/seedData';
 import { todayISODate, toPersianDigits } from '../utils/format';
 import {
+  buildCheckEventJournalLines,
   buildInvoiceJournalLines,
+  buildStockAdjustmentJournalLines,
+  buildTransactionJournalLines,
   buildVouchersForExistingInvoices,
+  buildVouchersForUnlinkedTransactions,
   getDefaultAccountForMethod,
+  getNextJournalVoucherNumber,
+  resolveTreasuryAccountCodeName,
 } from '../utils/journal';
 import { resolvePrintSettings, resolveSharingSettings } from '../utils/printAndShare';
 
@@ -88,9 +94,59 @@ export interface CreateTransactionInput {
   contactId: string;
   amount: number;
   method: PaymentMethod;
+  financialAccountId?: string;
+  financialAccountName?: string;
   referenceNumber?: string;
   dueDate?: string;
+  bankName?: string;
+  branchName?: string;
+  sayadId?: string;
+  linkedInvoiceId?: string;
+  linkedInvoiceNumber?: string;
   description: string;
+  autoRegisterCheck?: boolean;
+}
+
+export interface SplitTransactionLineInput {
+  method: PaymentMethod;
+  amount: number;
+  financialAccountId?: string;
+  financialAccountName?: string;
+  referenceNumber?: string;
+  dueDate?: string;
+  bankName?: string;
+  branchName?: string;
+  sayadId?: string;
+}
+
+export interface ImportTransactionRowInput {
+  type: TransactionType;
+  date: string;
+  contactName: string;
+  contactPhone?: string;
+  amount: number;
+  method: PaymentMethod;
+  financialAccountName?: string;
+  referenceNumber?: string;
+  dueDate?: string;
+  bankName?: string;
+  sayadId?: string;
+  linkedInvoiceNumber?: string;
+  description: string;
+  voucherNumber?: string;
+}
+
+export interface CreateManualVoucherInput {
+  date: string;
+  description: string;
+  contactId?: string;
+  lines: {
+    accountCode: string;
+    accountName: string;
+    description: string;
+    debit: number;
+    credit: number;
+  }[];
 }
 
 interface StoreContextValue {
@@ -126,7 +182,27 @@ interface StoreContextValue {
 
   // Treasury
   addTransaction: (input: CreateTransactionInput) => Transaction | null;
+  addSplitTransactions: (params: {
+    type: TransactionType;
+    date: string;
+    contactId: string;
+    linkedInvoiceId?: string;
+    linkedInvoiceNumber?: string;
+    description: string;
+    lines: SplitTransactionLineInput[];
+  }) => { ok: boolean; error?: string; transactions?: Transaction[]; voucher?: JournalVoucher };
+  importTransactionsBatch: (
+    rows: ImportTransactionRowInput[],
+    options: { skipDuplicates: boolean; autoCreateContacts: boolean }
+  ) => { added: number; skipped: number; failed: number };
   deleteTransaction: (id: string) => void;
+
+  // Journal Vouchers & Traceability
+  addManualJournalVoucher: (
+    input: CreateManualVoucherInput
+  ) => { ok: boolean; error?: string; voucher?: JournalVoucher };
+  deleteManualJournalVoucher: (id: string) => boolean;
+  syncMissingJournalVouchers: () => { created: number; linked: number };
 
   // Settings & Master Data
   updateSettings: (input: Partial<StoreSettings>) => void;
@@ -248,15 +324,51 @@ function loadInitialState(): StoreState {
             Array.isArray(parsed.users) && parsed.users.length > 0
               ? parsed.users
               : createDefaultUsers(),
-          journalVouchers: (() => {
-            if (Array.isArray(parsed.journalVouchers) && parsed.journalVouchers.length > 0) {
-              return parsed.journalVouchers;
-            }
+          ...(() => {
             const finAccounts =
               Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
                 ? parsed.financialAccounts
                 : createDefaultFinancialAccounts();
-            return buildVouchersForExistingInvoices(parsed.invoices ?? [], finAccounts);
+            const baseVouchers =
+              Array.isArray(parsed.journalVouchers) && parsed.journalVouchers.length > 0
+                ? parsed.journalVouchers
+                : buildVouchersForExistingInvoices(parsed.invoices ?? [], finAccounts);
+            const { newVouchers, txLinks } = buildVouchersForUnlinkedTransactions(
+              parsed.transactions ?? [],
+              baseVouchers,
+              finAccounts
+            );
+            const allVouchers = [...newVouchers, ...baseVouchers];
+            const patchedInvoices = (parsed.invoices ?? []).map((inv) => {
+              if (inv.journalVoucherId) return inv;
+              const match = allVouchers.find((v) => v.linkedInvoiceId === inv.id);
+              return match
+                ? { ...inv, journalVoucherId: match.id, journalVoucherNumber: match.voucherNumber }
+                : inv;
+            });
+            const patchedTransactions = (parsed.transactions ?? []).map((tx) => {
+              if (tx.journalVoucherId) return tx;
+              const direct = txLinks.get(tx.id);
+              if (direct) {
+                return { ...tx, journalVoucherId: direct.id, journalVoucherNumber: direct.number };
+              }
+              if (tx.linkedInvoiceId) {
+                const invVoucher = allVouchers.find((v) => v.linkedInvoiceId === tx.linkedInvoiceId);
+                if (invVoucher) {
+                  return {
+                    ...tx,
+                    journalVoucherId: invVoucher.id,
+                    journalVoucherNumber: invVoucher.voucherNumber,
+                  };
+                }
+              }
+              return tx;
+            });
+            return {
+              invoices: patchedInvoices,
+              transactions: patchedTransactions,
+              journalVouchers: allVouchers,
+            };
           })(),
           accounts: (() => {
             if (!Array.isArray(parsed.accounts) || parsed.accounts.length === 0) {
@@ -356,6 +468,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 tx.contactId === id ? { ...tx, contactName: newName } : tx
               )
             : prev.transactions,
+          checks: newName
+            ? (prev.checks ?? []).map((chk) =>
+                chk.contactId === id ? { ...chk, contactName: newName } : chk
+              )
+            : prev.checks,
+          journalVouchers: newName
+            ? prev.journalVouchers.map((jv) =>
+                jv.contactId === id ? { ...jv, contactName: newName } : jv
+              )
+            : prev.journalVouchers,
         };
       });
       notify('اطلاعات طرف‌حساب بروزرسانی شد.');
@@ -460,8 +582,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('موجودی انبار نمی‌تواند منفی شود.', 'error');
         return false;
       }
+      const movementId = generateId('sm');
       const movement: StockMovement = {
-        id: generateId('sm'),
+        id: movementId,
         date,
         productId: product.id,
         productName: product.name,
@@ -472,17 +595,48 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         note: note || (delta > 0 ? 'افزایش موجودی انبارگردانی' : 'کسر موجودی انبارگردانی'),
         createdAt: new Date().toISOString(),
       };
+      const builtVoucher = buildStockAdjustmentJournalLines({ movement });
+      const voucherId = builtVoucher ? generateId('jv') : undefined;
+      const voucherNumber = builtVoucher
+        ? getNextJournalVoucherNumber(state.journalVouchers)
+        : undefined;
+      const movementWithLink: StockMovement = {
+        ...movement,
+        journalVoucherId: voucherId,
+        journalVoucherNumber: voucherNumber,
+      };
+      const newVoucher: JournalVoucher | null =
+        builtVoucher && voucherId && voucherNumber
+          ? {
+              id: voucherId,
+              voucherNumber,
+              date,
+              source: 'stock_adjustment',
+              linkedStockMovementId: movementId,
+              description: note?.trim() ? `${builtVoucher.description} (${note.trim()})` : builtVoucher.description,
+              lines: builtVoucher.lines,
+              totalDebit: builtVoucher.totalDebit,
+              totalCredit: builtVoucher.totalCredit,
+              isBalanced: builtVoucher.isBalanced,
+              createdAt: movement.createdAt,
+            }
+          : null;
       setState((prev) => ({
         ...prev,
         products: prev.products.map((p) =>
           p.id === productId ? { ...p, stock: p.stock + delta } : p
         ),
-        stockMovements: [...prev.stockMovements, movement],
+        stockMovements: [...prev.stockMovements, movementWithLink],
+        journalVouchers: newVoucher ? [newVoucher, ...prev.journalVouchers] : prev.journalVouchers,
       }));
-      notify(`موجودی «${product.name}» با موفقیت تعدیل شد.`);
+      notify(
+        newVoucher
+          ? `موجودی «${product.name}» تعدیل و سند حسابداری ${newVoucher.voucherNumber} صادر شد.`
+          : `موجودی «${product.name}» با موفقیت تعدیل شد.`
+      );
       return true;
     },
-    [state.products, notify]
+    [state.products, state.journalVouchers, notify]
   );
 
   const createInvoice = useCallback(
@@ -601,7 +755,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       // Generate balanced double-entry accounting journal voucher atomically
       const voucherId = generateId('jv');
-      const voucherNumber = `س-${toPersianDigits(1001 + state.journalVouchers.length)}`;
+      const voucherNumber = getNextJournalVoucherNumber(state.journalVouchers);
       const journalBuilt = buildInvoiceJournalLines({
         invoiceType: input.type,
         invoiceNumber,
@@ -713,6 +867,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         dueDate: st.dueDate,
         linkedInvoiceId: invoice.id,
         linkedInvoiceNumber: invoiceNumber,
+        journalVoucherId: voucher.id,
+        journalVoucherNumber: voucher.voucherNumber,
         description:
           st.method === 'barter'
             ? `تسویه تهاتری بابت فاکتور ${invoiceNumber}`
@@ -813,40 +969,504 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const contact = state.contacts.find((c) => c.id === input.contactId);
       if (!contact || input.amount <= 0) return null;
 
+      const nowIso = new Date().toISOString();
       const sameCount = state.transactions.filter((t) => t.type === input.type).length;
       const prefix = input.type === 'receipt' ? 'د' : 'پ';
       const base = input.type === 'receipt' ? 2001 : 1001;
+      const txId = generateId('tx');
+      const voucherNumber = `${prefix}-${toPersianDigits(base + sameCount)}`;
+
+      const resolvedAccount = input.financialAccountId
+        ? state.financialAccounts.find((a) => a.id === input.financialAccountId)
+        : input.financialAccountName
+          ? state.financialAccounts.find((a) => a.name === input.financialAccountName)
+          : getDefaultAccountForMethod(input.method, state.financialAccounts);
+
+      const desc =
+        input.description.trim() ||
+        (input.type === 'receipt'
+          ? `دریافت وجه از ${contact.name}${input.linkedInvoiceNumber ? ` بابت فاکتور ${input.linkedInvoiceNumber}` : ''}`
+          : `پرداخت وجه به ${contact.name}${input.linkedInvoiceNumber ? ` بابت فاکتور ${input.linkedInvoiceNumber}` : ''}`);
+
+      const jvId = generateId('jv');
+      const jvNumber = getNextJournalVoucherNumber(state.journalVouchers);
+      const built = buildTransactionJournalLines({
+        txType: input.type,
+        voucherNumber,
+        contactName: contact.name,
+        amount: input.amount,
+        method: input.method,
+        financialAccounts: state.financialAccounts,
+        financialAccountId: resolvedAccount?.id ?? input.financialAccountId,
+        financialAccountName: resolvedAccount?.name ?? input.financialAccountName,
+        referenceNumber: input.referenceNumber,
+        linkedInvoiceNumber: input.linkedInvoiceNumber,
+        description: desc,
+      });
+
+      const shouldAddCheck = input.method === 'check' && input.autoRegisterCheck !== false;
+      const checkId = shouldAddCheck ? generateId('chk') : undefined;
 
       const tx: Transaction = {
-        id: generateId('tx'),
-        voucherNumber: `${prefix}-${toPersianDigits(base + sameCount)}`,
+        id: txId,
+        voucherNumber,
         type: input.type,
         date: input.date,
         contactId: contact.id,
         contactName: contact.name,
-        amount: input.amount,
+        amount: Math.round(input.amount),
         method: input.method,
         fund: resolveFund(input.method),
+        financialAccountId: resolvedAccount?.id ?? input.financialAccountId,
+        financialAccountName: resolvedAccount?.name ?? input.financialAccountName,
         referenceNumber: input.referenceNumber?.trim() || undefined,
         dueDate: input.dueDate || undefined,
-        description:
-          input.description.trim() ||
-          (input.type === 'receipt'
-            ? `دریافت وجه از ${contact.name}`
-            : `پرداخت وجه به ${contact.name}`),
-        createdAt: new Date().toISOString(),
+        bankName: input.bankName?.trim() || undefined,
+        branchName: input.branchName?.trim() || undefined,
+        sayadId: input.sayadId?.trim() || undefined,
+        linkedInvoiceId: input.linkedInvoiceId || undefined,
+        linkedInvoiceNumber: input.linkedInvoiceNumber || undefined,
+        linkedCheckId: checkId,
+        journalVoucherId: jvId,
+        journalVoucherNumber: jvNumber,
+        description: desc,
+        createdAt: nowIso,
       };
+
+      const journalVoucher: JournalVoucher = {
+        id: jvId,
+        voucherNumber: jvNumber,
+        date: input.date,
+        source: input.type === 'receipt' ? 'receipt' : 'payment',
+        linkedTransactionId: txId,
+        linkedTransactionNumber: voucherNumber,
+        linkedInvoiceId: input.linkedInvoiceId || undefined,
+        linkedInvoiceNumber: input.linkedInvoiceNumber || undefined,
+        linkedCheckId: checkId,
+        linkedCheckSerial: shouldAddCheck ? input.referenceNumber?.trim() || voucherNumber : undefined,
+        contactId: contact.id,
+        contactName: contact.name,
+        description:
+          input.type === 'receipt'
+            ? `سند اتوماتیک دریافت وجه ${voucherNumber} — ${contact.name}`
+            : `سند اتوماتیک پرداخت وجه ${voucherNumber} — ${contact.name}`,
+        lines: built.lines,
+        totalDebit: built.totalDebit,
+        totalCredit: built.totalCredit,
+        isBalanced: built.isBalanced,
+        createdAt: nowIso,
+      };
+
+      const newCheck: CheckRecord | null =
+        shouldAddCheck && checkId
+          ? {
+              id: checkId,
+              serialNumber: input.referenceNumber?.trim() || voucherNumber,
+              sayadId: input.sayadId?.trim() || undefined,
+              type: input.type === 'receipt' ? 'received' : 'paid',
+              status: 'in_hand',
+              bankName: input.bankName?.trim() || 'بانک نامشخص',
+              branchName: input.branchName?.trim() || undefined,
+              amount: Math.round(input.amount),
+              issueDate: input.date,
+              dueDate: input.dueDate || input.date,
+              contactId: contact.id,
+              contactName: contact.name,
+              description: desc,
+              linkedTransactionId: txId,
+              linkedInvoiceId: input.linkedInvoiceId || undefined,
+              linkedInvoiceNumber: input.linkedInvoiceNumber || undefined,
+              journalVoucherId: jvId,
+              journalVoucherNumber: jvNumber,
+              createdAt: nowIso,
+            }
+          : null;
 
       setState((prev) => ({
         ...prev,
         transactions: [tx, ...prev.transactions],
+        journalVouchers: [journalVoucher, ...prev.journalVouchers],
+        checks: newCheck ? [newCheck, ...(prev.checks ?? [])] : prev.checks,
+        invoices: input.linkedInvoiceId
+          ? prev.invoices.map((inv) =>
+              inv.id === input.linkedInvoiceId
+                ? { ...inv, paidAmount: Math.min(inv.totalAmount, inv.paidAmount + Math.round(input.amount)) }
+                : inv
+            )
+          : prev.invoices,
       }));
       notify(
-        `${input.type === 'receipt' ? 'سند دریافت' : 'سند پرداخت'} شماره ${tx.voucherNumber} ثبت شد.`
+        `${input.type === 'receipt' ? 'سند دریافت' : 'سند پرداخت'} ${tx.voucherNumber} و سند حسابداری ${jvNumber} ثبت شد.`
       );
       return tx;
     },
-    [state.contacts, state.transactions, notify]
+    [state.contacts, state.transactions, state.financialAccounts, state.journalVouchers, notify]
+  );
+
+  const addSplitTransactions = useCallback(
+    (params: {
+      type: TransactionType;
+      date: string;
+      contactId: string;
+      linkedInvoiceId?: string;
+      linkedInvoiceNumber?: string;
+      description: string;
+      lines: SplitTransactionLineInput[];
+    }): { ok: boolean; error?: string; transactions?: Transaction[]; voucher?: JournalVoucher } => {
+      const contact = state.contacts.find((c) => c.id === params.contactId);
+      if (!contact) return { ok: false, error: 'طرف‌حساب انتخاب‌شده معتبر نیست.' };
+      const validLines = params.lines.filter((l) => Math.round(l.amount) > 0);
+      if (validLines.length === 0) {
+        return { ok: false, error: 'حداقل یک ردیف با مبلغ بزرگتر از صفر وارد کنید.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const sameCount = state.transactions.filter((t) => t.type === params.type).length;
+      const prefix = params.type === 'receipt' ? 'د' : 'پ';
+      const base = params.type === 'receipt' ? 2001 : 1001;
+      const jvId = generateId('jv');
+      const jvNumber = getNextJournalVoucherNumber(state.journalVouchers);
+      const totalAmount = validLines.reduce((s, l) => s + Math.round(l.amount), 0);
+
+      const createdTxs: Transaction[] = [];
+      const createdChecks: CheckRecord[] = [];
+      const jvLines: JournalVoucher['lines'] = [];
+
+      validLines.forEach((line, idx) => {
+        const amt = Math.round(line.amount);
+        const txId = generateId('tx');
+        const voucherNumber = `${prefix}-${toPersianDigits(base + sameCount + idx)}`;
+        const resolvedAccount = line.financialAccountId
+          ? state.financialAccounts.find((a) => a.id === line.financialAccountId)
+          : getDefaultAccountForMethod(line.method, state.financialAccounts);
+
+        const acctCodeName = resolveTreasuryAccountCodeName(
+          line.method,
+          params.type,
+          contact.name,
+          state.financialAccounts,
+          resolvedAccount?.id ?? line.financialAccountId,
+          resolvedAccount?.name ?? line.financialAccountName
+        );
+        const checkId = line.method === 'check' ? generateId('chk') : undefined;
+        const lineDesc =
+          params.description.trim() ||
+          `${params.type === 'receipt' ? 'دریافت ترکیبی از' : 'پرداخت ترکیبی به'} ${contact.name}${params.linkedInvoiceNumber ? ` — فاکتور ${params.linkedInvoiceNumber}` : ''}`;
+
+        createdTxs.push({
+          id: txId,
+          voucherNumber,
+          type: params.type,
+          date: params.date,
+          contactId: contact.id,
+          contactName: contact.name,
+          amount: amt,
+          method: line.method,
+          fund: resolveFund(line.method),
+          financialAccountId: resolvedAccount?.id ?? line.financialAccountId,
+          financialAccountName: resolvedAccount?.name ?? line.financialAccountName,
+          referenceNumber: line.referenceNumber?.trim() || undefined,
+          dueDate: line.dueDate || undefined,
+          bankName: line.bankName?.trim() || undefined,
+          branchName: line.branchName?.trim() || undefined,
+          sayadId: line.sayadId?.trim() || undefined,
+          linkedInvoiceId: params.linkedInvoiceId || undefined,
+          linkedInvoiceNumber: params.linkedInvoiceNumber || undefined,
+          linkedCheckId: checkId,
+          journalVoucherId: jvId,
+          journalVoucherNumber: jvNumber,
+          description: lineDesc,
+          createdAt: nowIso,
+        });
+
+        if (checkId) {
+          createdChecks.push({
+            id: checkId,
+            serialNumber: line.referenceNumber?.trim() || voucherNumber,
+            sayadId: line.sayadId?.trim() || undefined,
+            type: params.type === 'receipt' ? 'received' : 'paid',
+            status: 'in_hand',
+            bankName: line.bankName?.trim() || 'بانک نامشخص',
+            branchName: line.branchName?.trim() || undefined,
+            amount: amt,
+            issueDate: params.date,
+            dueDate: line.dueDate || params.date,
+            contactId: contact.id,
+            contactName: contact.name,
+            description: lineDesc,
+            linkedTransactionId: txId,
+            linkedInvoiceId: params.linkedInvoiceId || undefined,
+            linkedInvoiceNumber: params.linkedInvoiceNumber || undefined,
+            journalVoucherId: jvId,
+            journalVoucherNumber: jvNumber,
+            createdAt: nowIso,
+          });
+        }
+
+        const refSuffix = line.referenceNumber ? ` (پیگیری: ${line.referenceNumber})` : '';
+        jvLines.push({
+          id: `jel-sp-${idx + 1}`,
+          accountCode: acctCodeName.accountCode,
+          accountName: acctCodeName.accountName,
+          description: `${params.type === 'receipt' ? 'دریافت' : 'پرداخت'} ${voucherNumber}${refSuffix}`,
+          debit: params.type === 'receipt' ? amt : 0,
+          credit: params.type === 'payment' ? amt : 0,
+        });
+      });
+
+      // Counterparty line balancing the compound journal entry
+      jvLines.push({
+        id: `jel-sp-cp`,
+        accountCode: params.type === 'receipt' ? '۱۱۲۱۰۱' : '۲۱۱۲۰۱',
+        accountName:
+          params.type === 'receipt'
+            ? `بدهکاران تجاری — ${contact.name}`
+            : `بستانکاران تجاری — ${contact.name}`,
+        description:
+          params.description.trim() ||
+          `${params.type === 'receipt' ? 'دریافت ترکیبی از' : 'پرداخت ترکیبی به'} ${contact.name}`,
+        debit: params.type === 'payment' ? totalAmount : 0,
+        credit: params.type === 'receipt' ? totalAmount : 0,
+      });
+
+      const journalVoucher: JournalVoucher = {
+        id: jvId,
+        voucherNumber: jvNumber,
+        date: params.date,
+        source: params.type === 'receipt' ? 'receipt' : 'payment',
+        linkedTransactionId: createdTxs[0].id,
+        linkedTransactionNumber:
+          createdTxs.length > 1
+            ? `${createdTxs[0].voucherNumber} (+${toPersianDigits(createdTxs.length - 1)})`
+            : createdTxs[0].voucherNumber,
+        linkedInvoiceId: params.linkedInvoiceId || undefined,
+        linkedInvoiceNumber: params.linkedInvoiceNumber || undefined,
+        linkedCheckId: createdChecks[0]?.id,
+        linkedCheckSerial: createdChecks[0]?.serialNumber,
+        contactId: contact.id,
+        contactName: contact.name,
+        description:
+          params.description.trim() ||
+          `سند مرکب ${params.type === 'receipt' ? 'دریافت' : 'پرداخت'} ترکیبی (${toPersianDigits(createdTxs.length)} ردیف) — ${contact.name}`,
+        lines: jvLines,
+        totalDebit: totalAmount,
+        totalCredit: totalAmount,
+        isBalanced: totalAmount > 0,
+        createdAt: nowIso,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        transactions: [...createdTxs, ...prev.transactions],
+        checks: createdChecks.length > 0 ? [...createdChecks, ...(prev.checks ?? [])] : prev.checks,
+        journalVouchers: [journalVoucher, ...prev.journalVouchers],
+        invoices: params.linkedInvoiceId
+          ? prev.invoices.map((inv) =>
+              inv.id === params.linkedInvoiceId
+                ? { ...inv, paidAmount: Math.min(inv.totalAmount, inv.paidAmount + totalAmount) }
+                : inv
+            )
+          : prev.invoices,
+      }));
+
+      notify(
+        `${toPersianDigits(createdTxs.length)} ردیف ${params.type === 'receipt' ? 'دریافت' : 'پرداخت'} و سند حسابداری ${jvNumber} ثبت شد.`
+      );
+      return { ok: true, transactions: createdTxs, voucher: journalVoucher };
+    },
+    [state.contacts, state.transactions, state.financialAccounts, state.journalVouchers, notify]
+  );
+
+  const importTransactionsBatch = useCallback(
+    (
+      rows: ImportTransactionRowInput[],
+      options: { skipDuplicates: boolean; autoCreateContacts: boolean }
+    ) => {
+      let added = 0;
+      let skipped = 0;
+      let failed = 0;
+
+      setState((prev) => {
+        const nextContacts = [...prev.contacts];
+        const nextTxs = [...prev.transactions];
+        const nextChecks = [...(prev.checks ?? [])];
+        const nextVouchers = [...prev.journalVouchers];
+        let voucherOffset = 0;
+
+        for (const row of rows) {
+          const amt = Math.round(row.amount);
+          if (!row.contactName.trim() || amt <= 0) {
+            failed += 1;
+            continue;
+          }
+
+          if (options.skipDuplicates) {
+            const dup = nextTxs.find(
+              (t) =>
+                (row.referenceNumber &&
+                  t.referenceNumber &&
+                  t.referenceNumber === row.referenceNumber.trim()) ||
+                (t.date === row.date &&
+                  t.amount === amt &&
+                  t.type === row.type &&
+                  t.contactName.trim().toLowerCase() === row.contactName.trim().toLowerCase())
+            );
+            if (dup) {
+              skipped += 1;
+              continue;
+            }
+          }
+
+          let contact = nextContacts.find(
+            (c) =>
+              c.name.trim().toLowerCase() === row.contactName.trim().toLowerCase() ||
+              (row.contactPhone && c.phone && c.phone.replace(/\D/g, '') === row.contactPhone.replace(/\D/g, ''))
+          );
+          if (!contact) {
+            if (!options.autoCreateContacts) {
+              failed += 1;
+              continue;
+            }
+            const nextCode = toPersianDigits(101 + nextContacts.length);
+            contact = {
+              id: generateId('cnt'),
+              code: nextCode,
+              name: row.contactName.trim(),
+              role: row.type === 'receipt' ? 'buyer' : 'seller',
+              phone: row.contactPhone?.trim() || '',
+              openingBalance: 0,
+              notes: 'ایجاد خودکار از ایمپورت اکسل دریافت و پرداخت',
+              createdAt: new Date().toISOString(),
+            };
+            nextContacts.unshift(contact);
+          }
+
+          const resolvedAcc = row.financialAccountName
+            ? prev.financialAccounts.find((a) =>
+                a.name.toLowerCase().includes(row.financialAccountName!.trim().toLowerCase())
+              )
+            : getDefaultAccountForMethod(row.method, prev.financialAccounts);
+
+          const sameCount = nextTxs.filter((t) => t.type === row.type).length;
+          const prefix = row.type === 'receipt' ? 'د' : 'پ';
+          const base = row.type === 'receipt' ? 2001 : 1001;
+          const txId = generateId('tx');
+          const voucherNumber =
+            row.voucherNumber?.trim() || `${prefix}-${toPersianDigits(base + sameCount)}`;
+
+          const linkedInv = row.linkedInvoiceNumber
+            ? prev.invoices.find((inv) => inv.invoiceNumber === row.linkedInvoiceNumber?.trim())
+            : undefined;
+
+          const jvId = generateId('jv');
+          const jvNumber = getNextJournalVoucherNumber(prev.journalVouchers, voucherOffset++);
+          const nowIso = new Date().toISOString();
+          const desc =
+            row.description.trim() ||
+            `${row.type === 'receipt' ? 'دریافت از' : 'پرداخت به'} ${contact.name} (ایمپورت اکسل)`;
+
+          const built = buildTransactionJournalLines({
+            txType: row.type,
+            voucherNumber,
+            contactName: contact.name,
+            amount: amt,
+            method: row.method,
+            financialAccounts: prev.financialAccounts,
+            financialAccountId: resolvedAcc?.id,
+            financialAccountName: resolvedAcc?.name ?? row.financialAccountName,
+            referenceNumber: row.referenceNumber,
+            linkedInvoiceNumber: linkedInv?.invoiceNumber ?? row.linkedInvoiceNumber,
+            description: desc,
+          });
+
+          const checkId = row.method === 'check' ? generateId('chk') : undefined;
+
+          nextTxs.unshift({
+            id: txId,
+            voucherNumber,
+            type: row.type,
+            date: row.date,
+            contactId: contact.id,
+            contactName: contact.name,
+            amount: amt,
+            method: row.method,
+            fund: resolveFund(row.method),
+            financialAccountId: resolvedAcc?.id,
+            financialAccountName: resolvedAcc?.name ?? row.financialAccountName,
+            referenceNumber: row.referenceNumber?.trim() || undefined,
+            dueDate: row.dueDate || undefined,
+            bankName: row.bankName?.trim() || undefined,
+            sayadId: row.sayadId?.trim() || undefined,
+            linkedInvoiceId: linkedInv?.id,
+            linkedInvoiceNumber: linkedInv?.invoiceNumber ?? row.linkedInvoiceNumber,
+            linkedCheckId: checkId,
+            journalVoucherId: jvId,
+            journalVoucherNumber: jvNumber,
+            description: desc,
+            createdAt: nowIso,
+          });
+
+          if (checkId) {
+            nextChecks.unshift({
+              id: checkId,
+              serialNumber: row.referenceNumber?.trim() || voucherNumber,
+              sayadId: row.sayadId?.trim() || undefined,
+              type: row.type === 'receipt' ? 'received' : 'paid',
+              status: 'in_hand',
+              bankName: row.bankName?.trim() || 'بانک نامشخص',
+              amount: amt,
+              issueDate: row.date,
+              dueDate: row.dueDate || row.date,
+              contactId: contact.id,
+              contactName: contact.name,
+              description: desc,
+              linkedTransactionId: txId,
+              linkedInvoiceId: linkedInv?.id,
+              linkedInvoiceNumber: linkedInv?.invoiceNumber,
+              journalVoucherId: jvId,
+              journalVoucherNumber: jvNumber,
+              createdAt: nowIso,
+            });
+          }
+
+          nextVouchers.unshift({
+            id: jvId,
+            voucherNumber: jvNumber,
+            date: row.date,
+            source: row.type === 'receipt' ? 'receipt' : 'payment',
+            linkedTransactionId: txId,
+            linkedTransactionNumber: voucherNumber,
+            linkedInvoiceId: linkedInv?.id,
+            linkedInvoiceNumber: linkedInv?.invoiceNumber ?? row.linkedInvoiceNumber,
+            linkedCheckId: checkId,
+            contactId: contact.id,
+            contactName: contact.name,
+            description: `${row.type === 'receipt' ? 'سند اتوماتیک دریافت' : 'سند اتوماتیک پرداخت'} ${voucherNumber} — ${contact.name}`,
+            lines: built.lines,
+            totalDebit: built.totalDebit,
+            totalCredit: built.totalCredit,
+            isBalanced: built.isBalanced,
+            createdAt: nowIso,
+          });
+
+          added += 1;
+        }
+
+        return {
+          ...prev,
+          contacts: nextContacts,
+          transactions: nextTxs,
+          checks: nextChecks,
+          journalVouchers: nextVouchers,
+        };
+      });
+
+      notify(
+        `ایمپورت تکمیل شد: ${toPersianDigits(added)} سند و سند حسابداری ثبت، ${toPersianDigits(skipped)} تکراری رد و ${toPersianDigits(failed)} نامعتبر.`
+      );
+      return { added, skipped, failed };
+    },
+    [notify]
   );
 
   const deleteTransaction = useCallback(
@@ -857,6 +1477,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setState((prev) => ({
         ...prev,
         transactions: prev.transactions.filter((t) => t.id !== id),
+        checks: target.linkedCheckId
+          ? (prev.checks ?? []).filter((c) => c.id !== target.linkedCheckId)
+          : prev.checks,
+        journalVouchers: target.journalVoucherId
+          ? prev.journalVouchers.filter(
+              (jv) =>
+                jv.id !== target.journalVoucherId ||
+                jv.source === 'sale_invoice' ||
+                jv.source === 'purchase_invoice'
+            )
+          : prev.journalVouchers,
         invoices: target.linkedInvoiceId
           ? prev.invoices.map((inv) =>
               inv.id === target.linkedInvoiceId
@@ -865,10 +1496,253 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             )
           : prev.invoices,
       }));
-      notify(`سند ${target.voucherNumber} حذف شد.`, 'info');
+      notify(`سند ${target.voucherNumber} و سند حسابداری مرتبط حذف شد.`, 'info');
     },
     [state.transactions, notify]
   );
+
+  const addManualJournalVoucher = useCallback(
+    (
+      input: CreateManualVoucherInput
+    ): { ok: boolean; error?: string; voucher?: JournalVoucher } => {
+      const validLines = input.lines
+        .filter((l) => l.accountCode.trim() && l.accountName.trim() && (l.debit > 0 || l.credit > 0))
+        .map((l, idx) => ({
+          id: `jel-m-${idx + 1}`,
+          accountCode: l.accountCode.trim(),
+          accountName: l.accountName.trim(),
+          description: l.description.trim() || input.description.trim(),
+          debit: Math.max(0, Math.round(l.debit)),
+          credit: Math.max(0, Math.round(l.credit)),
+        }));
+      if (validLines.length < 2) {
+        return { ok: false, error: 'سند دستی باید حداقل شامل دو سطر (بدهکار و بستانکار) باشد.' };
+      }
+      const totalDebit = validLines.reduce((s, l) => s + l.debit, 0);
+      const totalCredit = validLines.reduce((s, l) => s + l.credit, 0);
+      if (totalDebit <= 0 || totalDebit !== totalCredit) {
+        return {
+          ok: false,
+          error: `سند تراز نیست (اختلاف: ${toPersianDigits(Math.abs(totalDebit - totalCredit))} تومان).`,
+        };
+      }
+      const contact = input.contactId
+        ? state.contacts.find((c) => c.id === input.contactId)
+        : undefined;
+      const voucher: JournalVoucher = {
+        id: generateId('jv-man'),
+        voucherNumber: getNextJournalVoucherNumber(state.journalVouchers),
+        date: input.date,
+        source: 'manual',
+        contactId: contact?.id,
+        contactName: contact?.name,
+        description: input.description.trim() || 'سند حسابداری دستی',
+        lines: validLines,
+        totalDebit,
+        totalCredit,
+        isBalanced: true,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: [voucher, ...prev.journalVouchers],
+      }));
+      notify(`سند حسابداری دستی ${voucher.voucherNumber} ثبت شد.`);
+      return { ok: true, voucher };
+    },
+    [state.contacts, state.journalVouchers, notify]
+  );
+
+  const deleteManualJournalVoucher = useCallback(
+    (id: string): boolean => {
+      const target = state.journalVouchers.find((v) => v.id === id);
+      if (!target) return false;
+      if (target.source !== 'manual') {
+        notify('فقط اسناد دستی از این بخش قابل حذف هستند؛ اسناد خودکار از ماژول مبدأ ابطال می‌شوند.', 'error');
+        return false;
+      }
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: prev.journalVouchers.filter((v) => v.id !== id),
+      }));
+      notify(`سند دستی ${target.voucherNumber} حذف شد.`, 'info');
+      return true;
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const syncMissingJournalVouchers = useCallback((): { created: number; linked: number } => {
+    let created = 0;
+    let linked = 0;
+
+    setState((prev) => {
+      const nextVouchers = [...prev.journalVouchers];
+      let offset = 0;
+
+      // 1. Ensure all invoices have linked journal vouchers
+      const nextInvoices = prev.invoices.map((inv) => {
+        const existing = nextVouchers.find((v) => v.linkedInvoiceId === inv.id);
+        if (existing) {
+          if (inv.journalVoucherId !== existing.id) linked += 1;
+          return {
+            ...inv,
+            journalVoucherId: existing.id,
+            journalVoucherNumber: existing.voucherNumber,
+          };
+        }
+        const jvId = generateId('jv');
+        const jvNumber = getNextJournalVoucherNumber(prev.journalVouchers, offset++);
+        const built = buildInvoiceJournalLines({
+          invoiceType: inv.type,
+          invoiceNumber: inv.invoiceNumber,
+          contactName: inv.contactName,
+          subtotal: inv.subtotal,
+          discount: inv.discount,
+          taxAmount: inv.taxAmount,
+          serviceFee: inv.serviceFee,
+          hourlyFee: inv.hourlyFee,
+          packagingFee: inv.packagingFee,
+          deliveryFee: inv.deliveryFee,
+          settlementLines: inv.settlementLines ?? [],
+          financialAccounts: prev.financialAccounts,
+        });
+        nextVouchers.unshift({
+          id: jvId,
+          voucherNumber: jvNumber,
+          date: inv.date,
+          source: inv.type === 'sale' ? 'sale_invoice' : 'purchase_invoice',
+          linkedInvoiceId: inv.id,
+          linkedInvoiceNumber: inv.invoiceNumber,
+          contactId: inv.contactId,
+          contactName: inv.contactName,
+          description: `سند اتوماتیک ${inv.type === 'sale' ? 'فاکتور فروش' : 'فاکتور خرید'} ${inv.invoiceNumber}`,
+          lines: built.lines,
+          totalDebit: built.totalDebit,
+          totalCredit: built.totalCredit,
+          isBalanced: built.isBalanced,
+          createdAt: inv.createdAt,
+        });
+        created += 1;
+        return { ...inv, journalVoucherId: jvId, journalVoucherNumber: jvNumber };
+      });
+
+      // 2. Ensure all standalone transactions have linked journal vouchers
+      const { newVouchers: txVouchers, txLinks } = buildVouchersForUnlinkedTransactions(
+        prev.transactions,
+        nextVouchers,
+        prev.financialAccounts
+      );
+      created += txVouchers.length;
+      nextVouchers.unshift(...txVouchers);
+
+      const nextTransactions = prev.transactions.map((tx) => {
+        if (tx.journalVoucherId) return tx;
+        const direct = txLinks.get(tx.id);
+        if (direct) {
+          linked += 1;
+          return { ...tx, journalVoucherId: direct.id, journalVoucherNumber: direct.number };
+        }
+        if (tx.linkedInvoiceId) {
+          const invJv = nextVouchers.find((v) => v.linkedInvoiceId === tx.linkedInvoiceId);
+          if (invJv) {
+            linked += 1;
+            return { ...tx, journalVoucherId: invJv.id, journalVoucherNumber: invJv.voucherNumber };
+          }
+        }
+        return tx;
+      });
+
+      // 3. Ensure non-opening, standalone checks have linked journal vouchers
+      const nextChecks = (prev.checks ?? []).map((chk) => {
+        if (chk.isOpening || chk.linkedTransactionId) return chk;
+        const existing = nextVouchers.find((v) => v.linkedCheckId === chk.id);
+        if (existing) {
+          if (chk.journalVoucherId !== existing.id) linked += 1;
+          return {
+            ...chk,
+            journalVoucherId: existing.id,
+            journalVoucherNumber: existing.voucherNumber,
+          };
+        }
+        const built = buildCheckEventJournalLines({
+          check: chk,
+          event: 'register',
+          financialAccounts: prev.financialAccounts,
+        });
+        if (!built) return chk;
+        const jvId = generateId('jv');
+        const jvNumber = getNextJournalVoucherNumber(nextVouchers);
+        nextVouchers.unshift({
+          id: jvId,
+          voucherNumber: jvNumber,
+          date: chk.issueDate || todayISODate(),
+          source: 'check',
+          linkedCheckId: chk.id,
+          linkedCheckSerial: chk.serialNumber,
+          contactId: chk.contactId,
+          contactName: chk.contactName,
+          description: built.description,
+          lines: built.lines,
+          totalDebit: built.totalDebit,
+          totalCredit: built.totalCredit,
+          isBalanced: built.isBalanced,
+          createdAt: chk.createdAt,
+        });
+        created += 1;
+        return { ...chk, journalVoucherId: jvId, journalVoucherNumber: jvNumber };
+      });
+
+      // 4. Ensure stock adjustment movements have linked journal vouchers
+      const nextMovements = prev.stockMovements.map((m) => {
+        if (m.type !== 'adjustment_in' && m.type !== 'adjustment_out') return m;
+        const existing = nextVouchers.find((v) => v.linkedStockMovementId === m.id);
+        if (existing) {
+          if (m.journalVoucherId !== existing.id) linked += 1;
+          return {
+            ...m,
+            journalVoucherId: existing.id,
+            journalVoucherNumber: existing.voucherNumber,
+          };
+        }
+        const built = buildStockAdjustmentJournalLines({ movement: m });
+        if (!built) return m;
+        const jvId = generateId('jv');
+        const jvNumber = getNextJournalVoucherNumber(nextVouchers);
+        nextVouchers.unshift({
+          id: jvId,
+          voucherNumber: jvNumber,
+          date: m.date,
+          source: 'stock_adjustment',
+          linkedStockMovementId: m.id,
+          description: m.note ? `${built.description} (${m.note})` : built.description,
+          lines: built.lines,
+          totalDebit: built.totalDebit,
+          totalCredit: built.totalCredit,
+          isBalanced: built.isBalanced,
+          createdAt: m.createdAt,
+        });
+        created += 1;
+        return { ...m, journalVoucherId: jvId, journalVoucherNumber: jvNumber };
+      });
+
+      return {
+        ...prev,
+        invoices: nextInvoices,
+        transactions: nextTransactions,
+        checks: nextChecks,
+        stockMovements: nextMovements,
+        journalVouchers: nextVouchers,
+      };
+    });
+
+    notify(
+      created > 0 || linked > 0
+        ? `همگام‌سازی انجام شد: ${toPersianDigits(created)} سند جدید صادر و ${toPersianDigits(linked)} ارتباط اصلاح شد.`
+        : 'تمامی عملیات و فاکتورها دارای سند حسابداری معتبر و متصل هستند.',
+      created > 0 || linked > 0 ? 'success' : 'info'
+    );
+    return { created, linked };
+  }, [notify]);
 
   const updateSettings = useCallback(
     (input: Partial<StoreSettings>) => {
@@ -1055,9 +1929,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (!input.amount || input.amount <= 0) return { ok: false, error: 'مبلغ چک باید بزرگتر از صفر باشد.' };
       if (!input.dueDate) return { ok: false, error: 'تاریخ سررسید چک الزامی است.' };
 
+      const checkId = generateId('chk');
+      const nowIso = new Date().toISOString();
       const newCheck: CheckRecord = {
         ...input,
-        id: generateId('chk'),
+        id: checkId,
         serialNumber: serial,
         bankName: bank,
         contactName,
@@ -1066,19 +1942,59 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         accountNumber: input.accountNumber?.trim() || undefined,
         endorsedTo: input.endorsedTo?.trim() || undefined,
         description: input.description?.trim() || undefined,
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       };
+
+      const builtVoucher =
+        !input.isOpening && !input.linkedTransactionId
+          ? buildCheckEventJournalLines({
+              check: newCheck,
+              event: 'register',
+              financialAccounts: state.financialAccounts,
+            })
+          : null;
+      const voucherId = builtVoucher ? generateId('jv') : undefined;
+      const voucherNumber = builtVoucher
+        ? getNextJournalVoucherNumber(state.journalVouchers)
+        : undefined;
+      if (voucherId && voucherNumber) {
+        newCheck.journalVoucherId = voucherId;
+        newCheck.journalVoucherNumber = voucherNumber;
+      }
+
+      const newVoucher: JournalVoucher | null =
+        builtVoucher && voucherId && voucherNumber
+          ? {
+              id: voucherId,
+              voucherNumber,
+              date: input.issueDate || todayISODate(),
+              source: 'check',
+              linkedCheckId: checkId,
+              linkedCheckSerial: serial,
+              contactId: input.contactId,
+              contactName,
+              description: builtVoucher.description,
+              lines: builtVoucher.lines,
+              totalDebit: builtVoucher.totalDebit,
+              totalCredit: builtVoucher.totalCredit,
+              isBalanced: builtVoucher.isBalanced,
+              createdAt: nowIso,
+            }
+          : null;
 
       setState((prev) => ({
         ...prev,
         checks: [newCheck, ...(prev.checks ?? [])],
+        journalVouchers: newVoucher ? [newVoucher, ...prev.journalVouchers] : prev.journalVouchers,
       }));
       notify(
-        `${input.type === 'received' ? 'چک دریافتی' : 'چک پرداختی'} به شماره ${serial} ثبت شد.`
+        newVoucher
+          ? `${input.type === 'received' ? 'چک دریافتی' : 'چک پرداختی'} ${serial} و سند حسابداری ${newVoucher.voucherNumber} ثبت شد.`
+          : `${input.type === 'received' ? 'چک دریافتی' : 'چک پرداختی'} به شماره ${serial} ثبت شد.`
       );
       return { ok: true };
     },
-    [notify]
+    [state.financialAccounts, state.journalVouchers, notify]
   );
 
   const updateCheck = useCallback(
@@ -1112,13 +2028,63 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         endorsed: 'خرج‌شده',
         cancelled: 'باطل‌شده',
       };
+      const target = (state.checks ?? []).find((c) => c.id === id);
+      if (!target || target.status === status) return;
+
+      const builtVoucher = buildCheckEventJournalLines({
+        check: target,
+        event: status,
+        financialAccounts: state.financialAccounts,
+      });
+      const voucherId = builtVoucher ? generateId('jv') : undefined;
+      const voucherNumber = builtVoucher
+        ? getNextJournalVoucherNumber(state.journalVouchers)
+        : undefined;
+      const newVoucher: JournalVoucher | null =
+        builtVoucher && voucherId && voucherNumber
+          ? {
+              id: voucherId,
+              voucherNumber,
+              date: todayISODate(),
+              source: 'check',
+              linkedCheckId: target.id,
+              linkedCheckSerial: target.serialNumber,
+              linkedTransactionId: target.linkedTransactionId,
+              linkedInvoiceId: target.linkedInvoiceId,
+              linkedInvoiceNumber: target.linkedInvoiceNumber,
+              contactId: target.contactId,
+              contactName: target.contactName,
+              description: builtVoucher.description,
+              lines: builtVoucher.lines,
+              totalDebit: builtVoucher.totalDebit,
+              totalCredit: builtVoucher.totalCredit,
+              isBalanced: builtVoucher.isBalanced,
+              createdAt: new Date().toISOString(),
+            }
+          : null;
+
       setState((prev) => ({
         ...prev,
-        checks: (prev.checks ?? []).map((c) => (c.id === id ? { ...c, status } : c)),
+        checks: (prev.checks ?? []).map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                status,
+                journalVoucherId: voucherId ?? c.journalVoucherId,
+                journalVoucherNumber: voucherNumber ?? c.journalVoucherNumber,
+              }
+            : c
+        ),
+        journalVouchers: newVoucher ? [newVoucher, ...prev.journalVouchers] : prev.journalVouchers,
       }));
-      notify(`وضعیت چک به «${labels[status]}» تغییر یافت.`, 'info');
+      notify(
+        newVoucher
+          ? `وضعیت چک به «${labels[status]}» تغییر یافت و سند ${newVoucher.voucherNumber} صادر شد.`
+          : `وضعیت چک به «${labels[status]}» تغییر یافت.`,
+        'info'
+      );
     },
-    [notify]
+    [state.checks, state.financialAccounts, state.journalVouchers, notify]
   );
 
   const deleteCheck = useCallback(
@@ -1128,8 +2094,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setState((prev) => ({
         ...prev,
         checks: (prev.checks ?? []).filter((c) => c.id !== id),
+        journalVouchers: prev.journalVouchers.filter(
+          (jv) => !(jv.source === 'check' && jv.linkedCheckId === id)
+        ),
       }));
-      notify(`چک شماره ${target.serialNumber} حذف شد.`, 'info');
+      notify(`چک شماره ${target.serialNumber} و اسناد حسابداری مرتبط حذف شد.`, 'info');
     },
     [state.checks, notify]
   );
@@ -1819,7 +2788,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createInvoice,
         deleteInvoice,
         addTransaction,
+        addSplitTransactions,
+        importTransactionsBatch,
         deleteTransaction,
+        addManualJournalVoucher,
+        deleteManualJournalVoucher,
+        syncMissingJournalVouchers,
         updateSettings,
         addAccount,
         updateAccount,

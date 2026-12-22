@@ -1,15 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  BookOpen,
   FileCheck2,
   Pencil,
   Plus,
+  ReceiptText,
   RotateCcw,
   Search,
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
-import type { CheckRecord, CheckStatus, CheckType } from '../types/store';
+import type { CheckRecord, CheckStatus, CheckType, Invoice, JournalVoucher } from '../types/store';
 import {
   formatJalaliDate,
   formatToman,
@@ -18,6 +20,8 @@ import {
 } from '../utils/format';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
+import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
+import { InvoicePreviewModal } from './InvoicePreviewModal';
 
 type OriginFilter = 'all' | 'opening' | 'regular';
 type DueWindowFilter = 'all' | 'overdue' | 'upcoming_7' | 'future';
@@ -106,6 +110,8 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
   const [modalOpen, setModalOpen] = useState(false);
   const [editingCheck, setEditingCheck] = useState<CheckRecord | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<CheckRecord | null>(null);
+  const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
   const [formError, setFormError] = useState('');
 
   // Form fields
@@ -785,6 +791,44 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
                         <div className="text-[11px] text-slate-500 mt-0.5">
                           {chk.endorsedTo ? `خرج‌شده به: ${chk.endorsedTo}` : chk.description || '—'}
                         </div>
+                        {(chk.journalVoucherNumber || chk.linkedInvoiceNumber) && (
+                          <div className="flex flex-wrap items-center gap-1 mt-1 tabular-nums">
+                            {chk.journalVoucherNumber && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const found = state.journalVouchers.find(
+                                    (v) =>
+                                      v.id === chk.journalVoucherId ||
+                                      v.linkedCheckId === chk.id
+                                  );
+                                  if (found) setPreviewVoucher(found);
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 hover:bg-indigo-100 border border-indigo-200 text-[10px] font-semibold"
+                                title="مشاهده سند حسابداری مرتبط"
+                              >
+                                <BookOpen className="w-2.5 h-2.5" />
+                                <span>{chk.journalVoucherNumber}</span>
+                              </button>
+                            )}
+                            {chk.linkedInvoiceNumber && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const found = state.invoices.find(
+                                    (inv) => inv.id === chk.linkedInvoiceId
+                                  );
+                                  if (found) setPreviewInvoice(found);
+                                }}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 hover:bg-teal-100 border border-teal-200 text-[10px] font-semibold"
+                                title="مشاهده فاکتور مرتبط"
+                              >
+                                <ReceiptText className="w-2.5 h-2.5" />
+                                <span>{chk.linkedInvoiceNumber}</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap tabular-nums">
                         <div
@@ -1145,6 +1189,19 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
           </div>
         )}
       </Modal>
+
+      <JournalVoucherPreviewModal
+        voucher={previewVoucher}
+        onClose={() => setPreviewVoucher(null)}
+        onOpenInvoice={(invId) => {
+          const found = state.invoices.find((i) => i.id === invId);
+          if (found) setPreviewInvoice(found);
+        }}
+      />
+      <InvoicePreviewModal
+        invoice={previewInvoice}
+        onClose={() => setPreviewInvoice(null)}
+      />
     </div>
   );
 };

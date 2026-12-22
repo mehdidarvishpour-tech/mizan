@@ -1,4 +1,6 @@
 import type {
+  CheckRecord,
+  CheckStatus,
   FinancialAccount,
   Invoice,
   InvoiceSettlementLine,
@@ -6,8 +8,29 @@ import type {
   JournalEntryLine,
   JournalVoucher,
   PaymentMethod,
+  StockMovement,
+  Transaction,
+  TransactionType,
 } from '../types/store';
 import { getPaymentMethodLabel, toPersianDigits } from './format';
+
+/**
+ * Computes next sequential Persian voucher number (س-۱۰۰۱, س-۱۰۰۲, ...)
+ */
+export function getNextJournalVoucherNumber(existing: JournalVoucher[], offset = 0): string {
+  let maxNum = 1000;
+  for (const v of existing) {
+    const en = String(v.voucherNumber ?? '').replace(/[۰-۹]/g, (d) =>
+      String(d.charCodeAt(0) - 1776)
+    );
+    const match = en.match(/(\d+)/);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n > maxNum) maxNum = n;
+    }
+  }
+  return `س-${toPersianDigits(maxNum + 1 + offset)}`;
+}
 
 /**
  * Returns active financial accounts eligible for a given payment method.
@@ -39,36 +62,60 @@ export function getDefaultAccountForMethod(
   return eligible.find((a) => a.isDefault) ?? eligible[0];
 }
 
+export function resolveTreasuryAccountCodeName(
+  method: PaymentMethod,
+  direction: TransactionType,
+  contactName: string,
+  financialAccounts: FinancialAccount[],
+  financialAccountId?: string,
+  financialAccountName?: string
+): { accountCode: string; accountName: string } {
+  if (financialAccountId) {
+    const matched = financialAccounts.find((a) => a.id === financialAccountId);
+    if (matched) {
+      return { accountCode: matched.code, accountName: matched.name };
+    }
+  }
+  if (financialAccountName && method !== 'check' && method !== 'barter') {
+    const matchedByName = financialAccounts.find((a) => a.name === financialAccountName);
+    if (matchedByName) {
+      return { accountCode: matchedByName.code, accountName: matchedByName.name };
+    }
+  }
+  switch (method) {
+    case 'cash':
+      return { accountCode: '۱۱۱۱۰۱', accountName: financialAccountName || 'صندوق فروشگاه (نقدی)' };
+    case 'pos':
+      return { accountCode: '۱۱۱۱۰۲', accountName: financialAccountName || 'بانک کارت‌خوان (پوز)' };
+    case 'card_to_card':
+      return { accountCode: '۱۱۱۱۰۲', accountName: financialAccountName || 'بانک کارت‌به‌کارت' };
+    case 'bank_transfer':
+      return { accountCode: '۱۱۱۱۰۲', accountName: financialAccountName || 'حساب بانکی / شبا' };
+    case 'check':
+      return direction === 'receipt'
+        ? { accountCode: '۱۱۲۱۰۲', accountName: 'چک‌های دریافتنی نزد صندوق' }
+        : { accountCode: '۲۱۱۲۰۲', accountName: 'چک‌های پرداختنی' };
+    case 'barter':
+      return direction === 'receipt'
+        ? { accountCode: '۱۱۲۹۰۱', accountName: `حساب تهاتر و پایاپای — ${contactName}` }
+        : { accountCode: '۲۱۱۹۰۱', accountName: `حساب تهاتر و پایاپای — ${contactName}` };
+  }
+}
+
 function resolveSettlementAccountCodeName(
   line: InvoiceSettlementLine,
   invoiceType: InvoiceType,
   contactName: string,
   financialAccounts: FinancialAccount[]
 ): { accountCode: string; accountName: string } {
-  if (line.financialAccountId) {
-    const matched = financialAccounts.find((a) => a.id === line.financialAccountId);
-    if (matched) {
-      return { accountCode: matched.code, accountName: matched.name };
-    }
-  }
-  switch (line.method) {
-    case 'cash':
-      return { accountCode: '۱۱۱۱۰۱', accountName: 'صندوق فروشگاه (نقدی)' };
-    case 'pos':
-      return { accountCode: '۱۱۱۱۰۲', accountName: 'بانک کارت‌خوان (پوز)' };
-    case 'card_to_card':
-      return { accountCode: '۱۱۱۱۰۲', accountName: 'بانک کارت‌به‌کارت' };
-    case 'bank_transfer':
-      return { accountCode: '۱۱۱۱۰۲', accountName: 'حساب بانکی / شبا' };
-    case 'check':
-      return invoiceType === 'sale'
-        ? { accountCode: '۱۱۲۱۰۲', accountName: 'چک‌های دریافتنی نزد صندوق' }
-        : { accountCode: '۲۱۱۲۰۲', accountName: 'چک‌های پرداختنی' };
-    case 'barter':
-      return invoiceType === 'sale'
-        ? { accountCode: '۱۱۲۹۰۱', accountName: `حساب تهاتر و پایاپای — ${contactName}` }
-        : { accountCode: '۲۱۱۹۰۱', accountName: `حساب تهاتر و پایاپای — ${contactName}` };
-  }
+  return resolveTreasuryAccountCodeName(
+    line.method,
+    invoiceType === 'sale' ? 'receipt' : 'payment',
+    contactName,
+    financialAccounts,
+    line.financialAccountId,
+    line.financialAccountName
+  );
 }
 
 export interface BuildInvoiceJournalParams {
@@ -150,7 +197,6 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
   };
 
   if (invoiceType === 'sale') {
-    // Debit side: discount + settlements + remaining receivable
     if (safeDiscount > 0) {
       pushLine(
         '۴۱۲',
@@ -187,7 +233,6 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
       );
     }
 
-    // Credit side: gross sales revenue + VAT
     pushLine(
       '۴۱۱',
       'فروش نقدی و نسیه فروشگاه',
@@ -205,7 +250,6 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
       );
     }
   } else {
-    // Purchase invoice: Debit Inventory + VAT
     pushLine(
       '۱۱۳۱۰۱',
       'موجودی کالا / خرید کالا',
@@ -223,7 +267,6 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
       );
     }
 
-    // Credit side: settlements + remaining payable
     let remainingCap = totalAmount;
     for (const st of validSettlements) {
       const capped = Math.min(Math.round(st.amount), remainingCap);
@@ -264,6 +307,371 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
     totalDebit,
     totalCredit,
     isBalanced: totalDebit === totalCredit && totalDebit > 0,
+  };
+}
+
+/**
+ * Generates a balanced double-entry journal voucher for a standalone Receipt or Payment transaction.
+ */
+export function buildTransactionJournalLines(params: {
+  txType: TransactionType;
+  voucherNumber: string;
+  contactName: string;
+  amount: number;
+  method: PaymentMethod;
+  financialAccounts: FinancialAccount[];
+  financialAccountId?: string;
+  financialAccountName?: string;
+  referenceNumber?: string;
+  linkedInvoiceNumber?: string;
+  description?: string;
+}): {
+  lines: JournalEntryLine[];
+  totalDebit: number;
+  totalCredit: number;
+  isBalanced: boolean;
+} {
+  const amt = Math.max(0, Math.round(params.amount));
+  const treasuryAcc = resolveTreasuryAccountCodeName(
+    params.method,
+    params.txType,
+    params.contactName,
+    params.financialAccounts,
+    params.financialAccountId,
+    params.financialAccountName
+  );
+  const refSuffix = params.referenceNumber ? ` (پیگیری: ${params.referenceNumber})` : '';
+  const invSuffix = params.linkedInvoiceNumber ? ` — بابت فاکتور ${params.linkedInvoiceNumber}` : '';
+  const detailText =
+    params.description?.trim() ||
+    `${params.txType === 'receipt' ? 'دریافت' : 'پرداخت'} ${getPaymentMethodLabel(params.method)}${invSuffix}${refSuffix}`;
+
+  const lines: JournalEntryLine[] = [];
+  if (amt > 0) {
+    if (params.txType === 'receipt') {
+      // Receipt: Debit Cash/Bank/Checks Received, Credit Accounts Receivable (Customer)
+      lines.push({
+        id: 'jel-tx-1',
+        accountCode: treasuryAcc.accountCode,
+        accountName: treasuryAcc.accountName,
+        description: `دریافت ${getPaymentMethodLabel(params.method)} — سند ${params.voucherNumber}${refSuffix}`,
+        debit: amt,
+        credit: 0,
+      });
+      lines.push({
+        id: 'jel-tx-2',
+        accountCode: '۱۱۲۱۰۱',
+        accountName: `بدهکاران تجاری — ${params.contactName}`,
+        description: detailText,
+        debit: 0,
+        credit: amt,
+      });
+    } else {
+      // Payment: Debit Accounts Payable (Supplier), Credit Cash/Bank/Checks Payable
+      lines.push({
+        id: 'jel-tx-1',
+        accountCode: '۲۱۱۲۰۱',
+        accountName: `بستانکاران تجاری — ${params.contactName}`,
+        description: detailText,
+        debit: amt,
+        credit: 0,
+      });
+      lines.push({
+        id: 'jel-tx-2',
+        accountCode: treasuryAcc.accountCode,
+        accountName: treasuryAcc.accountName,
+        description: `پرداخت ${getPaymentMethodLabel(params.method)} — سند ${params.voucherNumber}${refSuffix}`,
+        debit: 0,
+        credit: amt,
+      });
+    }
+  }
+
+  const totalDebit = lines.reduce((sum, l) => sum + l.debit, 0);
+  const totalCredit = lines.reduce((sum, l) => sum + l.credit, 0);
+  return {
+    lines,
+    totalDebit,
+    totalCredit,
+    isBalanced: totalDebit === totalCredit && totalDebit > 0,
+  };
+}
+
+/**
+ * Generates a balanced double-entry journal voucher for check lifecycle events.
+ */
+export function buildCheckEventJournalLines(params: {
+  check: CheckRecord;
+  event: 'register' | CheckStatus;
+  financialAccounts: FinancialAccount[];
+}): {
+  lines: JournalEntryLine[];
+  totalDebit: number;
+  totalCredit: number;
+  isBalanced: boolean;
+  description: string;
+} | null {
+  const { check, event, financialAccounts } = params;
+  const amt = Math.max(0, Math.round(check.amount));
+  if (amt <= 0) return null;
+
+  const defaultBank =
+    financialAccounts.find((a) => a.isActive && a.type !== 'cash' && a.isDefault) ??
+    financialAccounts.find((a) => a.isActive && a.type !== 'cash');
+  const bankCode = defaultBank?.code ?? '۱۱۱۱۰۲';
+  const bankName = defaultBank?.name ?? `حساب بانکی (${check.bankName})`;
+
+  const lines: JournalEntryLine[] = [];
+  let description = '';
+
+  if (check.type === 'received') {
+    if (event === 'register' || event === 'in_hand') {
+      description = `ثبت چک دریافتی شماره ${check.serialNumber} از ${check.contactName}`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۱۱۲۱۰۲',
+          accountName: 'چک‌های دریافتنی نزد صندوق',
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۱۱۲۱۰۱',
+          accountName: `بدهکاران تجاری — ${check.contactName}`,
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else if (event === 'in_transit') {
+      description = `واگذاری چک دریافتی ${check.serialNumber} به بانک (در جریان وصول)`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۱۱۲۱۰۳',
+          accountName: 'چک‌های در جریان وصول (بین راهی)',
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۱۱۲۱۰۲',
+          accountName: 'چک‌های دریافتنی نزد صندوق',
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else if (event === 'cleared') {
+      description = `وصول چک دریافتی شماره ${check.serialNumber} (${check.bankName})`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: bankCode,
+          accountName: bankName,
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۱۱۲۱۰۲',
+          accountName: 'چک‌های دریافتنی نزد صندوق / بین راهی',
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else if (event === 'bounced') {
+      description = `برگشت چک دریافتی شماره ${check.serialNumber} — بازگشت به بدهکاری ${check.contactName}`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۱۱۲۱۰۱',
+          accountName: `بدهکاران تجاری — ${check.contactName}`,
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۱۱۲۱۰۲',
+          accountName: 'چک‌های دریافتنی نزد صندوق / برگشتی',
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else if (event === 'endorsed') {
+      const targetName = check.endorsedTo || 'طرف‌حساب دوم';
+      description = `خرج و واگذاری چک ${check.serialNumber} به ${targetName}`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۲۱۱۲۰۱',
+          accountName: `بستانکاران تجاری — ${targetName}`,
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۱۱۲۱۰۲',
+          accountName: 'چک‌های دریافتنی نزد صندوق',
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else {
+      return null;
+    }
+  } else {
+    // Paid check
+    if (event === 'register' || event === 'in_hand') {
+      description = `صدور چک پرداختی شماره ${check.serialNumber} در وجه ${check.contactName}`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۲۱۱۲۰۱',
+          accountName: `بستانکاران تجاری — ${check.contactName}`,
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۲۱۱۲۰۲',
+          accountName: 'چک‌های پرداختنی',
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else if (event === 'cleared') {
+      description = `پاس شدن چک پرداختی شماره ${check.serialNumber} (${check.bankName})`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۲۱۱۲۰۲',
+          accountName: 'چک‌های پرداختنی',
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: bankCode,
+          accountName: bankName,
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else if (event === 'bounced' || event === 'cancelled') {
+      description = `${event === 'bounced' ? 'برگشت' : 'ابطال'} چک پرداختی شماره ${check.serialNumber} — ${check.contactName}`;
+      lines.push(
+        {
+          id: 'jel-chk-1',
+          accountCode: '۲۱۱۲۰۲',
+          accountName: 'چک‌های پرداختنی',
+          description,
+          debit: amt,
+          credit: 0,
+        },
+        {
+          id: 'jel-chk-2',
+          accountCode: '۲۱۱۲۰۱',
+          accountName: `بستانکاران تجاری — ${check.contactName}`,
+          description,
+          debit: 0,
+          credit: amt,
+        }
+      );
+    } else {
+      return null;
+    }
+  }
+
+  const totalDebit = lines.reduce((sum, l) => sum + l.debit, 0);
+  const totalCredit = lines.reduce((sum, l) => sum + l.credit, 0);
+  return {
+    lines,
+    totalDebit,
+    totalCredit,
+    isBalanced: totalDebit === totalCredit && totalDebit > 0,
+    description,
+  };
+}
+
+/**
+ * Generates a balanced double-entry journal voucher for stock adjustments / inventory counts.
+ */
+export function buildStockAdjustmentJournalLines(params: {
+  movement: StockMovement;
+}): {
+  lines: JournalEntryLine[];
+  totalDebit: number;
+  totalCredit: number;
+  isBalanced: boolean;
+  description: string;
+} | null {
+  const { movement } = params;
+  const value = Math.max(0, Math.round(Math.abs(movement.quantityDelta) * movement.unitPrice));
+  if (value <= 0) return null;
+
+  const isIn = movement.quantityDelta > 0;
+  const description = `${isIn ? 'افزایش انبارگردانی' : 'کسر/ضایعات انبار'} — ${movement.productName} (${toPersianDigits(Math.abs(movement.quantityDelta))} واحد)`;
+
+  const lines: JournalEntryLine[] = isIn
+    ? [
+        {
+          id: 'jel-stk-1',
+          accountCode: '۱۱۳۱۰۱',
+          accountName: 'موجودی کالا',
+          description,
+          debit: value,
+          credit: 0,
+        },
+        {
+          id: 'jel-stk-2',
+          accountCode: '۵۲۱۰۱',
+          accountName: 'مازاد و کسری انبارگردانی (سایر درآمدها)',
+          description,
+          debit: 0,
+          credit: value,
+        },
+      ]
+    : [
+        {
+          id: 'jel-stk-1',
+          accountCode: '۵۲۱۰۱',
+          accountName: 'هزینه کسری و ضایعات انبار',
+          description,
+          debit: value,
+          credit: 0,
+        },
+        {
+          id: 'jel-stk-2',
+          accountCode: '۱۱۳۱۰۱',
+          accountName: 'موجودی کالا',
+          description,
+          debit: 0,
+          credit: value,
+        },
+      ];
+
+  const totalDebit = lines.reduce((sum, l) => sum + l.debit, 0);
+  const totalCredit = lines.reduce((sum, l) => sum + l.credit, 0);
+  return {
+    lines,
+    totalDebit,
+    totalCredit,
+    isBalanced: totalDebit === totalCredit && totalDebit > 0,
+    description,
   };
 }
 
@@ -333,3 +741,69 @@ export function buildVouchersForExistingInvoices(
     };
   });
 }
+
+/**
+ * Generates accounting vouchers for standalone transactions that aren't linked to an invoice
+ * and don't yet have a journal voucher.
+ */
+export function buildVouchersForUnlinkedTransactions(
+  transactions: Transaction[],
+  existingVouchers: JournalVoucher[],
+  financialAccounts: FinancialAccount[]
+): { newVouchers: JournalVoucher[]; txLinks: Map<string, { id: string; number: string }> } {
+  const txLinks = new Map<string, { id: string; number: string }>();
+  const newVouchers: JournalVoucher[] = [];
+  let offset = 0;
+
+  for (const tx of transactions) {
+    // Transactions created inside an invoice are already covered by the invoice's journal voucher
+    if (tx.linkedInvoiceId) continue;
+    const already = existingVouchers.find((v) => v.linkedTransactionId === tx.id);
+    if (already) {
+      txLinks.set(tx.id, { id: already.id, number: already.voucherNumber });
+      continue;
+    }
+    const voucherId = `jv-tx-${tx.id}`;
+    const voucherNumber = getNextJournalVoucherNumber(existingVouchers, offset++);
+    const built = buildTransactionJournalLines({
+      txType: tx.type,
+      voucherNumber: tx.voucherNumber,
+      contactName: tx.contactName,
+      amount: tx.amount,
+      method: tx.method,
+      financialAccounts,
+      financialAccountId: tx.financialAccountId,
+      financialAccountName: tx.financialAccountName,
+      referenceNumber: tx.referenceNumber,
+      linkedInvoiceNumber: tx.linkedInvoiceNumber,
+      description: tx.description,
+    });
+    if (!built.isBalanced) continue;
+    const voucher: JournalVoucher = {
+      id: voucherId,
+      voucherNumber,
+      date: tx.date,
+      source: tx.type === 'receipt' ? 'receipt' : 'payment',
+      linkedTransactionId: tx.id,
+      linkedTransactionNumber: tx.voucherNumber,
+      linkedInvoiceId: tx.linkedInvoiceId,
+      linkedInvoiceNumber: tx.linkedInvoiceNumber,
+      contactId: tx.contactId,
+      contactName: tx.contactName,
+      description:
+        tx.type === 'receipt'
+          ? `سند اتوماتیک دریافت وجه ${tx.voucherNumber} — ${tx.contactName}`
+          : `سند اتوماتیک پرداخت وجه ${tx.voucherNumber} — ${tx.contactName}`,
+      lines: built.lines,
+      totalDebit: built.totalDebit,
+      totalCredit: built.totalCredit,
+      isBalanced: built.isBalanced,
+      createdAt: tx.createdAt,
+    };
+    newVouchers.push(voucher);
+    txLinks.set(tx.id, { id: voucher.id, number: voucher.voucherNumber });
+  }
+
+  return { newVouchers, txLinks };
+}
+
