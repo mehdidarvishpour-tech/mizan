@@ -1,0 +1,1620 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BookOpen,
+  Check,
+  Eye,
+  Plus,
+  RotateCcw,
+  ScanBarcode,
+  Search,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { useStore } from '../context/StoreContext';
+import type {
+  Invoice,
+  InvoiceSettlementLine,
+  InvoiceType,
+  JournalVoucher,
+  PaymentMethod,
+  Product,
+  SalesScreenMode,
+  TransactionType,
+} from '../types/store';
+import {
+  formatJalaliDate,
+  formatToman,
+  getInvoiceSettlementStatus,
+  getPaymentMethodLabel,
+  todayISODate,
+  toPersianDigits,
+} from '../utils/format';
+import { Modal } from './Modal';
+import { JalaliDatePicker } from './JalaliDatePicker';
+import { InvoicePreviewModal } from './InvoicePreviewModal';
+import {
+  InvoiceSettlementModal,
+  type PendingInvoiceDraft,
+} from './InvoiceSettlementModal';
+import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
+import { HypermarketSaleBuilder, RestaurantSaleBuilder } from './SalesModeBuilders';
+
+type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
+
+interface DraftLine {
+  uid: string;
+  productId: string;
+  quantity: number;
+  unitPrice: number;
+  lineDiscount: number;
+}
+
+interface InvoicesViewProps {
+  invoiceType: InvoiceType;
+  externalOpenCreate?: boolean;
+  preselectedProductId?: string | null;
+  onExternalCreateHandled?: () => void;
+  onQuickTransaction: (contactId: string, type: TransactionType, suggestedAmount?: number) => void;
+}
+
+function normalizeSearchDigits(value: string | number | undefined): string {
+  if (value === undefined || value === null) return '';
+  return String(value)
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 1632))
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeCompact(value: string | number | undefined): string {
+  return normalizeSearchDigits(value).replace(/[\s\-_]+/g, '');
+}
+
+export const InvoicesView: React.FC<InvoicesViewProps> = ({
+  invoiceType,
+  externalOpenCreate,
+  preselectedProductId,
+  onExternalCreateHandled,
+  onQuickTransaction,
+}) => {
+  const { state, createInvoice, deleteInvoice, addContact } = useStore();
+  const isSale = invoiceType === 'sale';
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<SettlementFilter>('all');
+  const [methodFilter, setMethodFilter] = useState<'all' | PaymentMethod | 'credit'>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
+  const [settlementModalOpen, setSettlementModalOpen] = useState(false);
+  const [pendingDraft, setPendingDraft] = useState<PendingInvoiceDraft | null>(null);
+  const [settlementError, setSettlementError] = useState('');
+
+  // Invoice builder state
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [activeMode, setActiveMode] = useState<SalesScreenMode>(
+    state.settings.salesScreenMode ?? 'simple'
+  );
+  const [date, setDate] = useState(todayISODate());
+  const [contactId, setContactId] = useState('');
+  const [lines, setLines] = useState<DraftLine[]>([]);
+  const [discount, setDiscount] = useState('0');
+  const [taxPercent, setTaxPercent] = useState<number>(0);
+  const [settlementMode, setSettlementMode] = useState<'full' | 'credit' | 'partial'>('full');
+  const [partialPaid, setPartialPaid] = useState('');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pos');
+  const [notes, setNotes] = useState('');
+  const [builderError, setBuilderError] = useState('');
+
+  // Inline quick contact creator inside invoice builder
+  const [quickContactOpen, setQuickContactOpen] = useState(false);
+  const [quickContactName, setQuickContactName] = useState('');
+  const [quickContactPhone, setQuickContactPhone] = useState('');
+  const [quickContactNationalId, setQuickContactNationalId] = useState('');
+  const [quickContactAddress, setQuickContactAddress] = useState('');
+
+  // Searchable customer picker state
+  const [customerSearch, setCustomerSearch] = useState('');
+  const [customerDropdownOpen, setCustomerDropdownOpen] = useState(false);
+  const customerBoxRef = useRef<HTMLDivElement>(null);
+
+  // Barcode scan & product search state
+  const [productQuery, setProductQuery] = useState('');
+  const [productDropdownOpen, setProductDropdownOpen] = useState(false);
+  const [scanFeedback, setScanFeedback] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const productBoxRef = useRef<HTMLDivElement>(null);
+  const barcodeInputRef = useRef<HTMLInputElement>(null);
+
+  const eligibleContacts = useMemo(() => {
+    const preferred = state.contacts.filter((c) =>
+      isSale ? c.role === 'buyer' || c.role === 'both' : c.role === 'seller' || c.role === 'both'
+    );
+    return preferred.length > 0 ? preferred : state.contacts;
+  }, [state.contacts, isSale]);
+
+  const selectedContact = useMemo(
+    () => state.contacts.find((c) => c.id === contactId) ?? null,
+    [state.contacts, contactId]
+  );
+
+  const filteredContacts = useMemo(() => {
+    const q = normalizeSearchDigits(customerSearch);
+    const qCompact = normalizeCompact(customerSearch);
+    if (!q) return eligibleContacts;
+    return eligibleContacts.filter((c) => {
+      const code = normalizeSearchDigits(c.code);
+      const codeCompact = normalizeCompact(c.code);
+      const name = normalizeSearchDigits(c.name);
+      const phone = normalizeSearchDigits(c.phone);
+      const phoneCompact = normalizeCompact(c.phone);
+      const nationalId = normalizeCompact(c.nationalId);
+      const address = normalizeSearchDigits(c.address);
+      const notesText = normalizeSearchDigits(c.notes);
+      return (
+        code.includes(q) ||
+        codeCompact.includes(qCompact) ||
+        name.includes(q) ||
+        phone.includes(q) ||
+        phoneCompact.includes(qCompact) ||
+        (qCompact.length > 0 && nationalId.includes(qCompact)) ||
+        address.includes(q) ||
+        notesText.includes(q)
+      );
+    });
+  }, [eligibleContacts, customerSearch]);
+
+  const filteredProductsForScan = useMemo(() => {
+    const q = normalizeSearchDigits(productQuery);
+    const qCompact = normalizeCompact(productQuery);
+    if (!q) return [];
+    return state.products
+      .filter((p) => {
+        const name = normalizeSearchDigits(p.name);
+        const sku = normalizeCompact(p.sku);
+        const barcode = normalizeCompact(p.barcode);
+        const plu = normalizeCompact(p.pluCode);
+        const category = normalizeSearchDigits(p.category);
+        const subCategory = normalizeSearchDigits(p.subCategory);
+        const altMatch = (p.alternateBarcodes ?? []).some((b) =>
+          normalizeCompact(b).includes(qCompact)
+        );
+        return (
+          name.includes(q) ||
+          (qCompact.length > 0 &&
+            (sku.includes(qCompact) || barcode.includes(qCompact) || plu.includes(qCompact))) ||
+          altMatch ||
+          category.includes(q) ||
+          subCategory.includes(q)
+        );
+      })
+      .sort((a, b) => Number(b.isActive !== false) - Number(a.isActive !== false))
+      .slice(0, 12);
+  }, [state.products, productQuery]);
+
+  useEffect(() => {
+    if (!customerDropdownOpen && !productDropdownOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (customerBoxRef.current && !customerBoxRef.current.contains(target)) {
+        setCustomerDropdownOpen(false);
+      }
+      if (productBoxRef.current && !productBoxRef.current.contains(target)) {
+        setProductDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [customerDropdownOpen, productDropdownOpen]);
+
+  useEffect(() => {
+    if (!scanFeedback) return;
+    const timer = window.setTimeout(() => setScanFeedback(null), 2600);
+    return () => window.clearTimeout(timer);
+  }, [scanFeedback]);
+
+  const openNewInvoiceBuilder = (initialProductId?: string | null) => {
+    const defaultContact = eligibleContacts[0]?.id ?? '';
+    const targetProduct =
+      (initialProductId ? state.products.find((p) => p.id === initialProductId) : null) ??
+      (isSale
+        ? state.products.find((p) => p.stock > 0) ?? state.products[0]
+        : state.products[0]);
+
+    setDate(todayISODate());
+    setContactId(defaultContact);
+    setLines(
+      targetProduct
+        ? [
+            {
+              uid: `ln-${Date.now()}`,
+              productId: targetProduct.id,
+              quantity: isSale ? 1 : Math.max(1, targetProduct.minStock),
+              unitPrice: isSale ? targetProduct.salePrice : targetProduct.purchasePrice,
+              lineDiscount: 0,
+            },
+          ]
+        : []
+    );
+    setDiscount('0');
+    setTaxPercent(state.settings.taxEnabled !== false ? state.settings.defaultTaxPercent ?? 0 : 0);
+    setSettlementMode(
+      isSale
+        ? state.settings.defaultSaleSettlement ?? 'full'
+        : state.settings.defaultPurchaseSettlement ?? 'full'
+    );
+    setActiveMode(state.settings.salesScreenMode ?? 'simple');
+    setPartialPaid('');
+    setPaymentMethod(isSale ? 'pos' : 'bank_transfer');
+    setNotes('');
+    setBuilderError('');
+    setQuickContactOpen(false);
+    setQuickContactName('');
+    setQuickContactPhone('');
+    setQuickContactNationalId('');
+    setQuickContactAddress('');
+    setCustomerSearch('');
+    setCustomerDropdownOpen(false);
+    setProductQuery('');
+    setProductDropdownOpen(false);
+    setScanFeedback(null);
+    setBuilderOpen(true);
+  };
+
+  useEffect(() => {
+    if (externalOpenCreate) {
+      openNewInvoiceBuilder(preselectedProductId);
+      onExternalCreateHandled?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalOpenCreate, preselectedProductId]);
+
+  const typedInvoices = useMemo(
+    () => state.invoices.filter((inv) => inv.type === invoiceType),
+    [state.invoices, invoiceType]
+  );
+
+  const summary = useMemo(() => {
+    let total = 0;
+    let paid = 0;
+    let remaining = 0;
+    for (const inv of typedInvoices) {
+      total += inv.totalAmount;
+      paid += inv.paidAmount;
+      remaining += Math.max(0, inv.totalAmount - inv.paidAmount);
+    }
+    return { count: typedInvoices.length, total, paid, remaining };
+  }, [typedInvoices]);
+
+  const filteredInvoices = useMemo(() => {
+    const q = normalizeSearchDigits(search);
+    const qCompact = normalizeCompact(search);
+    return typedInvoices.filter((inv) => {
+      const st = getInvoiceSettlementStatus(inv);
+      if (statusFilter !== 'all' && st.tone !== statusFilter) return false;
+      if (dateFrom && inv.date < dateFrom) return false;
+      if (dateTo && inv.date > dateTo) return false;
+      if (methodFilter !== 'all') {
+        if (methodFilter === 'credit') {
+          if (inv.paidAmount > 0 && st.remaining === 0) return false;
+        } else {
+          const matchedLine = inv.settlementLines?.some((s) => s.method === methodFilter);
+          if (inv.paymentMethod !== methodFilter && !matchedLine) return false;
+        }
+      }
+      if (!q) return true;
+      const contact = state.contacts.find((c) => c.id === inv.contactId);
+      const voucherNum =
+        inv.journalVoucherNumber ??
+        state.journalVouchers.find((v) => v.linkedInvoiceId === inv.id)?.voucherNumber ??
+        '';
+
+      return (
+        normalizeSearchDigits(inv.invoiceNumber).includes(q) ||
+        normalizeCompact(inv.invoiceNumber).includes(qCompact) ||
+        normalizeSearchDigits(inv.contactName).includes(q) ||
+        normalizeSearchDigits(contact?.code).includes(q) ||
+        normalizeCompact(contact?.phone).includes(qCompact) ||
+        normalizeCompact(contact?.nationalId).includes(qCompact) ||
+        normalizeSearchDigits(inv.notes).includes(q) ||
+        normalizeSearchDigits(inv.financialAccountName).includes(q) ||
+        normalizeSearchDigits(voucherNum).includes(q) ||
+        inv.items.some((item) => {
+          const prod = state.products.find((p) => p.id === item.productId);
+          return (
+            normalizeSearchDigits(item.productName).includes(q) ||
+            normalizeCompact(item.sku).includes(qCompact) ||
+            (qCompact.length > 0 && normalizeCompact(prod?.barcode).includes(qCompact))
+          );
+        })
+      );
+    });
+  }, [
+    typedInvoices,
+    search,
+    statusFilter,
+    methodFilter,
+    dateFrom,
+    dateTo,
+    state.contacts,
+    state.products,
+    state.journalVouchers,
+  ]);
+
+  // Live invoice calculation
+  const calc = useMemo(() => {
+    const subtotal = lines.reduce((sum, l) => {
+      const raw = Math.max(0, l.quantity) * Math.max(0, l.unitPrice);
+      const disc = Math.min(Math.max(0, l.lineDiscount), raw);
+      return sum + (raw - disc);
+    }, 0);
+    const invDiscount = Math.min(Math.max(0, Number(discount) || 0), subtotal);
+    const afterDiscount = subtotal - invDiscount;
+    const taxAmount = Math.round((afterDiscount * taxPercent) / 100);
+    const totalAmount = afterDiscount + taxAmount;
+    const paidAmount =
+      settlementMode === 'full'
+        ? totalAmount
+        : settlementMode === 'credit'
+          ? 0
+          : Math.min(Math.max(0, Number(partialPaid) || 0), totalAmount);
+
+    return { subtotal, invDiscount, taxAmount, totalAmount, paidAmount };
+  }, [lines, discount, taxPercent, settlementMode, partialPaid]);
+
+  const handleAddLine = () => {
+    const fallbackProduct = isSale
+      ? state.products.find((p) => p.stock > 0) ?? state.products[0]
+      : state.products[0];
+    if (!fallbackProduct) return;
+    setLines((prev) => [
+      ...prev,
+      {
+        uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        productId: fallbackProduct.id,
+        quantity: 1,
+        unitPrice: isSale ? fallbackProduct.salePrice : fallbackProduct.purchasePrice,
+        lineDiscount: 0,
+      },
+    ]);
+  };
+
+  const handleProductChange = (uid: string, newProductId: string) => {
+    const prod = state.products.find((p) => p.id === newProductId);
+    setLines((prev) =>
+      prev.map((l) =>
+        l.uid === uid
+          ? {
+              ...l,
+              productId: newProductId,
+              unitPrice: prod ? (isSale ? prod.salePrice : prod.purchasePrice) : l.unitPrice,
+            }
+          : l
+      )
+    );
+  };
+
+  const addOrIncrementProduct = (prod: Product) => {
+    const existing = lines.find((l) => l.productId === prod.id);
+    if (existing) {
+      setLines((prev) =>
+        prev.map((l) => (l.productId === prod.id ? { ...l, quantity: l.quantity + 1 } : l))
+      );
+      setScanFeedback({ tone: 'success', text: `تعداد «${prod.name}» افزایش یافت.` });
+    } else {
+      setLines((prev) => [
+        ...prev,
+        {
+          uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          productId: prod.id,
+          quantity: 1,
+          unitPrice: isSale ? prod.salePrice : prod.purchasePrice,
+          lineDiscount: 0,
+        },
+      ]);
+      setScanFeedback({ tone: 'success', text: `«${prod.name}» به فاکتور اضافه شد.` });
+    }
+    setProductQuery('');
+    setProductDropdownOpen(false);
+    barcodeInputRef.current?.focus();
+  };
+
+  const handleBarcodeOrSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      setProductDropdownOpen(false);
+      return;
+    }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const raw = productQuery.trim();
+    if (!raw) return;
+    const compact = normalizeCompact(raw);
+
+    const exactMatch =
+      state.products.find((p) => {
+        if (p.isActive === false) return false;
+        const barcode = normalizeCompact(p.barcode);
+        const sku = normalizeCompact(p.sku);
+        const plu = normalizeCompact(p.pluCode);
+        const altMatch = (p.alternateBarcodes ?? []).some(
+          (b) => normalizeCompact(b) === compact
+        );
+        return (
+          (compact.length > 0 &&
+            (barcode === compact || sku === compact || plu === compact)) ||
+          altMatch
+        );
+      }) ??
+      state.products.find((p) => {
+        const barcode = normalizeCompact(p.barcode);
+        const sku = normalizeCompact(p.sku);
+        const plu = normalizeCompact(p.pluCode);
+        const altMatch = (p.alternateBarcodes ?? []).some(
+          (b) => normalizeCompact(b) === compact
+        );
+        return (
+          (compact.length > 0 &&
+            (barcode === compact || sku === compact || plu === compact)) ||
+          altMatch
+        );
+      });
+
+    if (exactMatch) {
+      addOrIncrementProduct(exactMatch);
+      return;
+    }
+
+    if (filteredProductsForScan.length === 1) {
+      addOrIncrementProduct(filteredProductsForScan[0]);
+      return;
+    }
+
+    if (filteredProductsForScan.length === 0) {
+      setScanFeedback({
+        tone: 'error',
+        text: 'کالایی با این بارکد یا مشخصات یافت نشد.',
+      });
+      return;
+    }
+
+    setProductDropdownOpen(true);
+  };
+
+  const handleCreateQuickContact = () => {
+    if (!quickContactName.trim() || !quickContactPhone.trim()) return;
+    const created = addContact({
+      name: quickContactName.trim(),
+      phone: quickContactPhone.trim(),
+      nationalId: quickContactNationalId.trim() || undefined,
+      address: quickContactAddress.trim() || undefined,
+      role: isSale ? 'buyer' : 'seller',
+      openingBalance: 0,
+    });
+    setContactId(created.id);
+    setCustomerSearch('');
+    setCustomerDropdownOpen(false);
+    setQuickContactName('');
+    setQuickContactPhone('');
+    setQuickContactNationalId('');
+    setQuickContactAddress('');
+    setQuickContactOpen(false);
+  };
+
+  const handleSubmitInvoice = (e: React.FormEvent) => {
+    e.preventDefault();
+    setBuilderError('');
+    setSettlementError('');
+
+    if (!contactId) {
+      setBuilderError(isSale ? 'لطفاً خریدار را انتخاب کنید.' : 'لطفاً فروشنده را انتخاب کنید.');
+      return;
+    }
+    if (lines.length === 0) {
+      setBuilderError('حداقل یک ردیف کالا اضافه کنید.');
+      return;
+    }
+
+    const contact = state.contacts.find((c) => c.id === contactId);
+    setPendingDraft({
+      invoiceType,
+      date,
+      contactId,
+      contactName: contact?.name ?? '—',
+      itemCount: lines.length,
+      subtotal: calc.subtotal,
+      discount: calc.invDiscount,
+      taxPercent,
+      taxAmount: calc.taxAmount,
+      totalAmount: calc.totalAmount,
+      initialSettlementMode: settlementMode,
+      initialPaymentMethod: paymentMethod,
+      initialPaidAmount: calc.paidAmount,
+    });
+    setSettlementModalOpen(true);
+  };
+
+  const handleConfirmSettlementAndSave = (payload: {
+    settlementLines: InvoiceSettlementLine[];
+    primaryPaymentMethod: PaymentMethod;
+    totalPaid: number;
+  }) => {
+    setSettlementError('');
+    const result = createInvoice({
+      type: invoiceType,
+      date,
+      contactId,
+      items: lines.map((l) => ({
+        productId: l.productId,
+        quantity: l.quantity,
+        unitPrice: l.unitPrice,
+        lineDiscount: l.lineDiscount,
+      })),
+      discount: calc.invDiscount,
+      taxPercent,
+      paidAmount: payload.totalPaid,
+      paymentMethod: payload.primaryPaymentMethod,
+      settlementLines: payload.settlementLines,
+      notes,
+    });
+
+    if (!result.ok) {
+      setSettlementError(result.error ?? 'خطا در ثبت فاکتور و صدور سند حسابداری.');
+      return;
+    }
+
+    setSettlementModalOpen(false);
+    setPendingDraft(null);
+    setBuilderOpen(false);
+    if (result.invoice) {
+      setPreviewInvoice(result.invoice);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* KPI Summary Strip */}
+      <div className="bg-white border border-slate-200 rounded-xl grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-slate-200">
+        <div className="p-5">
+          <div className="text-xs font-medium text-slate-500">
+            {isSale ? 'تعداد فاکتورهای فروش' : 'تعداد فاکتورهای خرید'}
+          </div>
+          <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
+            {toPersianDigits(summary.count)}{' '}
+            <span className="text-xs font-normal text-slate-500">فاکتور</span>
+          </div>
+        </div>
+        <div className="p-5">
+          <div className="text-xs font-medium text-slate-500">
+            {isSale ? 'مجموع فروش کل' : 'مجموع خرید کل'}
+          </div>
+          <div className="mt-2 text-xl font-bold text-slate-900 tabular-nums">
+            {formatToman(summary.total)}
+          </div>
+        </div>
+        <div className="p-5">
+          <div className="text-xs font-medium text-slate-500">
+            {isSale ? 'دریافتی پای فاکتور' : 'پرداختی پای فاکتور'}
+          </div>
+          <div className="mt-2 text-xl font-bold text-emerald-700 tabular-nums">
+            {formatToman(summary.paid)}
+          </div>
+        </div>
+        <div className="p-5">
+          <div className="text-xs font-medium text-slate-500">مانده تسویه‌نشده فاکتورها</div>
+          <div className="mt-2 text-xl font-bold text-amber-700 tabular-nums">
+            {formatToman(summary.remaining)}
+          </div>
+        </div>
+      </div>
+
+      {/* Invoices Table */}
+      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="p-4 border-b border-slate-200 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+              {(
+                [
+                  ['all', 'همه فاکتورها'],
+                  ['settled', 'تسویه شده'],
+                  ['partial', 'تسویه جزئی'],
+                  ['unpaid', 'نسیه'],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setStatusFilter(key)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    statusFilter === key
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => openNewInvoiceBuilder(null)}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{isSale ? 'صدور فاکتور فروش' : 'ثبت فاکتور خرید'}</span>
+            </button>
+          </div>
+
+          {/* Enhanced search & Jalali date range + method filters */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="relative flex-1 min-w-[240px]">
+              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="جستجو شماره فاکتور، سند حسابداری، مشتری/کد/موبایل، کالا/بارکد یا حساب..."
+                className="w-full pr-9 pl-3 py-2 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700 focus:bg-white transition-colors"
+              />
+            </div>
+
+            <select
+              value={methodFilter}
+              onChange={(e) =>
+                setMethodFilter(e.target.value as 'all' | PaymentMethod | 'credit')
+              }
+              className="px-3 py-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700"
+            >
+              <option value="all">همه روش‌های تسویه</option>
+              <option value="cash">نقدی</option>
+              <option value="pos">کارتی (پوز)</option>
+              <option value="card_to_card">کارت به کارت</option>
+              <option value="bank_transfer">واریز شبا</option>
+              <option value="barter">تهاتر</option>
+              <option value="check">چک</option>
+              <option value="credit">دارای مانده نسیه</option>
+            </select>
+
+            <div className="w-36">
+              <JalaliDatePicker
+                value={dateFrom}
+                onChange={setDateFrom}
+                allowClear
+                compact
+                placeholder="از تاریخ"
+              />
+            </div>
+            <div className="w-36">
+              <JalaliDatePicker
+                value={dateTo}
+                onChange={setDateTo}
+                allowClear
+                compact
+                align="left"
+                placeholder="تا تاریخ"
+              />
+            </div>
+
+            {(search || statusFilter !== 'all' || methodFilter !== 'all' || dateFrom || dateTo) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearch('');
+                  setStatusFilter('all');
+                  setMethodFilter('all');
+                  setDateFrom('');
+                  setDateTo('');
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs text-slate-600 hover:text-slate-900 border border-slate-200 rounded-lg"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>پاک‌سازی</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {filteredInvoices.length === 0 ? (
+          <div className="py-16 px-6 text-center">
+            <p className="text-sm font-medium text-slate-700">
+              {isSale ? 'هنوز فاکتور فروشی با این شرایط ثبت نشده است.' : 'هنوز فاکتور خریدی با این شرایط ثبت نشده است.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => openNewInvoiceBuilder(null)}
+              className="mt-4 inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{isSale ? 'ثبت اولین فاکتور فروش' : 'ثبت اولین فاکتور خرید'}</span>
+            </button>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-right">
+              <thead>
+                <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                  <th className="py-3 px-4 whitespace-nowrap">شماره فاکتور</th>
+                  <th className="py-3 px-4 whitespace-nowrap">تاریخ</th>
+                  <th className="py-3 px-4">{isSale ? 'خریدار' : 'فروشنده'}</th>
+                  <th className="py-3 px-4 whitespace-nowrap">سند حسابداری</th>
+                  <th className="py-3 px-4 whitespace-nowrap">تسویه / حساب</th>
+                  <th className="py-3 px-4 text-left whitespace-nowrap">مبلغ کل</th>
+                  <th className="py-3 px-4 whitespace-nowrap">وضعیت تسویه</th>
+                  <th className="py-3 px-4 text-left whitespace-nowrap">عملیات</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {filteredInvoices.map((inv) => {
+                  const st = getInvoiceSettlementStatus(inv);
+                  const stColor =
+                    st.tone === 'settled'
+                      ? 'text-emerald-700'
+                      : st.tone === 'partial'
+                        ? 'text-amber-700'
+                        : 'text-red-700';
+                  const linkedVoucher =
+                    (inv.journalVoucherId
+                      ? state.journalVouchers.find((v) => v.id === inv.journalVoucherId)
+                      : undefined) ??
+                    state.journalVouchers.find((v) => v.linkedInvoiceId === inv.id) ??
+                    null;
+
+                  return (
+                    <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
+                      <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => setPreviewInvoice(inv)}
+                          className="hover:text-teal-700 transition-colors"
+                        >
+                          {inv.invoiceNumber}
+                        </button>
+                        <div className="text-[11px] font-normal text-slate-400">
+                          {toPersianDigits(inv.items.length)} ردیف کالا
+                        </div>
+                      </td>
+                      <td className="py-3 px-4 text-slate-600 tabular-nums whitespace-nowrap">
+                        {formatJalaliDate(inv.date)}
+                      </td>
+                      <td className="py-3 px-4 font-medium text-slate-900">{inv.contactName}</td>
+                      <td className="py-3 px-4 whitespace-nowrap tabular-nums">
+                        {linkedVoucher ? (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewVoucher(linkedVoucher)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-teal-800 hover:underline"
+                            title="مشاهده سند حسابداری"
+                          >
+                            <BookOpen className="w-3.5 h-3.5" />
+                            <span>{linkedVoucher.voucherNumber}</span>
+                          </button>
+                        ) : (
+                          <span className="text-xs text-slate-400">—</span>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-xs text-slate-600 max-w-[200px]">
+                        <div className="font-medium text-slate-800">
+                          {inv.paymentMethod ? getPaymentMethodLabel(inv.paymentMethod) : 'نسیه'}
+                        </div>
+                        {inv.financialAccountName && (
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {inv.financialAccountName}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                        <div>{formatToman(inv.totalAmount)}</div>
+                        <div className="text-[11px] font-normal text-slate-500">
+                          پرداختی: {formatToman(inv.paidAmount)}
+                        </div>
+                      </td>
+                      <td className={`py-3 px-4 text-xs font-medium whitespace-nowrap ${stColor}`}>
+                        {st.label}
+                      </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            onClick={() => setPreviewInvoice(inv)}
+                            className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
+                            title="مشاهده و چاپ فاکتور"
+                          >
+                            <Eye className="w-4 h-4" />
+                          </button>
+                          {linkedVoucher && (
+                            <button
+                              type="button"
+                              onClick={() => setPreviewVoucher(linkedVoucher)}
+                              className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
+                              title="مشاهده سند حسابداری"
+                            >
+                              <BookOpen className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => deleteInvoice(inv.id)}
+                            className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
+                            title="ابطال فاکتور و سند مرتبط (بازگشت موجودی)"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Invoice Builder Modal */}
+      <Modal
+        open={builderOpen}
+        onClose={() => setBuilderOpen(false)}
+        title={
+          isSale
+            ? activeMode === 'restaurant'
+              ? 'ثبت سفارش و فاکتور فروش — مدل رستورانی'
+              : activeMode === 'hypermarket'
+                ? 'صندوق فروش سریع — مدل هایپرمارکتی'
+                : 'صدور فاکتور فروش — مدل ساده'
+            : 'ثبت فاکتور خرید از فروشنده'
+        }
+        subtitle={
+          isSale
+            ? 'مدل پیش‌فرض در «اطلاعات اولیه / تنظیمات نرم‌افزار / تنظیمات فروش» قابل تغییر است.'
+            : 'با ثبت فاکتور خرید، موجودی انبار افزایش یافته و آخرین قیمت خرید کالا بروزرسانی می‌شود.'
+        }
+        size="xl"
+      >
+        {isSale && (
+          <div className="mb-4 flex items-center justify-between gap-3 flex-wrap pb-3 border-b border-slate-200">
+            <span className="text-xs font-medium text-slate-500">تغییر سریع نمای فروش:</span>
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              {(
+                [
+                  ['simple', 'ساده'],
+                  ['restaurant', 'رستورانی'],
+                  ['hypermarket', 'هایپرمارکتی'],
+                ] as const
+              ).map(([m, label]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setActiveMode(m)}
+                  className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors ${
+                    activeMode === m
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {isSale && activeMode === 'restaurant' ? (
+          <RestaurantSaleBuilder
+            onCancel={() => setBuilderOpen(false)}
+            onSuccess={(inv) => {
+              setBuilderOpen(false);
+              setPreviewInvoice(inv);
+            }}
+          />
+        ) : isSale && activeMode === 'hypermarket' ? (
+          <HypermarketSaleBuilder
+            onCancel={() => setBuilderOpen(false)}
+            onSuccess={(inv) => {
+              setBuilderOpen(false);
+              setPreviewInvoice(inv);
+            }}
+          />
+        ) : (
+        <form onSubmit={handleSubmitInvoice} className="space-y-5">
+          {builderError && (
+            <div className="p-3 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg">
+              {builderError}
+            </div>
+          )}
+
+          {/* Header fields: Searchable Customer + Quick Create Icon + Date */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="sm:col-span-2" ref={customerBoxRef}>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                {isSale ? 'خریدار (مشتری) *' : 'فروشنده (تأمین‌کننده) *'}
+              </label>
+              <div className="flex items-start gap-2">
+                <div className="relative flex-1">
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={
+                      customerDropdownOpen
+                        ? customerSearch
+                        : selectedContact
+                          ? `کد ${toPersianDigits(selectedContact.code)} · ${selectedContact.name} (${toPersianDigits(selectedContact.phone)})`
+                          : customerSearch
+                    }
+                    onFocus={() => {
+                      setCustomerDropdownOpen(true);
+                      setCustomerSearch('');
+                    }}
+                    onChange={(e) => {
+                      setCustomerSearch(e.target.value);
+                      setCustomerDropdownOpen(true);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setCustomerDropdownOpen(false);
+                      } else if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (filteredContacts.length > 0) {
+                          setContactId(filteredContacts[0].id);
+                          setCustomerSearch('');
+                          setCustomerDropdownOpen(false);
+                        }
+                      }
+                    }}
+                    placeholder={
+                      isSale
+                        ? 'جستجو با کد مشتری، نام، شماره همراه، کد ملی یا آدرس...'
+                        : 'جستجو با کد، نام، شماره همراه یا آدرس...'
+                    }
+                    className="w-full pr-9 pl-9 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                  {(selectedContact || customerSearch) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setContactId('');
+                        setCustomerSearch('');
+                        setCustomerDropdownOpen(true);
+                      }}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 p-0.5 text-slate-400 hover:text-slate-700 rounded"
+                      title="پاک کردن انتخاب"
+                      aria-label="پاک کردن انتخاب"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+
+                  {customerDropdownOpen && (
+                    <div className="absolute z-30 mt-1 w-full bg-white border border-slate-200 rounded-lg shadow-lg max-h-60 overflow-y-auto divide-y divide-slate-100">
+                      {filteredContacts.length === 0 ? (
+                        <div className="p-3 text-xs text-slate-500 text-center">
+                          طرف‌حسابی با این مشخصات یافت نشد. برای تعریف سریع از آیکن کنار کادر
+                          استفاده کنید.
+                        </div>
+                      ) : (
+                        filteredContacts.map((c) => {
+                          const isSelected = c.id === contactId;
+                          return (
+                            <button
+                              key={c.id}
+                              type="button"
+                              onClick={() => {
+                                setContactId(c.id);
+                                setCustomerSearch('');
+                                setCustomerDropdownOpen(false);
+                              }}
+                              className={`w-full px-3 py-2 text-right flex items-center justify-between gap-2 transition-colors ${
+                                isSelected ? 'bg-teal-50' : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                                  <span className="text-teal-800 tabular-nums shrink-0">
+                                    کد {toPersianDigits(c.code)}
+                                  </span>
+                                  <span className="truncate">{c.name}</span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-500 tabular-nums truncate">
+                                  <span>{toPersianDigits(c.phone)}</span>
+                                  {c.nationalId && (
+                                    <span>· کد ملی: {toPersianDigits(c.nationalId)}</span>
+                                  )}
+                                  {c.address && <span className="truncate">· {c.address}</span>}
+                                </div>
+                              </div>
+                              {isSelected && (
+                                <Check className="w-4 h-4 text-teal-700 shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setQuickContactOpen((v) => !v)}
+                  title={isSale ? 'تعریف سریع مشتری جدید' : 'تعریف سریع فروشنده جدید'}
+                  aria-label={isSale ? 'تعریف سریع مشتری جدید' : 'تعریف سریع فروشنده جدید'}
+                  className={`w-[38px] h-[38px] shrink-0 inline-flex items-center justify-center rounded-lg border transition-colors ${
+                    quickContactOpen
+                      ? 'bg-teal-700 text-white border-teal-700'
+                      : 'bg-teal-50 text-teal-800 border-teal-200 hover:bg-teal-100'
+                  }`}
+                >
+                  <UserPlus className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                تاریخ فاکتور (شمسی)
+              </label>
+              <JalaliDatePicker value={date} onChange={setDate} align="left" />
+            </div>
+          </div>
+
+          {/* Inline quick contact box */}
+          {quickContactOpen && (
+            <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-800">
+                  تعریف سریع {isSale ? 'مشتری جدید' : 'فروشنده جدید'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQuickContactOpen(false)}
+                  className="text-slate-400 hover:text-slate-700"
+                  aria-label="بستن"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    نام و نام خانوادگی *
+                  </label>
+                  <input
+                    type="text"
+                    value={quickContactName}
+                    onChange={(e) => setQuickContactName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateQuickContact();
+                      }
+                    }}
+                    placeholder="نام مشتری یا شرکت"
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    شماره همراه *
+                  </label>
+                  <input
+                    type="text"
+                    value={quickContactPhone}
+                    onChange={(e) => setQuickContactPhone(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateQuickContact();
+                      }
+                    }}
+                    placeholder="۰۹۱۲..."
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    کد ملی (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    value={quickContactNationalId}
+                    onChange={(e) => setQuickContactNationalId(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateQuickContact();
+                      }
+                    }}
+                    placeholder="۱۰ رقمی"
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 mb-1">
+                    آدرس (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    value={quickContactAddress}
+                    onChange={(e) => setQuickContactAddress(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleCreateQuickContact();
+                      }
+                    }}
+                    placeholder="شهر، خیابان..."
+                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-md"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  onClick={handleCreateQuickContact}
+                  disabled={!quickContactName.trim() || !quickContactPhone.trim()}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors disabled:opacity-50"
+                >
+                  ثبت و انتخاب {isSale ? 'مشتری' : 'فروشنده'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Items table */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <span className="text-xs font-semibold text-slate-700">اقلام فاکتور</span>
+              <button
+                type="button"
+                onClick={handleAddLine}
+                disabled={state.products.length === 0}
+                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md transition-colors disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>افزودن ردیف دستی</span>
+              </button>
+            </div>
+
+            {/* Barcode Scanner & Live Product Search Bar */}
+            <div className="relative" ref={productBoxRef}>
+              <div className="relative flex items-center">
+                <ScanBarcode className="w-4 h-4 text-teal-700 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={barcodeInputRef}
+                  type="text"
+                  value={productQuery}
+                  onChange={(e) => {
+                    setProductQuery(e.target.value);
+                    setProductDropdownOpen(true);
+                    if (scanFeedback) setScanFeedback(null);
+                  }}
+                  onFocus={() => {
+                    if (productQuery.trim()) setProductDropdownOpen(true);
+                  }}
+                  onKeyDown={handleBarcodeOrSearchKeyDown}
+                  placeholder="بارکد کالا را اسکن کنید (Enter) یا نام، کد کالا و گروه را جستجو نمایید..."
+                  className="w-full pr-10 pl-9 py-2.5 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700 transition-colors"
+                />
+                {productQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProductQuery('');
+                      setProductDropdownOpen(false);
+                      barcodeInputRef.current?.focus();
+                    }}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                    aria-label="پاک کردن جستجوی کالا"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              {scanFeedback && (
+                <div
+                  className={`mt-1.5 text-[11px] font-medium ${
+                    scanFeedback.tone === 'success' ? 'text-emerald-700' : 'text-red-600'
+                  }`}
+                >
+                  {scanFeedback.text}
+                </div>
+              )}
+
+              {productDropdownOpen && productQuery.trim() !== '' && (
+                <div className="absolute z-30 mt-1 w-full bg-white border border-slate-200 rounded-lg shadow-lg max-h-64 overflow-y-auto divide-y divide-slate-100">
+                  {filteredProductsForScan.length === 0 ? (
+                    <div className="p-3 text-xs text-slate-500 text-center">
+                      کالایی با این نام، کد یا بارکد یافت نشد.
+                    </div>
+                  ) : (
+                    filteredProductsForScan.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => addOrIncrementProduct(p)}
+                        className="w-full px-3 py-2 text-right hover:bg-teal-50/70 transition-colors flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
+                            <span className="truncate">{p.name}</span>
+                            {p.isActive === false && (
+                              <span className="text-[10px] font-medium text-red-600">
+                                (غیرفعال)
+                              </span>
+                            )}
+                          </div>
+                          <div className="mt-0.5 flex items-center flex-wrap gap-x-2 gap-y-0.5 text-[11px] text-slate-500 tabular-nums">
+                            <span>کد: {toPersianDigits(p.sku)}</span>
+                            {p.barcode && <span>· بارکد: {toPersianDigits(p.barcode)}</span>}
+                            <span>· {p.category}</span>
+                            <span>
+                              · موجودی: {toPersianDigits(p.stock)} {p.unit}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="text-left shrink-0">
+                          <div className="text-xs font-bold text-teal-800 tabular-nums">
+                            {formatToman(isSale ? p.salePrice : p.purchasePrice)}
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            افزودن / +۱
+                          </div>
+                        </div>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="border border-slate-200 rounded-lg overflow-x-auto">
+              <table className="w-full text-xs text-right">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <th className="py-2.5 px-3 min-w-[210px]">انتخاب کالا</th>
+                    <th className="py-2.5 px-2 w-24">تعداد</th>
+                    <th className="py-2.5 px-2 w-36">فی واحد (تومان)</th>
+                    <th className="py-2.5 px-2 w-32">تخفیف ردیف</th>
+                    <th className="py-2.5 px-3 text-left whitespace-nowrap">جمع ردیف</th>
+                    <th className="py-2.5 px-2 w-10"></th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {lines.map((line) => {
+                    const selectedProd = state.products.find((p) => p.id === line.productId);
+                    const rawTotal = Math.max(0, line.quantity) * Math.max(0, line.unitPrice);
+                    const netTotal = Math.max(0, rawTotal - Math.max(0, line.lineDiscount));
+                    const stockExceeded =
+                      isSale && selectedProd ? line.quantity > selectedProd.stock : false;
+
+                    return (
+                      <tr key={line.uid}>
+                        <td className="py-2 px-3">
+                          <select
+                            value={line.productId}
+                            onChange={(e) => handleProductChange(line.uid, e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-md bg-white focus:outline-none focus:border-teal-700"
+                          >
+                            {state.products.map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} — موجودی: {toPersianDigits(p.stock)} {p.unit}
+                              </option>
+                            ))}
+                          </select>
+                          {stockExceeded && selectedProd && (
+                            <div className="text-[11px] text-red-600 mt-1">
+                              بیشتر از موجودی انبار ({toPersianDigits(selectedProd.stock)}{' '}
+                              {selectedProd.unit})
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2">
+                          <input
+                            type="number"
+                            min={1}
+                            value={line.quantity}
+                            onChange={(e) =>
+                              setLines((prev) =>
+                                prev.map((item) =>
+                                  item.uid === line.uid
+                                    ? { ...item, quantity: Math.max(1, Number(e.target.value) || 1) }
+                                    : item
+                                )
+                              )
+                            }
+                            className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-md tabular-nums"
+                          />
+                        </td>
+                        <td className="py-2 px-2">
+                          <input
+                            type="number"
+                            min={0}
+                            value={line.unitPrice}
+                            onChange={(e) =>
+                              setLines((prev) =>
+                                prev.map((item) =>
+                                  item.uid === line.uid
+                                    ? { ...item, unitPrice: Math.max(0, Number(e.target.value) || 0) }
+                                    : item
+                                )
+                              )
+                            }
+                            className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-md tabular-nums"
+                          />
+                        </td>
+                        <td className="py-2 px-2">
+                          <input
+                            type="number"
+                            min={0}
+                            value={line.lineDiscount}
+                            onChange={(e) =>
+                              setLines((prev) =>
+                                prev.map((item) =>
+                                  item.uid === line.uid
+                                    ? {
+                                        ...item,
+                                        lineDiscount: Math.max(0, Number(e.target.value) || 0),
+                                      }
+                                    : item
+                                )
+                              )
+                            }
+                            className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-md tabular-nums"
+                          />
+                        </td>
+                        <td className="py-2 px-3 text-left font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatToman(netTotal)}
+                        </td>
+                        <td className="py-2 px-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLines((prev) => prev.filter((item) => item.uid !== line.uid))
+                            }
+                            disabled={lines.length === 1}
+                            className="p-1 text-slate-400 hover:text-red-700 disabled:opacity-30"
+                            aria-label="حذف ردیف"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Settlement + Totals */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 pt-3 border-t border-slate-200">
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  نحوه تسویه پای فاکتور
+                </label>
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 p-1 bg-slate-100 rounded-lg">
+                  {(
+                    [
+                      { key: 'cash', label: 'نقدی', isCredit: false },
+                      { key: 'pos', label: 'کارتی', isCredit: false },
+                      { key: 'card_to_card', label: 'کارت به کارت', isCredit: false },
+                      { key: 'credit', label: 'نسیه', isCredit: true },
+                      { key: 'barter', label: 'تهاتر', isCredit: false },
+                    ] as const
+                  ).map((opt) => {
+                    const active = opt.isCredit
+                      ? settlementMode === 'credit'
+                      : settlementMode !== 'credit' && paymentMethod === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => {
+                          if (opt.isCredit) {
+                            setSettlementMode('credit');
+                          } else {
+                            if (settlementMode === 'credit') setSettlementMode('full');
+                            setPaymentMethod(opt.key);
+                          }
+                        }}
+                        className={`py-1.5 px-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-white text-teal-800 shadow-xs font-semibold'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* Extra methods & partial payment toggle */}
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        ['bank_transfer', 'واریز شبا'],
+                        ['check', 'چک'],
+                      ] as const
+                    ).map(([m, label]) => {
+                      const active = settlementMode !== 'credit' && paymentMethod === m;
+                      return (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => {
+                            if (settlementMode === 'credit') setSettlementMode('full');
+                            setPaymentMethod(m);
+                          }}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors ${
+                            active
+                              ? 'bg-teal-50 text-teal-800 border-teal-300'
+                              : 'bg-white text-slate-600 border-slate-200 hover:border-slate-300'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {settlementMode !== 'credit' && (
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={settlementMode === 'partial'}
+                        onChange={(e) => setSettlementMode(e.target.checked ? 'partial' : 'full')}
+                        className="accent-teal-700 rounded"
+                      />
+                      <span>تسویه جزئی (پرداخت بخشی از مبلغ)</span>
+                    </label>
+                  )}
+                </div>
+              </div>
+
+              {settlementMode === 'partial' && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    مبلغ {isSale ? 'دریافتی' : 'پرداختی'} الان (تومان)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={calc.totalAmount}
+                    value={partialPaid}
+                    onChange={(e) => setPartialPaid(e.target.value)}
+                    placeholder="مثلاً: ۵۰۰۰۰۰۰"
+                    className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              )}
+
+              {settlementMode !== 'credit' && paymentMethod === 'barter' && (
+                <div className="p-2.5 text-[11px] text-teal-800 bg-teal-50 border border-teal-200 rounded-lg">
+                  تسویه تهاتری مانده حساب طرف‌حساب را تسویه می‌کند اما موجودی نقدی صندوق و بانک را
+                  تغییر نمی‌دهد.
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  یادداشت فاکتور
+                </label>
+                <input
+                  type="text"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="شرایط ارسال، شماره چک یا توضیحات..."
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
+                />
+              </div>
+            </div>
+
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
+              <div className="flex items-center justify-between text-slate-600">
+                <span>جمع کل اقلام:</span>
+                <span className="font-semibold text-slate-900 tabular-nums">
+                  {formatToman(calc.subtotal)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <label className="text-slate-600 shrink-0">تخفیف کل فاکتور (تومان):</label>
+                <input
+                  type="number"
+                  min={0}
+                  value={discount}
+                  onChange={(e) => setDiscount(e.target.value)}
+                  className="w-36 px-2.5 py-1 text-left bg-white border border-slate-300 rounded-md tabular-nums"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-4">
+                <span className="text-slate-600">مالیات بر ارزش افزوده:</span>
+                <div className="flex items-center gap-1 p-0.5 bg-white border border-slate-200 rounded-md">
+                  {[0, 10].map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => setTaxPercent(pct)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                        taxPercent === pct
+                          ? 'bg-teal-700 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {pct === 0 ? 'بدون مالیات' : '۱۰٪'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-2 border-t border-slate-200 flex items-center justify-between text-sm font-bold text-slate-900">
+                <span>مبلغ نهایی فاکتور:</span>
+                <span className="tabular-nums text-teal-800">{formatToman(calc.totalAmount)}</span>
+              </div>
+
+              <div className="flex items-center justify-between text-slate-600">
+                <span>{isSale ? 'دریافتی همزمان:' : 'پرداختی همزمان:'}</span>
+                <span className="font-semibold text-emerald-700 tabular-nums">
+                  {formatToman(calc.paidAmount)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-slate-600">
+                <span>مانده در حساب طرف‌حساب:</span>
+                <span className="font-semibold text-slate-900 tabular-nums">
+                  {formatToman(Math.max(0, calc.totalAmount - calc.paidAmount))}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200">
+            <button
+              type="button"
+              onClick={() => setBuilderOpen(false)}
+              className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+            >
+              انصراف
+            </button>
+            <button
+              type="submit"
+              className="px-5 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+            >
+              {isSale ? 'ذخیره فاکتور و انتخاب حساب تسویه' : 'ثبت فاکتور خرید و انتخاب حساب تسویه'}
+            </button>
+          </div>
+        </form>
+        )}
+      </Modal>
+
+      {/* Settlement Account & Live Double-Entry Voucher Confirmation Modal */}
+      <InvoiceSettlementModal
+        open={settlementModalOpen}
+        draft={pendingDraft}
+        onClose={() => setSettlementModalOpen(false)}
+        onConfirm={handleConfirmSettlementAndSave}
+        error={settlementError}
+      />
+
+      {/* Printable Invoice Preview */}
+      <InvoicePreviewModal
+        invoice={previewInvoice}
+        onClose={() => setPreviewInvoice(null)}
+        onSettleRemaining={onQuickTransaction}
+      />
+
+      {/* Printable Journal Voucher Preview */}
+      <JournalVoucherPreviewModal
+        voucher={previewVoucher}
+        onClose={() => setPreviewVoucher(null)}
+      />
+    </div>
+  );
+};

@@ -1,0 +1,940 @@
+import React, { useEffect, useState } from 'react';
+import { Plus, Trash2 } from 'lucide-react';
+import type {
+  CustomerTier,
+  PriceRuleBasis,
+  Product,
+  ProductPriceRule,
+  ProductUnit,
+} from '../types/store';
+import { formatToman, toPersianDigits } from '../utils/format';
+import { Modal } from './Modal';
+import { useStore } from '../context/StoreContext';
+
+type EditorTab = 'general' | 'units_location' | 'barcodes' | 'pricing' | 'tax';
+
+const ALL_UNITS: ProductUnit[] = [
+  'عدد',
+  'بسته',
+  'باکس',
+  'کارتن',
+  'کیلوگرم',
+  'گرم',
+  'متر',
+  'دستگاه',
+];
+
+const BASIS_LABELS: Record<PriceRuleBasis, string> = {
+  unit: 'تکی (عدد / واحد جز)',
+  pack: 'بسته',
+  box: 'باکس',
+  carton: 'کارتن',
+  quantity: 'شرطی (بر اساس تعداد)',
+};
+
+const TIER_LABELS: Record<CustomerTier, string> = {
+  all: 'همه مشتریان',
+  excellent: 'مشتری عالی',
+  vip: 'مشتری ویژه',
+  wholesale: 'عمده‌فروش',
+  retail: 'خرده‌فروش (مصرف‌کننده)',
+  partner: 'همکار تجاری',
+};
+
+interface ProductEditorModalProps {
+  open: boolean;
+  onClose: () => void;
+  editingProduct: Product | null;
+  suggestedSku: string;
+  onSave: (data: Omit<Product, 'id' | 'createdAt'>, existingId: string | null) => void;
+}
+
+const SwitchRow: React.FC<{
+  title: string;
+  description: string;
+  checked: boolean;
+  onChange: (v: boolean) => void;
+}> = ({ title, description, checked, onChange }) => (
+  <div className="flex items-center justify-between gap-4 p-3.5 bg-slate-50 border border-slate-200 rounded-xl">
+    <div>
+      <div className="text-xs font-bold text-slate-900">{title}</div>
+      <div className="text-[11px] text-slate-500 mt-0.5">{description}</div>
+    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+        checked ? 'bg-teal-700' : 'bg-slate-300'
+      }`}
+    >
+      <span
+        className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+          checked ? '-translate-x-5' : 'translate-x-0'
+        }`}
+      />
+    </button>
+  </div>
+);
+
+export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
+  open,
+  onClose,
+  editingProduct,
+  suggestedSku,
+  onSave,
+}) => {
+  const { state } = useStore();
+  const [tab, setTab] = useState<EditorTab>('general');
+  const [error, setError] = useState('');
+
+  // General
+  const [sku, setSku] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [name, setName] = useState('');
+  const [category, setCategory] = useState('لوازم برقی آشپزخانه');
+  const [subCategory, setSubCategory] = useState('');
+  const [isActive, setIsActive] = useState(true);
+  const [isWeighted, setIsWeighted] = useState(false);
+  const [pluCode, setPluCode] = useState('');
+  const [notes, setNotes] = useState('');
+
+  // Units & Warehouse location
+  const [unit, setUnit] = useState<ProductUnit>('عدد');
+  const [majorUnit, setMajorUnit] = useState<ProductUnit>('کارتن');
+  const [unitConversionRatio, setUnitConversionRatio] = useState('1');
+  const [stock, setStock] = useState('0');
+  const [minStock, setMinStock] = useState('5');
+  const [warehouseNumber, setWarehouseNumber] = useState('انبار ۱');
+  const [aisleNumber, setAisleNumber] = useState('');
+  const [shelfNumber, setShelfNumber] = useState('');
+
+  // Alternate Barcodes
+  const [alternateBarcodes, setAlternateBarcodes] = useState<string[]>([]);
+  const [newBarcodeInput, setNewBarcodeInput] = useState('');
+
+  // Pricing & Customer Tiers
+  const [purchasePrice, setPurchasePrice] = useState('');
+  const [salePrice, setSalePrice] = useState('');
+  const [priceRules, setPriceRules] = useState<ProductPriceRule[]>([]);
+
+  // Draft new price rule
+  const [ruleBasis, setRuleBasis] = useState<PriceRuleBasis>('carton');
+  const [ruleMinQty, setRuleMinQty] = useState('6');
+  const [ruleTier, setRuleTier] = useState<CustomerTier>('wholesale');
+  const [rulePrice, setRulePrice] = useState('');
+  const [ruleNote, setRuleNote] = useState('');
+
+  // Tax Info
+  const [isTaxable, setIsTaxable] = useState(true);
+  const [taxRate, setTaxRate] = useState<number>(10);
+  const [taxProductId, setTaxProductId] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setTab('general');
+    setError('');
+    setNewBarcodeInput('');
+    setRulePrice('');
+    setRuleNote('');
+
+    if (editingProduct) {
+      setSku(editingProduct.sku);
+      setBarcode(editingProduct.barcode ?? '');
+      setName(editingProduct.name);
+      setCategory(editingProduct.category);
+      setSubCategory(editingProduct.subCategory ?? '');
+      setIsActive(editingProduct.isActive !== false);
+      setIsWeighted(Boolean(editingProduct.isWeighted));
+      setPluCode(editingProduct.pluCode ?? '');
+      setNotes(editingProduct.notes ?? '');
+
+      setUnit(editingProduct.unit);
+      setMajorUnit(editingProduct.majorUnit ?? 'کارتن');
+      setUnitConversionRatio(String(editingProduct.unitConversionRatio ?? 1));
+      setStock(String(editingProduct.stock));
+      setMinStock(String(editingProduct.minStock));
+      setWarehouseNumber(editingProduct.warehouseNumber ?? 'انبار ۱');
+      setAisleNumber(editingProduct.aisleNumber ?? '');
+      setShelfNumber(editingProduct.shelfNumber ?? '');
+
+      setAlternateBarcodes(editingProduct.alternateBarcodes ?? []);
+      setPurchasePrice(String(editingProduct.purchasePrice));
+      setSalePrice(String(editingProduct.salePrice));
+      setPriceRules(editingProduct.priceRules ?? []);
+
+      setIsTaxable(editingProduct.isTaxable !== false);
+      setTaxRate(editingProduct.taxRate ?? 10);
+      setTaxProductId(editingProduct.taxProductId ?? '');
+    } else {
+      setSku(suggestedSku);
+      setBarcode('');
+      setName('');
+      setCategory('عمومی');
+      setSubCategory('');
+      setIsActive(true);
+      setIsWeighted(false);
+      setPluCode('');
+      setNotes('');
+
+      setUnit('عدد');
+      setMajorUnit('کارتن');
+      setUnitConversionRatio('12');
+      setStock('0');
+      setMinStock('5');
+      setWarehouseNumber(
+        state.warehouses.find((w) => w.isDefault)?.code ??
+          state.warehouses[0]?.code ??
+          'انبار ۱'
+      );
+      setAisleNumber('');
+      setShelfNumber('');
+
+      setAlternateBarcodes([]);
+      setPurchasePrice('');
+      setSalePrice('');
+      setPriceRules([]);
+
+      setIsTaxable(true);
+      setTaxRate(10);
+      setTaxProductId('');
+    }
+  }, [open, editingProduct, suggestedSku, state.warehouses]);
+
+  const addAlternateBarcode = () => {
+    const cleaned = newBarcodeInput.trim();
+    if (!cleaned) return;
+    if (cleaned === barcode.trim() || alternateBarcodes.includes(cleaned)) {
+      setNewBarcodeInput('');
+      return;
+    }
+    setAlternateBarcodes((prev) => [...prev, cleaned]);
+    setNewBarcodeInput('');
+  };
+
+  const addPriceRule = () => {
+    const pVal = Math.max(0, Math.round(Number(rulePrice) || 0));
+    if (pVal <= 0) return;
+    const baseSale = Math.max(0, Number(salePrice) || 0);
+    const discountPercent =
+      baseSale > 0 && pVal < baseSale
+        ? Number((((baseSale - pVal) / baseSale) * 100).toFixed(1))
+        : undefined;
+
+    const newRule: ProductPriceRule = {
+      id: `pr-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      basis: ruleBasis,
+      minQuantity: Math.max(1, Math.floor(Number(ruleMinQty) || 1)),
+      customerTier: ruleTier,
+      price: pVal,
+      discountPercent,
+      note: ruleNote.trim() || undefined,
+    };
+    setPriceRules((prev) => [...prev, newRule]);
+    setRulePrice('');
+    setRuleNote('');
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    if (!name.trim()) {
+      setTab('general');
+      setError('وارد کردن نام کالا الزامی است.');
+      return;
+    }
+    if (!sku.trim()) {
+      setTab('general');
+      setError('کد کالا (SKU) را وارد کنید.');
+      return;
+    }
+    const saleNum = Math.round(Number(salePrice) || 0);
+    if (saleNum <= 0) {
+      setTab('pricing');
+      setError('قیمت فروش پایه باید بزرگتر از صفر باشد.');
+      return;
+    }
+
+    onSave(
+      {
+        sku: sku.trim(),
+        barcode: barcode.trim() || undefined,
+        alternateBarcodes,
+        name: name.trim(),
+        category: category.trim() || 'عمومی',
+        subCategory: subCategory.trim() || undefined,
+        unit,
+        majorUnit,
+        unitConversionRatio: Math.max(1, Number(unitConversionRatio) || 1),
+        isActive,
+        isWeighted,
+        pluCode: isWeighted ? pluCode.trim() || undefined : undefined,
+        purchasePrice: Math.max(0, Math.round(Number(purchasePrice) || 0)),
+        salePrice: saleNum,
+        stock: Math.max(0, Math.floor(Number(stock) || 0)),
+        minStock: Math.max(0, Math.floor(Number(minStock) || 0)),
+        isTaxable,
+        taxRate: isTaxable ? taxRate : 0,
+        taxProductId: taxProductId.trim() || undefined,
+        priceRules,
+        warehouseNumber: warehouseNumber.trim() || undefined,
+        aisleNumber: aisleNumber.trim() || undefined,
+        shelfNumber: shelfNumber.trim() || undefined,
+        notes: notes.trim() || undefined,
+      },
+      editingProduct?.id ?? null
+    );
+    onClose();
+  };
+
+  const tabs: { id: EditorTab; label: string }[] = [
+    { id: 'general', label: 'مشخصات اصلی' },
+    { id: 'units_location', label: 'واحدها و محل انبار' },
+    {
+      id: 'barcodes',
+      label: `بارکدهای مشابه${alternateBarcodes.length ? ` (${toPersianDigits(alternateBarcodes.length)})` : ''}`,
+    },
+    {
+      id: 'pricing',
+      label: `قیمت‌گذاری و سطح مشتری${priceRules.length ? ` (${toPersianDigits(priceRules.length)})` : ''}`,
+    },
+    { id: 'tax', label: 'اطلاعات مالیاتی' },
+  ];
+
+  const baseSaleNum = Number(salePrice) || 0;
+  const ratioNum = Math.max(1, Number(unitConversionRatio) || 1);
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={editingProduct ? `ویرایش پرونده کالا — ${editingProduct.name}` : 'تعریف پرونده کامل کالای جدید'}
+      subtitle="مدیریت کد کالا، بارکدهای مشابه، واحد کل/جز و نسبت تبدیل، قیمت‌گذاری شرطی و مشتریان، محل قفسه و اطلاعات مالیاتی"
+      size="2xl"
+    >
+      <form onSubmit={handleSubmit} className="space-y-6">
+        {error && (
+          <div className="p-3 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg">
+            {error}
+          </div>
+        )}
+
+        {/* Section Tabs */}
+        <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl overflow-x-auto">
+          {tabs.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setTab(t.id)}
+              className={`px-4 py-2 text-xs sm:text-sm font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                tab === t.id
+                  ? 'bg-white text-teal-800 font-semibold shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {t.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="min-h-[340px]">
+          {/* 1. مشخصات اصلی */}
+          {tab === 'general' && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    کد کالا (SKU) *
+                  </label>
+                  <input
+                    type="text"
+                    value={sku}
+                    onChange={(e) => setSku(e.target.value)}
+                    placeholder="K-1005"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    نام کامل کالا *
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="مثلاً: اسپرسوساز نیمه‌صنعتی نوا مدل ۱۴۹"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    بارکد اصلی کالا
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={barcode}
+                    onChange={(e) => setBarcode(e.target.value)}
+                    placeholder="6260123400011"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg text-left tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    گروه کالا (دسته‌بندی اصلی)
+                  </label>
+                  <input
+                    type="text"
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value)}
+                    placeholder="لوازم برقی آشپزخانه"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    زیرگروه کالا
+                  </label>
+                  <input
+                    type="text"
+                    value={subCategory}
+                    onChange={(e) => setSubCategory(e.target.value)}
+                    placeholder="مثلاً: قهوه‌ساز و اسپرسوساز"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <SwitchRow
+                  title="وضعیت کالا: فعال"
+                  description="کالای غیرفعال در لیست جستجوی سریع فاکتور جدید نمایش داده نمی‌شود."
+                  checked={isActive}
+                  onChange={setIsActive}
+                />
+                <SwitchRow
+                  title="کالای وزنی (ترازویی)"
+                  description="مناسب کالاهای فله‌ای که با ترازوی بارکدزن وزن‌کشی و فروخته می‌شوند."
+                  checked={isWeighted}
+                  onChange={setIsWeighted}
+                />
+              </div>
+
+              {isWeighted && (
+                <div className="max-w-xs">
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    کد PLU ترازو
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={pluCode}
+                    onChange={(e) => setPluCode(e.target.value)}
+                    placeholder="مثلاً: 104"
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg text-left tabular-nums"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  توضیحات و مشخصات فنی
+                </label>
+                <textarea
+                  rows={2}
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="مشخصات گارانتی، برند، کشور سازنده و..."
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* 2. واحدها و محل انبار */}
+          {tab === 'units_location' && (
+            <div className="space-y-6">
+              <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-4">
+                <div className="text-xs font-bold text-slate-900">
+                  واحدهای اندازه‌گیری و نسبت تبدیل
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      واحد جز (واحد پایه)
+                    </label>
+                    <select
+                      value={unit}
+                      onChange={(e) => setUnit(e.target.value as ProductUnit)}
+                      className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                    >
+                      {ALL_UNITS.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      واحد کل (بسته‌بندی بزرگ)
+                    </label>
+                    <select
+                      value={majorUnit}
+                      onChange={(e) => setMajorUnit(e.target.value as ProductUnit)}
+                      className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                    >
+                      {ALL_UNITS.map((u) => (
+                        <option key={u} value={u}>
+                          {u}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      نسبت تبدیل (تعداد واحد جز در واحد کل)
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={unitConversionRatio}
+                      onChange={(e) => setUnitConversionRatio(e.target.value)}
+                      className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
+                    />
+                  </div>
+                </div>
+                <div className="text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg px-3.5 py-2 tabular-nums">
+                  معادله تبدیل: هر ۱ {majorUnit} معادل {toPersianDigits(ratioNum)} {unit} است.
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {!editingProduct ? (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      موجودی اولیه انبار (به واحد جز: {unit})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={stock}
+                      onChange={(e) => setStock(e.target.value)}
+                      className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg tabular-nums"
+                    />
+                  </div>
+                ) : (
+                  <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex items-center">
+                    موجودی فعلی: <strong className="mx-1 text-slate-900 tabular-nums">{toPersianDigits(editingProduct.stock)} {editingProduct.unit}</strong>
+                    (برای تغییر تعداد از تعدیل موجودی یا فاکتور خرید استفاده کنید)
+                  </div>
+                )}
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    نقطه سفارش (حداقل موجودی هشدار)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={minStock}
+                    onChange={(e) => setMinStock(e.target.value)}
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+
+              <div className="p-5 bg-slate-50 border border-slate-200 rounded-xl space-y-4">
+                <div className="text-xs font-bold text-slate-900">
+                  آدرس‌دهی فیزیکی کالا در انبار و فروشگاه
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      شماره / نام انبار
+                    </label>
+                    <select
+                      value={warehouseNumber}
+                      onChange={(e) => setWarehouseNumber(e.target.value)}
+                      className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                    >
+                      {state.warehouses.map((wh) => (
+                        <option key={wh.id} value={wh.code}>
+                          {wh.code} — {wh.name}
+                          {!wh.isActive ? ' (غیرفعال)' : ''}
+                        </option>
+                      ))}
+                      {warehouseNumber &&
+                        !state.warehouses.some((wh) => wh.code === warehouseNumber) && (
+                          <option value={warehouseNumber}>{warehouseNumber}</option>
+                        )}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      شماره لاین (راهرو)
+                    </label>
+                    <input
+                      type="text"
+                      value={aisleNumber}
+                      onChange={(e) => setAisleNumber(e.target.value)}
+                      placeholder="مثلاً: لاین A یا لاین ۳"
+                      className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                      شماره قفسه / ردیف
+                    </label>
+                    <input
+                      type="text"
+                      value={shelfNumber}
+                      onChange={(e) => setShelfNumber(e.target.value)}
+                      placeholder="مثلاً: قفسه ۲ طبقه بالا"
+                      className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 3. بارکدهای مشابه */}
+          {tab === 'barcodes' && (
+            <div className="space-y-5">
+              <div className="text-xs text-slate-600 leading-6">
+                در صورتی که این کالا دارای بسته‌بندی‌ها یا سری ساخت‌های مختلف با بارکدهای متفاوت است، تمام بارکدهای مشابه را اینجا اضافه کنید تا در صندوق فروش با اسکن هر یک از آن‌ها، همین کالا شناسایی شود.
+              </div>
+
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={newBarcodeInput}
+                  onChange={(e) => setNewBarcodeInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      addAlternateBarcode();
+                    }
+                  }}
+                  placeholder="بارکد جایگزین را اسکن یا وارد کرده و Enter بزنید..."
+                  className="flex-1 px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg text-left tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                />
+                <button
+                  type="button"
+                  onClick={addAlternateBarcode}
+                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>افزودن بارکد</span>
+                </button>
+              </div>
+
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-700 flex items-center justify-between">
+                  <span>لیست بارکدهای مشابه ثبت‌شده</span>
+                  <span className="tabular-nums text-slate-500">
+                    {toPersianDigits(alternateBarcodes.length)} بارکد
+                  </span>
+                </div>
+                {alternateBarcodes.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-400">
+                    هنوز بارکد مشابهی برای این کالا ثبت نشده است.
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-200">
+                    {alternateBarcodes.map((bc, idx) => (
+                      <div
+                        key={bc}
+                        className="px-4 py-2.5 flex items-center justify-between hover:bg-slate-50"
+                      >
+                        <div className="flex items-center gap-3">
+                          <span className="text-xs text-slate-400 tabular-nums">
+                            {toPersianDigits(idx + 1)}.
+                          </span>
+                          <span className="text-sm font-mono font-semibold text-slate-900 tabular-nums">
+                            {bc}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAlternateBarcodes((prev) => prev.filter((item) => item !== bc))
+                          }
+                          className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
+                          aria-label="حذف بارکد"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 4. قیمت‌گذاری بر اساس بسته‌بندی، تعداد و سطح مشتری */}
+          {tab === 'pricing' && (
+            <div className="space-y-5">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 bg-slate-50 border border-slate-200 rounded-xl">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    قیمت خرید پایه (تومان به ازای هر {unit})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={purchasePrice}
+                    onChange={(e) => setPurchasePrice(e.target.value)}
+                    placeholder="۰"
+                    className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    قیمت فروش پایه (تومان به ازای هر {unit}) *
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={salePrice}
+                    onChange={(e) => setSalePrice(e.target.value)}
+                    placeholder="۰"
+                    className="w-full px-3 py-2.5 text-sm bg-white border border-slate-300 rounded-lg tabular-nums"
+                  />
+                </div>
+              </div>
+
+              {/* Add Pricing Rule Bar */}
+              <div className="border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="text-xs font-bold text-slate-900">
+                  افزودن قانون تغییر قیمت (بر اساس باکس / کارتن / عدد / تعداد شرطی / سطح مشتری)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      مبنای تغییر قیمت
+                    </label>
+                    <select
+                      value={ruleBasis}
+                      onChange={(e) => setRuleBasis(e.target.value as PriceRuleBasis)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                    >
+                      {(Object.keys(BASIS_LABELS) as PriceRuleBasis[]).map((k) => (
+                        <option key={k} value={k}>
+                          {BASIS_LABELS[k]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      حداقل تعداد / شرط
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      value={ruleMinQty}
+                      onChange={(e) => setRuleMinQty(e.target.value)}
+                      className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      گروه / سطح مشتری
+                    </label>
+                    <select
+                      value={ruleTier}
+                      onChange={(e) => setRuleTier(e.target.value as CustomerTier)}
+                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                    >
+                      {(Object.keys(TIER_LABELS) as CustomerTier[]).map((k) => (
+                        <option key={k} value={k}>
+                          {TIER_LABELS[k]}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                      قیمت فروش واحد (تومان)
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={rulePrice}
+                      onChange={(e) => setRulePrice(e.target.value)}
+                      placeholder={baseSaleNum > 0 ? String(Math.round(baseSaleNum * 0.95)) : '۰'}
+                      className="w-full px-2.5 py-2 text-xs border border-slate-300 rounded-lg tabular-nums"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={addPriceRule}
+                    className="inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span>ثبت قانون قیمت</span>
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={ruleNote}
+                  onChange={(e) => setRuleNote(e.target.value)}
+                  placeholder="توضیح شرط (اختیاری — مثلاً ویژه فروش فصلی یا خرید بالای یک کارتن)"
+                  className="w-full px-3 py-1.5 text-xs border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              {/* Existing Pricing Rules Table */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <table className="w-full text-xs text-right">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-2.5 px-3">مبنای قیمت</th>
+                      <th className="py-2.5 px-3 text-center">حداقل تعداد</th>
+                      <th className="py-2.5 px-3">سطح مشتری</th>
+                      <th className="py-2.5 px-3 text-left">قیمت واحد اعمال‌شده</th>
+                      <th className="py-2.5 px-3 text-left">تغییر نسبت به پایه</th>
+                      <th className="py-2.5 px-3">شرح</th>
+                      <th className="py-2.5 px-2 w-10"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {priceRules.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-8 text-center text-slate-400">
+                          هنوز قانون قیمت‌گذاری اختصاصی (عمده، ویژه، باکس یا کارتن) تعریف نشده است.
+                        </td>
+                      </tr>
+                    ) : (
+                      priceRules.map((rule) => {
+                        const diff = baseSaleNum > 0 ? rule.price - baseSaleNum : 0;
+                        return (
+                          <tr key={rule.id} className="hover:bg-slate-50">
+                            <td className="py-2.5 px-3 font-medium text-slate-900">
+                              {BASIS_LABELS[rule.basis]}
+                            </td>
+                            <td className="py-2.5 px-3 text-center tabular-nums">
+                              از {toPersianDigits(rule.minQuantity)} به بالا
+                            </td>
+                            <td className="py-2.5 px-3 text-teal-800 font-medium">
+                              {TIER_LABELS[rule.customerTier]}
+                            </td>
+                            <td className="py-2.5 px-3 text-left font-bold text-slate-900 tabular-nums">
+                              {formatToman(rule.price)}
+                            </td>
+                            <td
+                              className={`py-2.5 px-3 text-left tabular-nums font-medium ${
+                                diff < 0
+                                  ? 'text-emerald-700'
+                                  : diff > 0
+                                    ? 'text-red-700'
+                                    : 'text-slate-500'
+                              }`}
+                            >
+                              {baseSaleNum > 0 && diff !== 0
+                                ? `${diff < 0 ? 'تخفیف' : 'افزایش'} ${toPersianDigits(
+                                    Math.abs(Math.round((diff / baseSaleNum) * 100))
+                                  )}٪`
+                                : '—'}
+                            </td>
+                            <td className="py-2.5 px-3 text-slate-500">{rule.note ?? '—'}</td>
+                            <td className="py-2.5 px-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setPriceRules((prev) => prev.filter((r) => r.id !== rule.id))
+                                }
+                                className="p-1 text-slate-400 hover:text-red-700"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* 5. اطلاعات مالیاتی */}
+          {tab === 'tax' && (
+            <div className="space-y-5 max-w-2xl">
+              <SwitchRow
+                title="مشمول مالیات بر ارزش افزوده"
+                description="در صورت غیرفعال بودن، این کالا در صورتحساب‌ها و سامانه مودیان به‌عنوان معاف از مالیات در نظر گرفته می‌شود."
+                checked={isTaxable}
+                onChange={setIsTaxable}
+              />
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    نرخ مالیات بر ارزش افزوده کالا
+                  </label>
+                  <div className="grid grid-cols-3 gap-1 p-1 bg-slate-100 rounded-lg">
+                    {[0, 9, 10].map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        disabled={!isTaxable}
+                        onClick={() => setTaxRate(pct)}
+                        className={`py-2 text-xs font-medium rounded-md transition-colors disabled:opacity-40 ${
+                          isTaxable && taxRate === pct
+                            ? 'bg-white text-teal-800 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {pct === 0 ? 'معاف (۰٪)' : `${toPersianDigits(pct)}٪`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    شناسه ۱۳ رقمی کالا / خدمت (سامانه مودیان)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={taxProductId}
+                    onChange={(e) => setTaxProductId(e.target.value)}
+                    placeholder="2710000149812"
+                    className="w-full px-3 py-2.5 text-sm border border-slate-300 rounded-lg text-left tabular-nums focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Sticky-like Footer Actions */}
+        <div className="flex items-center justify-end gap-3 pt-4 border-t border-slate-200">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-5 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+          >
+            انصراف
+          </button>
+          <button
+            type="submit"
+            className="px-6 py-2.5 text-sm font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+          >
+            {editingProduct ? 'ذخیره تغییرات کالا' : 'ثبت کامل کالا در انبار'}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+};

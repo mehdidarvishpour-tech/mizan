@@ -1,0 +1,535 @@
+export type ContactRole = 'buyer' | 'seller' | 'both';
+
+export interface Contact {
+  id: string;
+  code: string;
+  name: string;
+  role: ContactRole;
+  phone: string;
+  nationalId?: string;
+  address?: string;
+  /** Positive = contact owes store (بدهکار), Negative = store owes contact (بستانکار) */
+  openingBalance: number;
+  notes?: string;
+  createdAt: string;
+}
+
+export type ProductUnit = 'عدد' | 'بسته' | 'باکس' | 'کارتن' | 'کیلوگرم' | 'گرم' | 'متر' | 'دستگاه';
+
+export type CustomerTier = 'all' | 'excellent' | 'vip' | 'wholesale' | 'retail' | 'partner';
+
+export type PriceRuleBasis = 'unit' | 'box' | 'carton' | 'pack' | 'quantity';
+
+export interface ProductPriceRule {
+  id: string;
+  basis: PriceRuleBasis;
+  minQuantity: number;
+  customerTier: CustomerTier;
+  price: number;
+  discountPercent?: number;
+  note?: string;
+}
+
+export interface Product {
+  id: string;
+  sku: string;
+  barcode?: string;
+  alternateBarcodes?: string[];
+  name: string;
+  category: string;
+  subCategory?: string;
+  unit: ProductUnit; // واحد جز (واحد پایه)
+  majorUnit?: ProductUnit; // واحد کل
+  unitConversionRatio?: number; // نسبت تبدیل (هر واحد کل چند واحد جز است)
+  isActive?: boolean;
+  isWeighted?: boolean;
+  pluCode?: string; // کد ترازو برای کالاهای وزنی
+  purchasePrice: number;
+  salePrice: number;
+  stock: number;
+  minStock: number;
+  // اطلاعات مالیاتی
+  isTaxable?: boolean;
+  taxRate?: number;
+  taxProductId?: string; // شناسه ۱۳ رقمی کالا (سامانه مودیان)
+  // قیمت‌گذاری شرطی، بسته‌بندی و سطح مشتری
+  priceRules?: ProductPriceRule[];
+  // آدرس‌دهی انبار
+  warehouseNumber?: string;
+  aisleNumber?: string; // شماره لاین
+  shelfNumber?: string; // شماره قفسه
+  notes?: string;
+  createdAt: string;
+}
+
+export type InvoiceType = 'sale' | 'purchase';
+
+export interface InvoiceItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  unitPrice: number;
+  /** Purchase cost snapshot at time of sale for accurate gross profit calculation */
+  unitCost: number;
+  lineDiscount: number;
+  lineTotal: number;
+}
+
+export type SalesScreenMode = 'simple' | 'restaurant' | 'hypermarket';
+export type RestaurantOrderType = 'dine_in' | 'takeaway' | 'delivery';
+
+export interface InvoiceSettlementLine {
+  id: string;
+  method: PaymentMethod;
+  amount: number;
+  financialAccountId?: string;
+  financialAccountName?: string;
+  referenceNumber?: string;
+  dueDate?: string;
+}
+
+export interface Invoice {
+  id: string;
+  invoiceNumber: string;
+  type: InvoiceType;
+  date: string; // YYYY-MM-DD
+  contactId: string;
+  contactName: string;
+  items: InvoiceItem[];
+  subtotal: number;
+  discount: number;
+  taxPercent: number;
+  taxAmount: number;
+  serviceFee?: number;
+  packagingFee?: number;
+  deliveryFee?: number;
+  totalAmount: number;
+  paidAmount: number;
+  cashReceived?: number;
+  changeAmount?: number;
+  paymentMethod?: PaymentMethod;
+  financialAccountId?: string;
+  financialAccountName?: string;
+  settlementLines?: InvoiceSettlementLine[];
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
+  screenMode?: SalesScreenMode;
+  orderType?: RestaurantOrderType;
+  tableNumber?: number;
+  notes?: string;
+  createdAt: string;
+}
+
+export type TransactionType = 'receipt' | 'payment';
+
+export type PaymentMethod =
+  | 'cash'
+  | 'pos'
+  | 'card_to_card'
+  | 'bank_transfer'
+  | 'barter'
+  | 'check';
+
+export type AccountFund = 'cash_register' | 'bank_account';
+
+export interface Transaction {
+  id: string;
+  voucherNumber: string;
+  type: TransactionType;
+  date: string; // YYYY-MM-DD
+  contactId: string;
+  contactName: string;
+  amount: number;
+  method: PaymentMethod;
+  fund: AccountFund;
+  financialAccountId?: string;
+  financialAccountName?: string;
+  referenceNumber?: string;
+  dueDate?: string; // For checks
+  linkedInvoiceId?: string;
+  linkedInvoiceNumber?: string;
+  description: string;
+  createdAt: string;
+}
+
+export type StockMovementType = 'sale' | 'purchase' | 'adjustment_in' | 'adjustment_out' | 'opening';
+
+export interface StockMovement {
+  id: string;
+  date: string;
+  productId: string;
+  productName: string;
+  type: StockMovementType;
+  quantityDelta: number; // + for in, - for out
+  unitPrice: number;
+  referenceNumber?: string;
+  note: string;
+  createdAt: string;
+}
+
+export interface StoreSettings {
+  // تنظیمات کلی
+  storeName: string;
+  storePhone: string;
+  storeAddress: string;
+  postalCode?: string;
+  fiscalYear?: string;
+  currencyLabel?: string;
+  openingCash: number;
+  openingBank: number;
+
+  // تنظیمات فروش
+  salesScreenMode?: SalesScreenMode;
+  salesPrefix?: string;
+  salesStartNumber?: number;
+  defaultSaleSettlement?: 'full' | 'partial' | 'credit';
+  allowNegativeStock?: boolean;
+  allowLineDiscount?: boolean;
+  autoPrintInvoice?: boolean;
+  invoiceFooterNote?: string;
+  // تنظیمات اختصاصی فروش ساده
+  simpleShowSku?: boolean;
+  simpleShowDescription?: boolean;
+  // تنظیمات اختصاصی فروش رستورانی
+  restaurantTableCount?: number;
+  restaurantDefaultOrderType?: RestaurantOrderType;
+  restaurantServicePercent?: number;
+  restaurantPackagingFee?: number;
+  restaurantDeliveryFee?: number;
+  restaurantPrintKitchenSlip?: boolean;
+  // تنظیمات اختصاصی فروش هایپرمارکتی
+  hyperAutoFocusBarcode?: boolean;
+  hyperDefaultWalkIn?: boolean;
+  hyperMergeDuplicates?: boolean;
+  hyperBeepOnScan?: boolean;
+  hyperShowChangeCalculator?: boolean;
+  hyperThermalReceipt?: boolean;
+
+  // تنظیمات خرید
+  purchasePrefix?: string;
+  purchaseStartNumber?: number;
+  updateCostOnPurchase?: boolean;
+  defaultPurchaseMethod?: PaymentMethod;
+  defaultPurchaseSettlement?: 'full' | 'partial' | 'credit';
+  requirePurchaseRef?: boolean;
+
+  // تنظیمات مالی
+  defaultCashAccountName?: string;
+  defaultBankAccountName?: string;
+  checkReminderDays?: number;
+  roundInvoiceAmounts?: boolean;
+  autoCreateTreasuryVoucher?: boolean;
+
+  // تنظیمات مالیاتی
+  taxEnabled?: boolean;
+  defaultTaxPercent?: number;
+  economicCode?: string;
+  nationalId?: string;
+  taxMemoryId?: string;
+  sendToMoadian?: boolean;
+
+  // تنظیمات پوز و ترازو
+  posEnabled?: boolean;
+  posProvider?: string;
+  posConnectionType?: 'lan' | 'usb' | 'serial';
+  posIpAddress?: string;
+  posPort?: string;
+  scaleEnabled?: boolean;
+  scaleBrand?: string;
+  scaleBarcodePrefix?: string;
+  scaleBarcodeMode?: 'weight' | 'price';
+  scaleWeightDigits?: number;
+
+  // تنظیمات پیامک
+  smsEnabled?: boolean;
+  smsProvider?: string;
+  smsSenderLine?: string;
+  smsPanelCode?: string;
+  smsSendOnSale?: boolean;
+  smsSendOnReceipt?: boolean;
+  smsSendOnCheckDue?: boolean;
+  smsSaleTemplate?: string;
+  smsReceiptTemplate?: string;
+
+  // تنظیمات قالب‌های چاپی فاکتور
+  printSettings?: InvoicePrintSettings;
+
+  // تنظیمات ارسال لینک و پیام‌رسان‌ها
+  sharingSettings?: InvoiceSharingSettings;
+}
+
+export type InvoicePrintTemplate = 'roll_80mm' | 'a5' | 'a4';
+
+export type InvoiceActionMode = 'print_only' | 'send_only' | 'print_and_send';
+
+export type MessengerChannelId =
+  | 'bale'
+  | 'telegram'
+  | 'eitaa'
+  | 'rubika'
+  | 'soroush'
+  | 'whatsapp'
+  | 'sms';
+
+export interface MessengerChannelConfig {
+  id: MessengerChannelId;
+  label: string;
+  enabled: boolean;
+  allowSalesUsers: boolean;
+  senderHandle?: string;
+  customGatewayUrl?: string;
+  notes?: string;
+}
+
+export interface InvoicePrintSettings {
+  defaultTemplate: InvoicePrintTemplate;
+  defaultActionMode: InvoiceActionMode;
+  rollWidthMm: number;
+  fontScale: 'sm' | 'md' | 'lg';
+  showStoreAddress: boolean;
+  showStorePhone: boolean;
+  showTaxInfo: boolean;
+  showCustomerInfo: boolean;
+  showSkuColumn: boolean;
+  showDiscountColumn: boolean;
+  showSettlementDetails: boolean;
+  showVoucherRef: boolean;
+  showSignatures: boolean;
+  showShareLinkBox: boolean;
+  showFooterNote: boolean;
+  headerSubtitle?: string;
+  customFooterText?: string;
+}
+
+export interface InvoiceSharingSettings {
+  enabled: boolean;
+  baseUrl?: string;
+  allowForAllUsers: boolean;
+  includeItemsSummary: boolean;
+  messageTemplate: string;
+  channels: MessengerChannelConfig[];
+}
+
+export type AccountCategory = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
+export type AccountLevel =
+  | 'group'
+  | 'general'
+  | 'subsidiary'
+  | 'detail1'
+  | 'detail2'
+  | 'detail3';
+
+export interface AccountNode {
+  id: string;
+  code: string;
+  name: string;
+  level: AccountLevel;
+  category: AccountCategory;
+  parentId: string | null;
+  nature: 'debit' | 'credit' | 'both';
+  isSystem?: boolean;
+  description?: string;
+}
+
+export type WarehouseType = 'main' | 'shop' | 'branch' | 'waste' | 'virtual';
+
+export interface Warehouse {
+  id: string;
+  code: string;
+  name: string;
+  type: WarehouseType;
+  manager?: string;
+  phone?: string;
+  address?: string;
+  isActive: boolean;
+  isDefault?: boolean;
+  notes?: string;
+  createdAt: string;
+}
+
+export type CheckType = 'received' | 'paid';
+
+export type CheckStatus =
+  | 'in_hand'
+  | 'in_transit'
+  | 'cleared'
+  | 'bounced'
+  | 'endorsed'
+  | 'cancelled';
+
+export interface CheckRecord {
+  id: string;
+  serialNumber: string;
+  sayadId?: string;
+  type: CheckType;
+  status: CheckStatus;
+  bankName: string;
+  branchName?: string;
+  accountNumber?: string;
+  amount: number;
+  issueDate: string; // YYYY-MM-DD
+  dueDate: string; // YYYY-MM-DD
+  contactId?: string;
+  contactName: string;
+  endorsedTo?: string;
+  description?: string;
+  isOpening?: boolean;
+  createdAt: string;
+}
+
+export type FinancialAccountType = 'cash' | 'pos_bank' | 'card_to_card_bank';
+
+export interface FinancialAccount {
+  id: string;
+  code: string;
+  name: string;
+  type: FinancialAccountType;
+  bankName?: string;
+  accountNumber?: string;
+  cardNumber?: string;
+  terminalId?: string;
+  isActive: boolean;
+  isDefault?: boolean;
+  notes?: string;
+  createdAt: string;
+}
+
+export type UserPermissionKey =
+  | 'dashboard_view'
+  | 'reports_profit'
+  | 'sales_view'
+  | 'sales_create'
+  | 'sales_discount'
+  | 'sales_credit'
+  | 'sales_edit_price'
+  | 'sales_delete'
+  | 'purchases_view'
+  | 'purchases_create'
+  | 'purchases_delete'
+  | 'inventory_view'
+  | 'inventory_edit_product'
+  | 'inventory_adjust_stock'
+  | 'inventory_import'
+  | 'treasury_view'
+  | 'treasury_receipt'
+  | 'treasury_payment'
+  | 'treasury_delete'
+  | 'checks_view'
+  | 'checks_manage'
+  | 'contacts_view'
+  | 'contacts_manage'
+  | 'contacts_ledger'
+  | 'master_overview'
+  | 'settings_manage'
+  | 'accounting_coding'
+  | 'warehouses_manage'
+  | 'opening_balances'
+  | 'users_manage';
+
+export type PermissionMap = Record<UserPermissionKey, boolean>;
+
+export interface UserGroup {
+  id: string;
+  name: string;
+  description?: string;
+  isSystem?: boolean;
+  permissions: PermissionMap;
+  createdAt: string;
+}
+
+export type UserPermissionMode = 'group' | 'custom';
+
+export interface AppUser {
+  id: string;
+  code: string;
+  username: string;
+  fullName: string;
+  phone: string;
+  email?: string;
+  groupId: string;
+  isActive: boolean;
+  // دسترسی به حساب‌های مالی
+  allowedCashAccountIds: string[];
+  allowedPosBankIds: string[];
+  allowedCardToCardBankIds: string[];
+  defaultCashAccountId?: string;
+  defaultPosBankId?: string;
+  defaultCardToCardBankId?: string;
+  // حالت دسترسی: بر اساس گروه یا تنظیم دستی
+  permissionMode: UserPermissionMode;
+  customPermissions: PermissionMap;
+  notes?: string;
+  createdAt: string;
+}
+
+export type JournalVoucherSource = 'sale_invoice' | 'purchase_invoice' | 'manual';
+
+export interface JournalEntryLine {
+  id: string;
+  accountCode: string;
+  accountName: string;
+  description: string;
+  debit: number;
+  credit: number;
+}
+
+export interface JournalVoucher {
+  id: string;
+  voucherNumber: string;
+  date: string; // ISO YYYY-MM-DD
+  source: JournalVoucherSource;
+  linkedInvoiceId?: string;
+  linkedInvoiceNumber?: string;
+  contactId?: string;
+  contactName?: string;
+  description: string;
+  lines: JournalEntryLine[];
+  totalDebit: number;
+  totalCredit: number;
+  isBalanced: boolean;
+  createdAt: string;
+}
+
+export interface StoreState {
+  settings: StoreSettings;
+  accounts: AccountNode[];
+  warehouses: Warehouse[];
+  checks: CheckRecord[];
+  financialAccounts: FinancialAccount[];
+  userGroups: UserGroup[];
+  users: AppUser[];
+  journalVouchers: JournalVoucher[];
+  contacts: Contact[];
+  products: Product[];
+  invoices: Invoice[];
+  transactions: Transaction[];
+  stockMovements: StockMovement[];
+}
+
+export type ViewTab =
+  | 'dashboard'
+  | 'sales'
+  | 'purchases'
+  | 'inventory'
+  | 'treasury'
+  | 'journal_vouchers'
+  | 'contacts'
+  | 'master_overview'
+  | 'settings'
+  | 'accounting_coding'
+  | 'warehouses'
+  | 'checks'
+  | 'opening_balances'
+  | 'users';
+
+export interface ContactLedgerRow {
+  id: string;
+  date: string;
+  reference: string;
+  description: string;
+  debit: number; // بدهکار (increases what contact owes us)
+  credit: number; // بستانکار (increases what we owe contact / payments received)
+  runningBalance: number;
+}
