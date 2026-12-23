@@ -2,7 +2,8 @@ import React, { useMemo, useState } from 'react';
 import { ArrowLeft, FileSpreadsheet, Search, X } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { ExcelImportModal, type ImportEntityType } from './ExcelImportModal';
-import type { AccountLevel, ViewTab, WarehouseType } from '../types/store';
+import type { AccountLevel, ViewTab } from '../types/store';
+import { WAREHOUSE_TYPE_LABELS } from '../utils/warehouse';
 import {
   computeContactBalance,
   formatJalaliDate,
@@ -34,13 +35,6 @@ const NATURE_LABELS: Record<'debit' | 'credit' | 'both', string> = {
   both: 'دوگانه',
 };
 
-const WAREHOUSE_TYPE_LABELS: Record<WarehouseType, string> = {
-  main: 'انبار اصلی',
-  shop: 'فروشگاه / ویترین',
-  branch: 'شعبه',
-  waste: 'ضایعات و مرجوعی',
-  virtual: 'انبار مجازی',
-};
 
 interface MasterDataOverviewViewProps {
   onNavigate: (tab: ViewTab) => void;

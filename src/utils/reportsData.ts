@@ -22,6 +22,8 @@ import {
   todayISODate,
 } from './format';
 import { getCheckStatusLabel } from '../components/ChecksView';
+import { buildProductControlReports } from './productControlReports';
+import { buildExtendedReports } from './extendedReports';
 
 export const REPORT_CATEGORY_META: Record<
   ReportCategory,
@@ -37,6 +39,11 @@ export const REPORT_CATEGORY_META: Record<
     shortLabel: 'خرید',
     description: 'دفتر فاکتورهای خرید، خرید به تفکیک کالا، تأمین‌کننده و ریز اقلام خریداری‌شده',
   },
+  products: {
+    label: 'گزارش‌های جامع و کنترلی کالاها',
+    shortLabel: 'کالا و انبار',
+    description: 'ارزش‌گذاری، نقطه سفارش، تحلیل ABC و راکدها، سودآوری، توزیع در شعب/لوکیشن‌ها و ممیزی کالا',
+  },
   contacts: {
     label: 'گزارش‌های اشخاص',
     shortLabel: 'اشخاص',
@@ -47,10 +54,25 @@ export const REPORT_CATEGORY_META: Record<
     shortLabel: 'حسابداری',
     description: 'دفتر روزنامه، دفتر اسناد حسابداری، تراز آزمایشی ۴ ستونی و گردش حساب‌های کدینگ',
   },
+  tax: {
+    label: 'گزارش‌های مالیاتی و دفاتر الکترونیک',
+    shortLabel: 'مالیات و دفاتر',
+    description: 'دفاتر روزنامه، کل و معین الکترونیک، معاملات فصلی (۱۶۹ مکرر)، ارزش افزوده و سامانه مودیان',
+  },
+  performance: {
+    label: 'گزارش‌های عملکردی',
+    shortLabel: 'عملکردی',
+    description: 'عملکرد صندوقداران و شیفت‌ها، شعبه‌ها و انبارها، گردش دسته‌بندی‌ها، روش‌های پرداخت و اوج فروش روزانه',
+  },
   management: {
     label: 'گزارش‌های مدیریتی',
     shortLabel: 'مدیریتی',
-    description: 'سود و زیان روزانه، سودآوری کالاها، شاخص‌های کلیدی عملکرد (KPI) و مقایسه ماهانه',
+    description: 'سود و زیان روزانه و دسته‌بندی، سودآوری کالاها، شاخص‌های کلیدی (KPI)، مقایسه ماهانه و پیش‌بینی نقدینگی',
+  },
+  smart: {
+    label: 'گزارش‌های هوشمند و تحلیلی',
+    shortLabel: 'هوشمند',
+    description: 'کشف خودکار ناهنجاری‌ها، پیش‌بینی نیاز خرید، تحلیل مشتریان (RFM)، پیشنهادهای بهبود سود و هشدارهای اولویت‌دار',
   },
   other: {
     label: 'سایر گزارش‌ها',
@@ -163,8 +185,13 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
   const salesInvoices = state.invoices.filter((i) => i.type === 'sale');
   const purchaseInvoices = state.invoices.filter((i) => i.type === 'purchase');
 
+  const activeJournalVouchers = state.journalVouchers.filter((v) => !v.isHidden);
+  const hiddenVoucherIds = new Set(
+    state.journalVouchers.filter((v) => v.isHidden).map((v) => v.id)
+  );
+
   const voucherByInvoiceId = new Map<string, { id: string; number: string }>();
-  for (const v of state.journalVouchers) {
+  for (const v of activeJournalVouchers) {
     if (v.linkedInvoiceId) {
       voucherByInvoiceId.set(v.linkedInvoiceId, { id: v.id, number: v.voucherNumber });
     }
@@ -175,9 +202,10 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
     const status = getInvoiceSettlementStatus(inv);
     const extraFees =
       (inv.serviceFee ?? 0) + (inv.hourlyFee ?? 0) + (inv.packagingFee ?? 0) + (inv.deliveryFee ?? 0);
-    const voucherRef = inv.journalVoucherId
-      ? { id: inv.journalVoucherId, number: inv.journalVoucherNumber ?? '' }
-      : voucherByInvoiceId.get(inv.id);
+    const voucherRef =
+      inv.journalVoucherId && !hiddenVoucherIds.has(inv.journalVoucherId)
+        ? { id: inv.journalVoucherId, number: inv.journalVoucherNumber ?? '' }
+        : voucherByInvoiceId.get(inv.id);
     const cost = inv.items.reduce((s, it) => s + it.unitCost * it.quantity, 0);
     const profit = inv.totalAmount - cost;
     return {
@@ -386,9 +414,10 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
   // ==================== 2. PURCHASE REPORTS ====================
   const purchaseInvoiceRows: ReportRow[] = purchaseInvoices.map((inv) => {
     const status = getInvoiceSettlementStatus(inv);
-    const voucherRef = inv.journalVoucherId
-      ? { id: inv.journalVoucherId, number: inv.journalVoucherNumber ?? '' }
-      : voucherByInvoiceId.get(inv.id);
+    const voucherRef =
+      inv.journalVoucherId && !hiddenVoucherIds.has(inv.journalVoucherId)
+        ? { id: inv.journalVoucherId, number: inv.journalVoucherNumber ?? '' }
+        : voucherByInvoiceId.get(inv.id);
     return {
       __id: inv.id,
       __invoiceId: inv.id,
@@ -664,7 +693,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
 
   // ==================== 4. ACCOUNTING REPORTS ====================
   const journalLineRows: ReportRow[] = [];
-  for (const v of state.journalVouchers) {
+  for (const v of activeJournalVouchers) {
     v.lines.forEach((line, idx) => {
       journalLineRows.push({
         __id: `${v.id}-${idx}`,
@@ -685,7 +714,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
     });
   }
 
-  const voucherRows: ReportRow[] = state.journalVouchers.map((v) => ({
+  const voucherRows: ReportRow[] = activeJournalVouchers.map((v) => ({
     __id: v.id,
     __voucherId: v.id,
     __invoiceId: v.linkedInvoiceId,
@@ -708,7 +737,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
     string,
     { code: string; name: string; count: number; debit: number; credit: number }
   >();
-  for (const v of state.journalVouchers) {
+  for (const v of activeJournalVouchers) {
     for (const line of v.lines) {
       const key = line.accountCode || line.accountName;
       const cur = trialMap.get(key) ?? {
@@ -1960,6 +1989,8 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
       ],
       rows: checkRows,
     },
+    ...buildProductControlReports(state),
+    ...buildExtendedReports(state),
   ];
 }
 

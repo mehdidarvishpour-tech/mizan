@@ -2,8 +2,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
+  BrainCircuit,
   Briefcase,
+  Gauge,
+  Landmark,
   Layers,
+  PackageCheck,
   ReceiptText,
   ShoppingCart,
   Sparkles,
@@ -15,6 +19,7 @@ import { buildAllBuiltInReports, REPORT_CATEGORY_META } from '../utils/reportsDa
 import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
 import { ReportDataTable } from './ReportDataTable';
 import { ReportBuilderPanel } from './ReportBuilderPanel';
+import { TaxBooksPanel } from './TaxBooksPanel';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
 import { getCheckStatusLabel } from './ChecksView';
@@ -23,9 +28,13 @@ import { Modal } from './Modal';
 export const REPORT_CATEGORY_ORDER: ReportCategory[] = [
   'sales',
   'purchases',
+  'products',
   'contacts',
   'accounting',
+  'tax',
+  'performance',
   'management',
+  'smart',
   'other',
   'builder',
 ];
@@ -33,9 +42,13 @@ export const REPORT_CATEGORY_ORDER: ReportCategory[] = [
 const CATEGORY_ICONS: Record<ReportCategory, React.FC<{ className?: string }>> = {
   sales: ReceiptText,
   purchases: ShoppingCart,
+  products: PackageCheck,
   contacts: Users,
   accounting: BookOpen,
+  tax: Landmark,
+  performance: Gauge,
   management: Briefcase,
+  smart: BrainCircuit,
   other: Layers,
   builder: Sparkles,
 };
@@ -69,7 +82,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   const categoryReports = useMemo(
     () =>
-      activeCategory === 'builder'
+      activeCategory === 'builder' || activeCategory === 'tax'
         ? []
         : allReports.filter((r) => r.category === activeCategory),
     [allReports, activeCategory]
@@ -81,7 +94,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const [previewCheck, setPreviewCheck] = useState<CheckRecord | null>(null);
 
   useEffect(() => {
-    if (activeCategory === 'builder') return;
+    if (activeCategory === 'builder' || activeCategory === 'tax') return;
     if (!categoryReports.some((r) => r.id === selectedReportId)) {
       setSelectedReportId(categoryReports[0]?.id ?? '');
     }
@@ -98,7 +111,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   };
 
   const handleOpenVoucher = (voucherId: string) => {
-    const found = state.journalVouchers.find((v) => v.id === voucherId);
+    const found = state.journalVouchers.find((v) => v.id === voucherId && !v.isHidden);
     if (found) setPreviewVoucher(found);
   };
 
@@ -135,7 +148,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             const count =
               cat === 'builder'
                 ? null
-                : allReports.filter((r) => r.category === cat).length;
+                : cat === 'tax'
+                  ? 6
+                  : allReports.filter((r) => r.category === cat).length;
             return (
               <button
                 key={cat}
@@ -164,7 +179,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
       </div>
 
-      {/* Custom Report Builder */}
+      {/* Custom Report Builder / Statutory Tax Books */}
       {activeCategory === 'builder' ? (
         <ReportBuilderPanel
           state={state}
@@ -172,6 +187,13 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           onOpenVoucher={handleOpenVoucher}
           onOpenCheck={handleOpenCheck}
           onToast={(text, tone) => notify(text, tone ?? 'success')}
+        />
+      ) : activeCategory === 'tax' ? (
+        <TaxBooksPanel
+          state={state}
+          onOpenInvoice={handleOpenInvoice}
+          onOpenVoucher={handleOpenVoucher}
+          onNotify={(text, tone) => notify(text, tone ?? 'success')}
         />
       ) : (
         <div className="space-y-4">

@@ -115,6 +115,16 @@ export function getMovementTypeLabel(type: StockMovementType): string {
       return 'کسر ضایعات / اصلاح';
     case 'opening':
       return 'موجودی اول دوره';
+    case 'transfer_in':
+      return 'انتقال ورودی بین انبار';
+    case 'transfer_out':
+      return 'انتقال خروجی بین انبار';
+    case 'waste':
+      return 'انتقال به ضایعات';
+    case 'theft_loss':
+      return 'ثبت دزدی / مفقودی و کسری';
+    case 'supplier_return':
+      return 'برگشت به تأمین‌کننده';
   }
 }
 

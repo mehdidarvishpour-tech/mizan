@@ -3,6 +3,9 @@ import type {
   AccountFund,
   AccountNode,
   AppUser,
+  Branch,
+  CashierShift,
+  CashierShiftScopeMode,
   CheckRecord,
   CheckStatus,
   Contact,
@@ -17,12 +20,17 @@ import type {
   RestaurantOrderType,
   SalesScreenMode,
   StockMovement,
+  StockMovementType,
   StoreSettings,
   StoreState,
   Transaction,
   TransactionType,
   UserGroup,
   Warehouse,
+  WarehouseLocation,
+  WarehouseTransfer,
+  WarehouseTransferReason,
+  WarehouseTransferStatus,
 } from '../types/store';
 import {
   createDefaultAccounts,
@@ -47,6 +55,17 @@ import {
   resolveTreasuryAccountCodeName,
 } from '../utils/journal';
 import { resolvePrintSettings, resolveSharingSettings } from '../utils/printAndShare';
+import { loadActiveSession } from '../utils/authSession';
+import { computeShiftSummary } from '../utils/cashierShift';
+import { recordSaveFailure, recordSaveSuccess } from '../utils/systemDiagnostics';
+import {
+  getNextTransferNumber,
+  isNonSellableDestination,
+  makeLocationKey,
+  normalizeBranchesAndWarehouses,
+  resolveProductWarehouse,
+  WAREHOUSE_TRANSFER_REASON_LABELS,
+} from '../utils/warehouse';
 
 const STORAGE_KEY = 'mizan_store_accounting_v1';
 
@@ -85,6 +104,8 @@ export interface CreateInvoiceInput {
   screenMode?: SalesScreenMode;
   orderType?: RestaurantOrderType;
   tableNumber?: number;
+  cashierId?: string;
+  cashierName?: string;
   notes?: string;
 }
 
@@ -201,7 +222,36 @@ interface StoreContextValue {
   addManualJournalVoucher: (
     input: CreateManualVoucherInput
   ) => { ok: boolean; error?: string; voucher?: JournalVoucher };
+  updateJournalVoucher: (
+    id: string,
+    input: CreateManualVoucherInput
+  ) => { ok: boolean; error?: string; voucher?: JournalVoucher };
   deleteManualJournalVoucher: (id: string) => boolean;
+  hideJournalVouchers: (ids: string[], reason?: string) => number;
+  restoreJournalVouchers: (ids: string[]) => number;
+  permanentlyDeleteJournalVouchers: (ids: string[]) => number;
+  duplicateJournalVoucher: (
+    id: string
+  ) => { ok: boolean; error?: string; voucher?: JournalVoucher };
+  transferAccountCoding: (input: {
+    fromCode: string;
+    toCode: string;
+    dateFrom?: string;
+    dateTo?: string;
+    voucherIds?: string[];
+  }) => { ok: boolean; error?: string; count: number; affectedVouchers: number };
+  mergeJournalVouchers: (input: {
+    voucherIds: string[];
+    date: string;
+    description: string;
+    consolidateByAccount: boolean;
+    originalAction: 'hide' | 'delete';
+  }) => { ok: boolean; error?: string; voucher?: JournalVoucher };
+  renumberJournalVouchers: (input: {
+    sortBy: 'date' | 'voucherNumber' | 'totalDebit' | 'source';
+    direction: 'asc' | 'desc';
+    startNumber?: number;
+  }) => { ok: boolean; count: number };
   syncMissingJournalVouchers: () => { created: number; linked: number };
 
   // Settings & Master Data
@@ -209,9 +259,32 @@ interface StoreContextValue {
   addAccount: (input: Omit<AccountNode, 'id'>) => { ok: boolean; error?: string };
   updateAccount: (id: string, input: Partial<Omit<AccountNode, 'id'>>) => { ok: boolean; error?: string };
   deleteAccount: (id: string) => boolean;
+  addBranch: (input: Omit<Branch, 'id' | 'createdAt'>) => { ok: boolean; error?: string; branch?: Branch };
+  updateBranch: (id: string, input: Partial<Omit<Branch, 'id' | 'createdAt'>>) => { ok: boolean; error?: string };
+  deleteBranch: (id: string) => boolean;
   addWarehouse: (input: Omit<Warehouse, 'id' | 'createdAt'>) => { ok: boolean; error?: string };
   updateWarehouse: (id: string, input: Partial<Omit<Warehouse, 'id' | 'createdAt'>>) => { ok: boolean; error?: string };
   deleteWarehouse: (id: string) => boolean;
+  addWarehouseLocation: (warehouseId: string, input: Omit<WarehouseLocation, 'id'>) => { ok: boolean; error?: string };
+  updateWarehouseLocation: (warehouseId: string, locationId: string, input: Partial<Omit<WarehouseLocation, 'id'>>) => { ok: boolean; error?: string };
+  deleteWarehouseLocation: (warehouseId: string, locationId: string) => boolean;
+  createWarehouseTransfer: (input: {
+    date: string;
+    fromWarehouseId: string;
+    fromLocationId?: string;
+    toWarehouseId: string;
+    toLocationId?: string;
+    reason: WarehouseTransferReason;
+    status: WarehouseTransferStatus;
+    items: { productId: string; quantity: number }[];
+    affectsSellableStock?: boolean;
+    createJournalEntry?: boolean;
+    driverOrCourier?: string;
+    notes?: string;
+  }) => { ok: boolean; error?: string; transfer?: WarehouseTransfer };
+  completeWarehouseTransfer: (transferId: string) => { ok: boolean; error?: string };
+  cancelWarehouseTransfer: (transferId: string) => { ok: boolean; error?: string };
+  deleteWarehouseTransfer: (transferId: string) => void;
   addCheck: (input: Omit<CheckRecord, 'id' | 'createdAt'>) => { ok: boolean; error?: string };
   updateCheck: (id: string, input: Partial<Omit<CheckRecord, 'id' | 'createdAt'>>) => { ok: boolean; error?: string };
   updateCheckStatus: (id: string, status: CheckStatus) => void;
@@ -271,6 +344,31 @@ interface StoreContextValue {
     mode: 'skip_existing' | 'update_existing'
   ) => { added: number; updated: number; skipped: number };
 
+  // Cashier Shifts & Handover
+  openCashierShift: (input: {
+    cashierId: string;
+    cashierName: string;
+    registerAccountId?: string;
+    registerAccountName?: string;
+    date: string;
+    openingFloat: number;
+    scopeMode: CashierShiftScopeMode;
+    notes?: string;
+  }) => { ok: boolean; error?: string; shift?: CashierShift };
+  closeCashierShift: (
+    shiftId: string,
+    input: {
+      countedCash: number;
+      countedPos: number;
+      countedCardToCard: number;
+      countedBankTransfer: number;
+      handoverToName?: string;
+      notes?: string;
+    }
+  ) => { ok: boolean; error?: string; shift?: CashierShift };
+  approveCashierShift: (shiftId: string, approverName: string) => void;
+  deleteCashierShift: (shiftId: string) => void;
+
   // Backup / Reset
   exportBackup: () => void;
   importBackup: (jsonText: string) => boolean;
@@ -307,10 +405,20 @@ function loadInitialState(): StoreState {
               ...parsed.settings,
             }),
           },
-          warehouses:
-            Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0
-              ? parsed.warehouses
-              : createDefaultWarehouses(),
+          ...(() => {
+            const rawWh =
+              Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0
+                ? parsed.warehouses
+                : createDefaultWarehouses();
+            const normalized = normalizeBranchesAndWarehouses(parsed.branches, rawWh);
+            return {
+              branches: normalized.branches,
+              warehouses: normalized.warehouses,
+              warehouseTransfers: Array.isArray(parsed.warehouseTransfers)
+                ? parsed.warehouseTransfers
+                : [],
+            };
+          })(),
           checks: Array.isArray(parsed.checks) ? parsed.checks : createDefaultChecks(),
           financialAccounts:
             Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
@@ -324,6 +432,7 @@ function loadInitialState(): StoreState {
             Array.isArray(parsed.users) && parsed.users.length > 0
               ? parsed.users
               : createDefaultUsers(),
+          cashierShifts: Array.isArray(parsed.cashierShifts) ? parsed.cashierShifts : [],
           ...(() => {
             const finAccounts =
               Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
@@ -411,11 +520,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [state, setState] = useState<StoreState>(loadInitialState);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  const lastSaveErrorToastAt = React.useRef<number>(0);
+
   useEffect(() => {
+    const t0 = performance.now();
+    let payloadBytes = 0;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore storage quota errors
+      const serialized = JSON.stringify(state);
+      payloadBytes = serialized.length * 2;
+      localStorage.setItem(STORAGE_KEY, serialized);
+      recordSaveSuccess(performance.now() - t0, payloadBytes);
+    } catch (err) {
+      recordSaveFailure(err, performance.now() - t0, payloadBytes);
+      const now = Date.now();
+      if (now - lastSaveErrorToastAt.current > 15_000) {
+        lastSaveErrorToastAt.current = now;
+        const id = generateId('toast');
+        setToasts((prev) => [
+          ...prev.slice(-3),
+          {
+            id,
+            text: 'هشدار: ذخیره اطلاعات با خطا مواجه شد. علت دقیق در «اتاق کنترل نرم‌افزار» ثبت گردید.',
+            tone: 'error',
+          },
+        ]);
+      }
     }
   }, [state]);
 
@@ -826,6 +955,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         screenMode: input.screenMode,
         orderType: input.orderType,
         tableNumber: input.tableNumber,
+        ...(() => {
+          if (input.cashierId) {
+            return { cashierId: input.cashierId, cashierName: input.cashierName };
+          }
+          const sess = loadActiveSession();
+          const activeUser = sess ? state.users.find((u) => u.id === sess.userId) : undefined;
+          return activeUser
+            ? { cashierId: activeUser.id, cashierName: activeUser.fullName }
+            : {};
+        })(),
         notes: input.notes?.trim() || undefined,
         createdAt: nowIso,
       };
@@ -1029,6 +1168,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         linkedCheckId: checkId,
         journalVoucherId: jvId,
         journalVoucherNumber: jvNumber,
+        ...(() => {
+          const sess = loadActiveSession();
+          const activeUser = sess ? state.users.find((u) => u.id === sess.userId) : undefined;
+          return activeUser
+            ? { cashierId: activeUser.id, cashierName: activeUser.fullName }
+            : {};
+        })(),
         description: desc,
         createdAt: nowIso,
       };
@@ -1175,6 +1321,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           linkedCheckId: checkId,
           journalVoucherId: jvId,
           journalVoucherNumber: jvNumber,
+          ...(() => {
+            const sess = loadActiveSession();
+            const activeUser = sess ? state.users.find((u) => u.id === sess.userId) : undefined;
+            return activeUser
+              ? { cashierId: activeUser.id, cashierName: activeUser.fullName }
+              : {};
+          })(),
           description: lineDesc,
           createdAt: nowIso,
         });
@@ -1553,12 +1706,64 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [state.contacts, state.journalVouchers, notify]
   );
 
+  const updateJournalVoucher = useCallback(
+    (
+      id: string,
+      input: CreateManualVoucherInput
+    ): { ok: boolean; error?: string; voucher?: JournalVoucher } => {
+      const target = state.journalVouchers.find((v) => v.id === id);
+      if (!target) return { ok: false, error: 'سند مورد نظر یافت نشد.' };
+      const validLines = input.lines
+        .filter((l) => l.accountCode.trim() && l.accountName.trim() && (l.debit > 0 || l.credit > 0))
+        .map((l, idx) => ({
+          id: `jel-e-${Date.now()}-${idx + 1}`,
+          accountCode: l.accountCode.trim(),
+          accountName: l.accountName.trim(),
+          description: l.description.trim() || input.description.trim(),
+          debit: Math.max(0, Math.round(l.debit)),
+          credit: Math.max(0, Math.round(l.credit)),
+        }));
+      if (validLines.length < 2) {
+        return { ok: false, error: 'سند باید حداقل شامل دو سطر (بدهکار و بستانکار) باشد.' };
+      }
+      const totalDebit = validLines.reduce((s, l) => s + l.debit, 0);
+      const totalCredit = validLines.reduce((s, l) => s + l.credit, 0);
+      if (totalDebit <= 0 || totalDebit !== totalCredit) {
+        return {
+          ok: false,
+          error: `سند تراز نیست (اختلاف: ${toPersianDigits(Math.abs(totalDebit - totalCredit))} تومان).`,
+        };
+      }
+      const contact = input.contactId
+        ? state.contacts.find((c) => c.id === input.contactId)
+        : undefined;
+      const updated: JournalVoucher = {
+        ...target,
+        date: input.date,
+        contactId: contact?.id,
+        contactName: contact?.name,
+        description: input.description.trim() || target.description,
+        lines: validLines,
+        totalDebit,
+        totalCredit,
+        isBalanced: true,
+      };
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: prev.journalVouchers.map((v) => (v.id === id ? updated : v)),
+      }));
+      notify(`سند حسابداری ${updated.voucherNumber} ویرایش و کدینگ آن به‌روزرسانی شد.`);
+      return { ok: true, voucher: updated };
+    },
+    [state.journalVouchers, state.contacts, notify]
+  );
+
   const deleteManualJournalVoucher = useCallback(
     (id: string): boolean => {
       const target = state.journalVouchers.find((v) => v.id === id);
       if (!target) return false;
       if (target.source !== 'manual') {
-        notify('فقط اسناد دستی از این بخش قابل حذف هستند؛ اسناد خودکار از ماژول مبدأ ابطال می‌شوند.', 'error');
+        notify('فقط اسناد دستی از این بخش قابل حذف مستقیم هستند؛ از مخفی‌سازی یا حذف در ماژول مبدأ استفاده کنید.', 'error');
         return false;
       }
       setState((prev) => ({
@@ -1567,6 +1772,396 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }));
       notify(`سند دستی ${target.voucherNumber} حذف شد.`, 'info');
       return true;
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const hideJournalVouchers = useCallback(
+    (ids: string[], reason?: string): number => {
+      const idSet = new Set(ids);
+      if (idSet.size === 0) return 0;
+      const now = new Date().toISOString();
+      const trimmedReason = reason?.trim() || 'حذف موقت و مخفی‌سازی از بخش مدیریت اسناد';
+      let count = 0;
+      state.journalVouchers.forEach((v) => {
+        if (idSet.has(v.id) && !v.isHidden) count += 1;
+      });
+      if (count === 0) return 0;
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: prev.journalVouchers.map((v) =>
+          idSet.has(v.id) && !v.isHidden
+            ? { ...v, isHidden: true, hiddenAt: now, hiddenReason: trimmedReason }
+            : v
+        ),
+      }));
+      notify(`${toPersianDigits(count)} سند مخفی شد و از تمام گزارش‌ها و دفاتر مالیاتی حذف گردید.`, 'info');
+      return count;
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const restoreJournalVouchers = useCallback(
+    (ids: string[]): number => {
+      const idSet = new Set(ids);
+      if (idSet.size === 0) return 0;
+      let count = 0;
+      state.journalVouchers.forEach((v) => {
+        if (idSet.has(v.id) && v.isHidden) count += 1;
+      });
+      if (count === 0) return 0;
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: prev.journalVouchers.map((v) =>
+          idSet.has(v.id) && v.isHidden
+            ? { ...v, isHidden: false, hiddenAt: undefined, hiddenReason: undefined }
+            : v
+        ),
+      }));
+      notify(`${toPersianDigits(count)} سند مجدداً فعال شد و در لیست اسناد و گزارش‌ها نمایش داده می‌شود.`);
+      return count;
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const permanentlyDeleteJournalVouchers = useCallback(
+    (ids: string[]): number => {
+      const idSet = new Set(ids);
+      if (idSet.size === 0) return 0;
+      const count = state.journalVouchers.filter((v) => idSet.has(v.id)).length;
+      if (count === 0) return 0;
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: prev.journalVouchers.filter((v) => !idSet.has(v.id)),
+        invoices: prev.invoices.map((inv) =>
+          inv.journalVoucherId && idSet.has(inv.journalVoucherId)
+            ? { ...inv, journalVoucherId: undefined, journalVoucherNumber: undefined }
+            : inv
+        ),
+        transactions: prev.transactions.map((tx) =>
+          tx.journalVoucherId && idSet.has(tx.journalVoucherId)
+            ? { ...tx, journalVoucherId: undefined, journalVoucherNumber: undefined }
+            : tx
+        ),
+        checks: prev.checks.map((chk) =>
+          chk.journalVoucherId && idSet.has(chk.journalVoucherId)
+            ? { ...chk, journalVoucherId: undefined, journalVoucherNumber: undefined }
+            : chk
+        ),
+        stockMovements: prev.stockMovements.map((m) =>
+          m.journalVoucherId && idSet.has(m.journalVoucherId)
+            ? { ...m, journalVoucherId: undefined, journalVoucherNumber: undefined }
+            : m
+        ),
+      }));
+      notify(`${toPersianDigits(count)} سند به صورت دائم حذف شد.`, 'info');
+      return count;
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const duplicateJournalVoucher = useCallback(
+    (id: string): { ok: boolean; error?: string; voucher?: JournalVoucher } => {
+      const sourceVoucher = state.journalVouchers.find((v) => v.id === id);
+      if (!sourceVoucher) return { ok: false, error: 'سند مورد نظر یافت نشد.' };
+      const copy: JournalVoucher = {
+        id: generateId('jv-copy'),
+        voucherNumber: getNextJournalVoucherNumber(state.journalVouchers),
+        date: sourceVoucher.date,
+        source: 'manual',
+        contactId: sourceVoucher.contactId,
+        contactName: sourceVoucher.contactName,
+        description: `${sourceVoucher.description} (کپی از ${sourceVoucher.voucherNumber})`,
+        lines: sourceVoucher.lines.map((l, idx) => ({
+          ...l,
+          id: `jel-c-${Date.now()}-${idx + 1}`,
+        })),
+        totalDebit: sourceVoucher.totalDebit,
+        totalCredit: sourceVoucher.totalCredit,
+        isBalanced: sourceVoucher.isBalanced,
+        isHidden: false,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: [copy, ...prev.journalVouchers],
+      }));
+      notify(`کپی سند ${sourceVoucher.voucherNumber} با شماره ${copy.voucherNumber} ثبت شد.`);
+      return { ok: true, voucher: copy };
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const transferAccountCoding = useCallback(
+    (input: {
+      fromCode: string;
+      toCode: string;
+      dateFrom?: string;
+      dateTo?: string;
+      voucherIds?: string[];
+    }): { ok: boolean; error?: string; count: number; affectedVouchers: number } => {
+      const fromCode = input.fromCode.trim();
+      const toCode = input.toCode.trim();
+      if (!fromCode || !toCode) {
+        return { ok: false, error: 'کد حساب مبدأ و مقصد را انتخاب کنید.', count: 0, affectedVouchers: 0 };
+      }
+      if (fromCode === toCode) {
+        return { ok: false, error: 'کد حساب مبدأ و مقصد نمی‌توانند یکسان باشند.', count: 0, affectedVouchers: 0 };
+      }
+      const targetAcc = state.accounts.find((a) => a.code === toCode);
+      if (!targetAcc) {
+        return { ok: false, error: 'حساب مقصد در کدینگ یافت نشد.', count: 0, affectedVouchers: 0 };
+      }
+      const idFilter = input.voucherIds && input.voucherIds.length > 0 ? new Set(input.voucherIds) : null;
+      let count = 0;
+      let affectedVouchers = 0;
+
+      const nextVouchers = state.journalVouchers.map((v) => {
+        if (v.isHidden) return v;
+        if (idFilter && !idFilter.has(v.id)) return v;
+        if (input.dateFrom && v.date < input.dateFrom) return v;
+        if (input.dateTo && v.date > input.dateTo) return v;
+        let touched = false;
+        const nextLines = v.lines.map((l) => {
+          if (l.accountCode === fromCode) {
+            count += 1;
+            touched = true;
+            return { ...l, accountCode: targetAcc.code, accountName: targetAcc.name };
+          }
+          return l;
+        });
+        if (!touched) return v;
+        affectedVouchers += 1;
+        return { ...v, lines: nextLines };
+      });
+
+      if (count === 0) {
+        return { ok: false, error: 'هیچ سطری با کد مبدأ در محدوده انتخاب‌شده یافت نشد.', count: 0, affectedVouchers: 0 };
+      }
+      setState((prev) => ({ ...prev, journalVouchers: nextVouchers }));
+      notify(
+        `${toPersianDigits(count)} سطر در ${toPersianDigits(affectedVouchers)} سند از کد ${fromCode} به ${targetAcc.code} منتقل شد.`
+      );
+      return { ok: true, count, affectedVouchers };
+    },
+    [state.accounts, state.journalVouchers, notify]
+  );
+
+  const mergeJournalVouchers = useCallback(
+    (input: {
+      voucherIds: string[];
+      date: string;
+      description: string;
+      consolidateByAccount: boolean;
+      originalAction: 'hide' | 'delete';
+    }): { ok: boolean; error?: string; voucher?: JournalVoucher } => {
+      const idSet = new Set(input.voucherIds);
+      const sources = state.journalVouchers.filter((v) => idSet.has(v.id) && !v.isHidden);
+      if (sources.length < 2) {
+        return { ok: false, error: 'برای ادغام، حداقل دو سند فعال باید انتخاب شود.' };
+      }
+
+      let mergedLines: JournalVoucher['lines'] = [];
+      if (input.consolidateByAccount) {
+        const grouped = new Map<
+          string,
+          { accountCode: string; accountName: string; debit: number; credit: number; descriptions: string[] }
+        >();
+        for (const v of sources) {
+          for (const l of v.lines) {
+            const key = l.accountCode || l.accountName;
+            const cur = grouped.get(key) ?? {
+              accountCode: l.accountCode,
+              accountName: l.accountName,
+              debit: 0,
+              credit: 0,
+              descriptions: [],
+            };
+            cur.debit += l.debit;
+            cur.credit += l.credit;
+            const desc = l.description || v.description;
+            if (desc && cur.descriptions.length < 3 && !cur.descriptions.includes(desc)) {
+              cur.descriptions.push(desc);
+            }
+            grouped.set(key, cur);
+          }
+        }
+        let idx = 1;
+        grouped.forEach((g) => {
+          const lineDesc = g.descriptions.join(' | ') || input.description.trim();
+          if (g.debit > 0) {
+            mergedLines.push({
+              id: `jel-mg-${Date.now()}-${idx++}`,
+              accountCode: g.accountCode,
+              accountName: g.accountName,
+              description: lineDesc,
+              debit: g.debit,
+              credit: 0,
+            });
+          }
+          if (g.credit > 0) {
+            mergedLines.push({
+              id: `jel-mg-${Date.now()}-${idx++}`,
+              accountCode: g.accountCode,
+              accountName: g.accountName,
+              description: lineDesc,
+              debit: 0,
+              credit: g.credit,
+            });
+          }
+        });
+      } else {
+        let idx = 1;
+        for (const v of sources) {
+          for (const l of v.lines) {
+            mergedLines.push({
+              id: `jel-mg-${Date.now()}-${idx++}`,
+              accountCode: l.accountCode,
+              accountName: l.accountName,
+              description: `${l.description || v.description} (${v.voucherNumber})`,
+              debit: l.debit,
+              credit: l.credit,
+            });
+          }
+        }
+      }
+
+      const totalDebit = mergedLines.reduce((s, l) => s + l.debit, 0);
+      const totalCredit = mergedLines.reduce((s, l) => s + l.credit, 0);
+      const nums = sources.map((s) => s.voucherNumber).join('، ');
+      const mergedVoucher: JournalVoucher = {
+        id: generateId('jv-merge'),
+        voucherNumber: getNextJournalVoucherNumber(state.journalVouchers),
+        date: input.date || sources[0].date,
+        source: 'manual',
+        description: input.description.trim() || `سند ادغامی از اسناد: ${nums}`,
+        lines: mergedLines,
+        totalDebit,
+        totalCredit,
+        isBalanced: totalDebit === totalCredit && totalDebit > 0,
+        isHidden: false,
+        createdAt: new Date().toISOString(),
+      };
+
+      const now = new Date().toISOString();
+      setState((prev) => {
+        const remaining =
+          input.originalAction === 'delete'
+            ? prev.journalVouchers.filter((v) => !idSet.has(v.id))
+            : prev.journalVouchers.map((v) =>
+                idSet.has(v.id)
+                  ? {
+                      ...v,
+                      isHidden: true,
+                      hiddenAt: now,
+                      hiddenReason: `ادغام‌شده در سند ${mergedVoucher.voucherNumber}`,
+                    }
+                  : v
+              );
+        return {
+          ...prev,
+          journalVouchers: [mergedVoucher, ...remaining],
+          ...(input.originalAction === 'delete'
+            ? {
+                invoices: prev.invoices.map((inv) =>
+                  inv.journalVoucherId && idSet.has(inv.journalVoucherId)
+                    ? { ...inv, journalVoucherId: mergedVoucher.id, journalVoucherNumber: mergedVoucher.voucherNumber }
+                    : inv
+                ),
+                transactions: prev.transactions.map((tx) =>
+                  tx.journalVoucherId && idSet.has(tx.journalVoucherId)
+                    ? { ...tx, journalVoucherId: mergedVoucher.id, journalVoucherNumber: mergedVoucher.voucherNumber }
+                    : tx
+                ),
+                checks: prev.checks.map((chk) =>
+                  chk.journalVoucherId && idSet.has(chk.journalVoucherId)
+                    ? { ...chk, journalVoucherId: mergedVoucher.id, journalVoucherNumber: mergedVoucher.voucherNumber }
+                    : chk
+                ),
+                stockMovements: prev.stockMovements.map((m) =>
+                  m.journalVoucherId && idSet.has(m.journalVoucherId)
+                    ? { ...m, journalVoucherId: mergedVoucher.id, journalVoucherNumber: mergedVoucher.voucherNumber }
+                    : m
+                ),
+              }
+            : {}),
+        };
+      });
+
+      notify(
+        `${toPersianDigits(sources.length)} سند در سند ${mergedVoucher.voucherNumber} ادغام شد.`
+      );
+      return { ok: true, voucher: mergedVoucher };
+    },
+    [state.journalVouchers, notify]
+  );
+
+  const renumberJournalVouchers = useCallback(
+    (input: {
+      sortBy: 'date' | 'voucherNumber' | 'totalDebit' | 'source';
+      direction: 'asc' | 'desc';
+      startNumber?: number;
+    }): { ok: boolean; count: number } => {
+      const startNum = Math.max(1, Math.floor(input.startNumber ?? 1001));
+      const active = state.journalVouchers.filter((v) => !v.isHidden);
+      const hidden = state.journalVouchers.filter((v) => v.isHidden);
+      const dir = input.direction === 'asc' ? 1 : -1;
+
+      const parseNum = (s: string) => {
+        const en = String(s ?? '').replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776));
+        const m = en.match(/(\d+)/);
+        return m ? Number(m[1]) : 0;
+      };
+
+      const sorted = [...active].sort((a, b) => {
+        if (input.sortBy === 'date') {
+          const cmp = a.date.localeCompare(b.date);
+          return cmp !== 0 ? cmp * dir : (a.createdAt.localeCompare(b.createdAt)) * dir;
+        }
+        if (input.sortBy === 'totalDebit') {
+          return (a.totalDebit - b.totalDebit) * dir;
+        }
+        if (input.sortBy === 'source') {
+          const cmp = a.source.localeCompare(b.source);
+          return cmp !== 0 ? cmp * dir : a.date.localeCompare(b.date) * dir;
+        }
+        return (parseNum(a.voucherNumber) - parseNum(b.voucherNumber)) * dir;
+      });
+
+      const numberById = new Map<string, string>();
+      const renumbered = sorted.map((v, idx) => {
+        const newNum = `س-${toPersianDigits(startNum + idx)}`;
+        numberById.set(v.id, newNum);
+        return { ...v, voucherNumber: newNum };
+      });
+
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: [...renumbered, ...hidden],
+        invoices: prev.invoices.map((inv) =>
+          inv.journalVoucherId && numberById.has(inv.journalVoucherId)
+            ? { ...inv, journalVoucherNumber: numberById.get(inv.journalVoucherId) }
+            : inv
+        ),
+        transactions: prev.transactions.map((tx) =>
+          tx.journalVoucherId && numberById.has(tx.journalVoucherId)
+            ? { ...tx, journalVoucherNumber: numberById.get(tx.journalVoucherId) }
+            : tx
+        ),
+        checks: prev.checks.map((chk) =>
+          chk.journalVoucherId && numberById.has(chk.journalVoucherId)
+            ? { ...chk, journalVoucherNumber: numberById.get(chk.journalVoucherId) }
+            : chk
+        ),
+        stockMovements: prev.stockMovements.map((m) =>
+          m.journalVoucherId && numberById.has(m.journalVoucherId)
+            ? { ...m, journalVoucherNumber: numberById.get(m.journalVoucherId) }
+            : m
+        ),
+      }));
+
+      notify(`${toPersianDigits(renumbered.length)} سند مرتب‌سازی و مجدداً شماره‌گذاری شد.`);
+      return { ok: true, count: renumbered.length };
     },
     [state.journalVouchers, notify]
   );
@@ -1916,6 +2511,461 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return true;
     },
     [state.warehouses, state.products, notify]
+  );
+
+  const addBranch = useCallback(
+    (input: Omit<Branch, 'id' | 'createdAt'>): { ok: boolean; error?: string; branch?: Branch } => {
+      const code = input.code.trim();
+      const name = input.name.trim();
+      if (!code || !name) {
+        return { ok: false, error: 'کد و نام شعبه الزامی است.' };
+      }
+      const existing = state.branches ?? [];
+      if (existing.some((b) => b.code.trim().toLowerCase() === code.toLowerCase())) {
+        return { ok: false, error: 'این کد شعبه قبلاً ثبت شده است.' };
+      }
+      const newBranch: Branch = {
+        ...input,
+        id: generateId('br'),
+        code,
+        name,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        branches: [
+          ...(input.isMain
+            ? (prev.branches ?? []).map((b) => ({ ...b, isMain: false }))
+            : (prev.branches ?? [])),
+          newBranch,
+        ],
+      }));
+      notify(`شعبه «${newBranch.name}» با موفقیت ایجاد شد.`);
+      return { ok: true, branch: newBranch };
+    },
+    [state.branches, notify]
+  );
+
+  const updateBranch = useCallback(
+    (
+      id: string,
+      input: Partial<Omit<Branch, 'id' | 'createdAt'>>
+    ): { ok: boolean; error?: string } => {
+      const existing = state.branches ?? [];
+      if (
+        input.code &&
+        existing.some(
+          (b) => b.id !== id && b.code.trim().toLowerCase() === input.code?.trim().toLowerCase()
+        )
+      ) {
+        return { ok: false, error: 'کد شعبه تکراری است.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        branches: (prev.branches ?? []).map((b) => {
+          if (b.id === id) return { ...b, ...input };
+          if (input.isMain) return { ...b, isMain: false };
+          return b;
+        }),
+      }));
+      notify('اطلاعات شعبه بروزرسانی شد.');
+      return { ok: true };
+    },
+    [state.branches, notify]
+  );
+
+  const deleteBranch = useCallback(
+    (id: string): boolean => {
+      const branches = state.branches ?? [];
+      const target = branches.find((b) => b.id === id);
+      if (!target) return false;
+      if (target.isMain) {
+        notify('شعبه مرکزی قابل حذف نیست. ابتدا شعبه دیگری را اصلی کنید.', 'error');
+        return false;
+      }
+      const hasWarehouses = state.warehouses.some((w) => w.branchId === id);
+      if (hasWarehouses) {
+        notify('این شعبه دارای انبارهای زیرمجموعه است و قابل حذف نیست.', 'error');
+        return false;
+      }
+      setState((prev) => ({
+        ...prev,
+        branches: (prev.branches ?? []).filter((b) => b.id !== id),
+      }));
+      notify(`شعبه «${target.name}» حذف شد.`, 'info');
+      return true;
+    },
+    [state.branches, state.warehouses, notify]
+  );
+
+  const addWarehouseLocation = useCallback(
+    (
+      warehouseId: string,
+      input: Omit<WarehouseLocation, 'id'>
+    ): { ok: boolean; error?: string } => {
+      const code = input.code.trim();
+      const name = input.name.trim();
+      if (!code || !name) {
+        return { ok: false, error: 'کد و نام لوکیشن الزامی است.' };
+      }
+      const wh = state.warehouses.find((w) => w.id === warehouseId);
+      if (!wh) return { ok: false, error: 'انبار انتخاب‌شده یافت نشد.' };
+      const existingLocs = wh.locations ?? [];
+      if (existingLocs.some((l) => l.code.trim().toLowerCase() === code.toLowerCase())) {
+        return { ok: false, error: 'کد لوکیشن در این انبار تکراری است.' };
+      }
+      const newLoc: WarehouseLocation = {
+        ...input,
+        id: generateId('loc'),
+        code,
+        name,
+      };
+      setState((prev) => ({
+        ...prev,
+        warehouses: prev.warehouses.map((w) =>
+          w.id === warehouseId ? { ...w, locations: [...(w.locations ?? []), newLoc] } : w
+        ),
+      }));
+      notify(`لوکیشن «${newLoc.name}» در انبار «${wh.name}» ثبت شد.`);
+      return { ok: true };
+    },
+    [state.warehouses, notify]
+  );
+
+  const updateWarehouseLocation = useCallback(
+    (
+      warehouseId: string,
+      locationId: string,
+      input: Partial<Omit<WarehouseLocation, 'id'>>
+    ): { ok: boolean; error?: string } => {
+      const wh = state.warehouses.find((w) => w.id === warehouseId);
+      if (!wh) return { ok: false, error: 'انبار یافت نشد.' };
+      if (
+        input.code &&
+        (wh.locations ?? []).some(
+          (l) =>
+            l.id !== locationId &&
+            l.code.trim().toLowerCase() === input.code?.trim().toLowerCase()
+        )
+      ) {
+        return { ok: false, error: 'کد لوکیشن تکراری است.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        warehouses: prev.warehouses.map((w) =>
+          w.id === warehouseId
+            ? {
+                ...w,
+                locations: (w.locations ?? []).map((l) =>
+                  l.id === locationId ? { ...l, ...input } : l
+                ),
+              }
+            : w
+        ),
+      }));
+      notify('اطلاعات لوکیشن بروزرسانی شد.');
+      return { ok: true };
+    },
+    [state.warehouses, notify]
+  );
+
+  const deleteWarehouseLocation = useCallback(
+    (warehouseId: string, locationId: string): boolean => {
+      const key = makeLocationKey(warehouseId, locationId);
+      const hasStock = state.products.some((p) => (p.locationStock?.[key] ?? 0) > 0);
+      if (hasStock) {
+        notify('این لوکیشن دارای موجودی کالا است. ابتدا موجودی آن را منتقل کنید.', 'error');
+        return false;
+      }
+      setState((prev) => ({
+        ...prev,
+        warehouses: prev.warehouses.map((w) =>
+          w.id === warehouseId
+            ? { ...w, locations: (w.locations ?? []).filter((l) => l.id !== locationId) }
+            : w
+        ),
+      }));
+      notify('لوکیشن حذف شد.', 'info');
+      return true;
+    },
+    [state.products, notify]
+  );
+
+  const createWarehouseTransfer = useCallback(
+    (input: {
+      date: string;
+      fromWarehouseId: string;
+      fromLocationId?: string;
+      toWarehouseId: string;
+      toLocationId?: string;
+      reason: WarehouseTransferReason;
+      status: WarehouseTransferStatus;
+      items: { productId: string; quantity: number }[];
+      affectsSellableStock?: boolean;
+      createJournalEntry?: boolean;
+      driverOrCourier?: string;
+      notes?: string;
+    }): { ok: boolean; error?: string; transfer?: WarehouseTransfer } => {
+      const fromWh = state.warehouses.find((w) => w.id === input.fromWarehouseId);
+      const toWh = state.warehouses.find((w) => w.id === input.toWarehouseId);
+      if (!fromWh || !toWh) {
+        return { ok: false, error: 'انبار مبدأ یا مقصد نامعتبر است.' };
+      }
+      const fromLoc = input.fromLocationId
+        ? fromWh.locations?.find((l) => l.id === input.fromLocationId)
+        : undefined;
+      const toLoc = input.toLocationId
+        ? toWh.locations?.find((l) => l.id === input.toLocationId)
+        : undefined;
+
+      if (
+        fromWh.id === toWh.id &&
+        (fromLoc?.id ?? 'root') === (toLoc?.id ?? 'root')
+      ) {
+        return { ok: false, error: 'مبدأ و مقصد انتقال نمی‌توانند کاملاً یکسان باشند.' };
+      }
+
+      const validItems = input.items.filter((it) => it.productId && it.quantity > 0);
+      if (validItems.length === 0) {
+        return { ok: false, error: 'حداقل یک کالا با مقدار معتبر برای انتقال انتخاب کنید.' };
+      }
+
+      const transferId = generateId('trf');
+      const nowIso = new Date().toISOString();
+      const transferNumber = getNextTransferNumber((state.warehouseTransfers ?? []).length);
+      const fromKey = makeLocationKey(fromWh.id, fromLoc?.id);
+      const toKey = makeLocationKey(toWh.id, toLoc?.id);
+
+      const destIsLoss = isNonSellableDestination(toWh, toLoc);
+      const shouldDeductSellable =
+        input.affectsSellableStock !== undefined ? input.affectsSellableStock : destIsLoss;
+
+      const builtItems: WarehouseTransfer['items'] = [];
+      let totalValue = 0;
+      for (const line of validItems) {
+        const prod = state.products.find((p) => p.id === line.productId);
+        if (!prod) continue;
+        const unitCost = prod.purchasePrice;
+        const lineValue = unitCost * line.quantity;
+        totalValue += lineValue;
+        builtItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          sku: prod.sku,
+          unit: prod.unit,
+          quantity: line.quantity,
+          unitCost,
+          lineValue,
+        });
+      }
+
+      if (builtItems.length === 0) {
+        return { ok: false, error: 'کالاهای انتخاب‌شده در سیستم یافت نشدند.' };
+      }
+
+      let journalVoucher: JournalVoucher | undefined;
+      if (input.createJournalEntry && destIsLoss && totalValue > 0) {
+        const voucherNumber = getNextJournalVoucherNumber(state.journalVouchers);
+        const destKind = toLoc?.type ?? toWh.type;
+        const debitAccount =
+          destKind === 'waste'
+            ? { code: '۵۲۴', name: 'هزینه ضایعات و خرابی کالا' }
+            : destKind === 'theft_loss'
+              ? { code: '۵۲۵', name: 'هزینه کسری، سرقت و مفقودی انبار' }
+              : { code: '۲۱۱۲۰۱', name: 'حساب‌های پرداختنی / برگشت به تأمین‌کننده' };
+
+        const voucherLines = [
+          {
+            id: generateId('jl'),
+            accountCode: debitAccount.code,
+            accountName: debitAccount.name,
+            description: `${WAREHOUSE_TRANSFER_REASON_LABELS[input.reason]} — حواله ${transferNumber}`,
+            debit: totalValue,
+            credit: 0,
+          },
+          {
+            id: generateId('jl'),
+            accountCode: '۱۱۳',
+            accountName: 'موجودی کالا',
+            description: `خروج از ${fromWh.name}${fromLoc ? ` (${fromLoc.name})` : ''} به ${toWh.name}${toLoc ? ` (${toLoc.name})` : ''}`,
+            debit: 0,
+            credit: totalValue,
+          },
+        ];
+        journalVoucher = {
+          id: generateId('jv'),
+          voucherNumber,
+          date: input.date,
+          source: 'stock_adjustment',
+          description: `حواله انتقال بین انبار ${transferNumber} — ${WAREHOUSE_TRANSFER_REASON_LABELS[input.reason]}`,
+          lines: voucherLines,
+          totalDebit: totalValue,
+          totalCredit: totalValue,
+          isBalanced: true,
+          createdAt: nowIso,
+        };
+      }
+
+      const transfer: WarehouseTransfer = {
+        id: transferId,
+        transferNumber,
+        date: input.date,
+        fromBranchId: fromWh.branchId,
+        fromWarehouseId: fromWh.id,
+        fromWarehouseName: fromWh.name,
+        fromLocationId: fromLoc?.id,
+        fromLocationName: fromLoc?.name,
+        toBranchId: toWh.branchId,
+        toWarehouseId: toWh.id,
+        toWarehouseName: toWh.name,
+        toLocationId: toLoc?.id,
+        toLocationName: toLoc?.name,
+        status: input.status,
+        reason: input.reason,
+        items: builtItems,
+        totalValue,
+        affectsSellableStock: shouldDeductSellable,
+        driverOrCourier: input.driverOrCourier?.trim() || undefined,
+        notes: input.notes?.trim() || undefined,
+        journalVoucherId: journalVoucher?.id,
+        journalVoucherNumber: journalVoucher?.voucherNumber,
+        createdAt: nowIso,
+      };
+
+      const movementType: StockMovementType =
+        input.reason === 'waste'
+          ? 'waste'
+          : input.reason === 'theft_loss'
+            ? 'theft_loss'
+            : input.reason === 'supplier_return'
+              ? 'supplier_return'
+              : 'transfer_out';
+
+      const newMovements: StockMovement[] = builtItems.map((it) => ({
+        id: generateId('sm'),
+        date: input.date,
+        productId: it.productId,
+        productName: it.productName,
+        type: movementType,
+        quantityDelta: shouldDeductSellable ? -it.quantity : it.quantity,
+        unitPrice: it.unitCost,
+        referenceNumber: transferNumber,
+        journalVoucherId: journalVoucher?.id,
+        journalVoucherNumber: journalVoucher?.voucherNumber,
+        note: `انتقال از ${fromWh.name}${fromLoc ? ` / ${fromLoc.name}` : ''} به ${toWh.name}${toLoc ? ` / ${toLoc.name}` : ''} (${WAREHOUSE_TRANSFER_REASON_LABELS[input.reason]})`,
+        createdAt: nowIso,
+      }));
+
+      setState((prev) => {
+        const qtyMap = new Map<string, number>();
+        for (const it of builtItems) {
+          qtyMap.set(it.productId, (qtyMap.get(it.productId) ?? 0) + it.quantity);
+        }
+        return {
+          ...prev,
+          warehouseTransfers: [transfer, ...(prev.warehouseTransfers ?? [])],
+          stockMovements: [...newMovements, ...prev.stockMovements],
+          journalVouchers: journalVoucher
+            ? [journalVoucher, ...prev.journalVouchers]
+            : prev.journalVouchers,
+          products: prev.products.map((prod) => {
+            const delta = qtyMap.get(prod.id);
+            if (!delta) return prod;
+            const currentLocStock: Record<string, number> = { ...(prod.locationStock ?? {}) };
+            if (Object.keys(currentLocStock).length === 0) {
+              const homeWh = resolveProductWarehouse(prod, prev.warehouses);
+              if (homeWh) {
+                const defaultLoc = homeWh.locations?.find((l) => l.type === 'storage' && l.isActive);
+                const homeKey = makeLocationKey(homeWh.id, defaultLoc?.id);
+                currentLocStock[homeKey] = prod.stock;
+              }
+            }
+            currentLocStock[fromKey] = Math.max(0, (currentLocStock[fromKey] ?? 0) - delta);
+            currentLocStock[toKey] = (currentLocStock[toKey] ?? 0) + delta;
+            const nextStock = shouldDeductSellable ? Math.max(0, prod.stock - delta) : prod.stock;
+            return {
+              ...prod,
+              stock: nextStock,
+              locationStock: currentLocStock,
+            };
+          }),
+        };
+      });
+
+      notify(`حواله انتقال ${transferNumber} با موفقیت ثبت شد.`);
+      return { ok: true, transfer };
+    },
+    [state.warehouses, state.products, state.warehouseTransfers, state.journalVouchers, notify]
+  );
+
+  const completeWarehouseTransfer = useCallback(
+    (transferId: string): { ok: boolean; error?: string } => {
+      const target = (state.warehouseTransfers ?? []).find((t) => t.id === transferId);
+      if (!target) return { ok: false, error: 'حواله انتقال یافت نشد.' };
+      if (target.status !== 'in_transit') {
+        return { ok: false, error: 'فقط حواله‌های در حال ارسال (بین راهی) قابل تأیید دریافت هستند.' };
+      }
+      setState((prev) => ({
+        ...prev,
+        warehouseTransfers: (prev.warehouseTransfers ?? []).map((t) =>
+          t.id === transferId ? { ...t, status: 'completed' } : t
+        ),
+      }));
+      notify(`دریافت حواله ${target.transferNumber} در مقصد تأیید شد.`);
+      return { ok: true };
+    },
+    [state.warehouseTransfers, notify]
+  );
+
+  const cancelWarehouseTransfer = useCallback(
+    (transferId: string): { ok: boolean; error?: string } => {
+      const target = (state.warehouseTransfers ?? []).find((t) => t.id === transferId);
+      if (!target) return { ok: false, error: 'حواله انتقال یافت نشد.' };
+      if (target.status === 'cancelled') {
+        return { ok: false, error: 'این حواله قبلاً لغو شده است.' };
+      }
+      const fromKey = makeLocationKey(target.fromWarehouseId, target.fromLocationId);
+      const toKey = makeLocationKey(target.toWarehouseId, target.toLocationId);
+
+      setState((prev) => {
+        const qtyMap = new Map<string, number>();
+        for (const it of target.items) {
+          qtyMap.set(it.productId, (qtyMap.get(it.productId) ?? 0) + it.quantity);
+        }
+        return {
+          ...prev,
+          warehouseTransfers: (prev.warehouseTransfers ?? []).map((t) =>
+            t.id === transferId ? { ...t, status: 'cancelled' } : t
+          ),
+          products: prev.products.map((prod) => {
+            const delta = qtyMap.get(prod.id);
+            if (!delta) return prod;
+            const currentLocStock: Record<string, number> = { ...(prod.locationStock ?? {}) };
+            currentLocStock[toKey] = Math.max(0, (currentLocStock[toKey] ?? 0) - delta);
+            currentLocStock[fromKey] = (currentLocStock[fromKey] ?? 0) + delta;
+            return {
+              ...prod,
+              stock: target.affectsSellableStock ? prod.stock + delta : prod.stock,
+              locationStock: currentLocStock,
+            };
+          }),
+        };
+      });
+      notify(`حواله انتقال ${target.transferNumber} لغو و موجودی بازگردانده شد.`, 'info');
+      return { ok: true };
+    },
+    [state.warehouseTransfers, notify]
+  );
+
+  const deleteWarehouseTransfer = useCallback(
+    (transferId: string) => {
+      setState((prev) => ({
+        ...prev,
+        warehouseTransfers: (prev.warehouseTransfers ?? []).filter((t) => t.id !== transferId),
+      }));
+      notify('رکورد حواله انتقال حذف شد.', 'info');
+    },
+    [notify]
   );
 
   const addCheck = useCallback(
@@ -2755,7 +3805,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           notify('ساختار فایل پشتیبان نامعتبر است.', 'error');
           return false;
         }
-        setState(parsed);
+        const normalized = normalizeBranchesAndWarehouses(
+          parsed.branches,
+          Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0
+            ? parsed.warehouses
+            : createDefaultWarehouses()
+        );
+        setState({
+          ...parsed,
+          branches: normalized.branches,
+          warehouses: normalized.warehouses,
+          warehouseTransfers: Array.isArray(parsed.warehouseTransfers)
+            ? parsed.warehouseTransfers
+            : [],
+          cashierShifts: Array.isArray(parsed.cashierShifts) ? parsed.cashierShifts : [],
+        });
         notify('اطلاعات پشتیبان با موفقیت بازیابی شد.');
         return true;
       } catch {
@@ -2770,6 +3834,159 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setState(createSeedData());
     notify('داده‌های نمونه فروشگاه بازنشانی شد.', 'info');
   }, [notify]);
+
+  const openCashierShift = useCallback(
+    (input: {
+      cashierId: string;
+      cashierName: string;
+      registerAccountId?: string;
+      registerAccountName?: string;
+      date: string;
+      openingFloat: number;
+      scopeMode: CashierShiftScopeMode;
+      notes?: string;
+    }) => {
+      const existingShifts = state.cashierShifts ?? [];
+      const alreadyOpen = existingShifts.find(
+        (s) => s.status === 'open' && s.cashierId === input.cashierId
+      );
+      if (alreadyOpen) {
+        return {
+          ok: false,
+          error: `برای «${input.cashierName}» هم‌اکنون شیفت باز (${alreadyOpen.shiftNumber}) فعال است. ابتدا آن را تحویل دهید.`,
+        };
+      }
+      const nextNum = 101 + existingShifts.length;
+      const shift: CashierShift = {
+        id: generateId('sh'),
+        shiftNumber: `ش-${toPersianDigits(nextNum)}`,
+        cashierId: input.cashierId,
+        cashierName: input.cashierName,
+        registerAccountId: input.registerAccountId,
+        registerAccountName: input.registerAccountName,
+        date: input.date,
+        openedAt: new Date().toISOString(),
+        status: 'open',
+        openingFloat: Math.max(0, Math.round(input.openingFloat || 0)),
+        scopeMode: input.scopeMode,
+        notes: input.notes?.trim() || undefined,
+      };
+      setState((prev) => ({
+        ...prev,
+        cashierShifts: [shift, ...(prev.cashierShifts ?? [])],
+      }));
+      notify(`شیفت ${shift.shiftNumber} برای «${shift.cashierName}» افتتاح شد.`);
+      return { ok: true, shift };
+    },
+    [state.cashierShifts, notify]
+  );
+
+  const closeCashierShift = useCallback(
+    (
+      shiftId: string,
+      input: {
+        countedCash: number;
+        countedPos: number;
+        countedCardToCard: number;
+        countedBankTransfer: number;
+        handoverToName?: string;
+        notes?: string;
+      }
+    ) => {
+      const existing = (state.cashierShifts ?? []).find((s) => s.id === shiftId);
+      if (!existing) {
+        return { ok: false, error: 'شیفت مورد نظر یافت نشد.' };
+      }
+      if (existing.status === 'closed') {
+        return { ok: false, error: 'این شیفت قبلاً بسته و تحویل داده شده است.' };
+      }
+      const closedAt = new Date().toISOString();
+      const summary = computeShiftSummary(
+        { ...existing, closedAt },
+        state.invoices,
+        state.transactions
+      );
+      const countedCash = Math.max(0, Math.round(input.countedCash || 0));
+      const countedPos = Math.max(0, Math.round(input.countedPos || 0));
+      const countedCardToCard = Math.max(0, Math.round(input.countedCardToCard || 0));
+      const countedBankTransfer = Math.max(0, Math.round(input.countedBankTransfer || 0));
+
+      const cashDifference = countedCash - summary.expectedCash;
+      const posDifference = countedPos - summary.expectedPos;
+      const cardToCardDifference = countedCardToCard - summary.expectedCardToCard;
+      const bankTransferDifference = countedBankTransfer - summary.expectedBankTransfer;
+      const totalDifference =
+        cashDifference + posDifference + cardToCardDifference + bankTransferDifference;
+
+      const updated: CashierShift = {
+        ...existing,
+        closedAt,
+        status: 'closed',
+        expectedCash: summary.expectedCash,
+        expectedPos: summary.expectedPos,
+        expectedCardToCard: summary.expectedCardToCard,
+        expectedBankTransfer: summary.expectedBankTransfer,
+        expectedCredit: summary.expectedCredit,
+        expectedCheck: summary.expectedCheck,
+        expectedBarter: summary.expectedBarter,
+        totalSales: summary.totalSales,
+        invoiceCount: summary.invoiceCount,
+        totalDiscount: summary.totalDiscount,
+        cashReceipts: summary.cashReceipts,
+        cashPayments: summary.cashPayments,
+        countedCash,
+        countedPos,
+        countedCardToCard,
+        countedBankTransfer,
+        cashDifference,
+        posDifference,
+        cardToCardDifference,
+        bankTransferDifference,
+        totalDifference,
+        handoverToName: input.handoverToName?.trim() || undefined,
+        notes: input.notes?.trim() || existing.notes,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        cashierShifts: (prev.cashierShifts ?? []).map((s) => (s.id === shiftId ? updated : s)),
+      }));
+      notify(`تحویل صندوق ${updated.shiftNumber} با موفقیت ثبت شد.`);
+      return { ok: true, shift: updated };
+    },
+    [state.cashierShifts, state.invoices, state.transactions, notify]
+  );
+
+  const approveCashierShift = useCallback(
+    (shiftId: string, approverName: string) => {
+      setState((prev) => ({
+        ...prev,
+        cashierShifts: (prev.cashierShifts ?? []).map((s) =>
+          s.id === shiftId
+            ? {
+                ...s,
+                approvedByAdmin: true,
+                approvedByName: approverName,
+                approvedAt: new Date().toISOString(),
+              }
+            : s
+        ),
+      }));
+      notify('صورت‌جلسه تحویل صندوق توسط مدیر تأیید شد.');
+    },
+    [notify]
+  );
+
+  const deleteCashierShift = useCallback(
+    (shiftId: string) => {
+      setState((prev) => ({
+        ...prev,
+        cashierShifts: (prev.cashierShifts ?? []).filter((s) => s.id !== shiftId),
+      }));
+      notify('رکورد شیفت صندوقدار حذف شد.', 'info');
+    },
+    [notify]
+  );
 
   return (
     <StoreContext.Provider
@@ -2792,15 +4009,33 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         importTransactionsBatch,
         deleteTransaction,
         addManualJournalVoucher,
+        updateJournalVoucher,
         deleteManualJournalVoucher,
+        hideJournalVouchers,
+        restoreJournalVouchers,
+        permanentlyDeleteJournalVouchers,
+        duplicateJournalVoucher,
+        transferAccountCoding,
+        mergeJournalVouchers,
+        renumberJournalVouchers,
         syncMissingJournalVouchers,
         updateSettings,
         addAccount,
         updateAccount,
         deleteAccount,
+        addBranch,
+        updateBranch,
+        deleteBranch,
         addWarehouse,
         updateWarehouse,
         deleteWarehouse,
+        addWarehouseLocation,
+        updateWarehouseLocation,
+        deleteWarehouseLocation,
+        createWarehouseTransfer,
+        completeWarehouseTransfer,
+        cancelWarehouseTransfer,
+        deleteWarehouseTransfer,
         addCheck,
         updateCheck,
         updateCheckStatus,
@@ -2821,6 +4056,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         addUser,
         updateUser,
         deleteUser,
+        openCashierShift,
+        closeCashierShift,
+        approveCashierShift,
+        deleteCashierShift,
         exportBackup,
         importBackup,
         resetSampleData,

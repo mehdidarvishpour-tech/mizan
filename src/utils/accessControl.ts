@@ -32,6 +32,14 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
       return perms.treasury_view || perms.treasury_receipt || perms.treasury_payment;
     case 'journal_vouchers':
       return perms.reports_profit || perms.accounting_coding || perms.treasury_view;
+    case 'cashier_control':
+      return (
+        perms.sales_view ||
+        perms.sales_create ||
+        perms.treasury_view ||
+        perms.reports_profit ||
+        perms.users_manage
+      );
     case 'checks':
       return perms.checks_view || perms.checks_manage;
     case 'reports':
@@ -57,6 +65,8 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
       return perms.users_manage;
     case 'opening_balances':
       return perms.opening_balances;
+    case 'system_control':
+      return perms.settings_manage || perms.users_manage || perms.reports_profit || perms.accounting_coding;
   }
 }
 
@@ -66,12 +76,20 @@ export function canAccessReportCategory(cat: ReportCategory, perms: PermissionMa
       return perms.sales_view || perms.reports_profit;
     case 'purchases':
       return perms.purchases_view || perms.reports_profit;
+    case 'products':
+      return perms.inventory_view || perms.reports_profit || perms.warehouses_manage;
     case 'contacts':
       return perms.contacts_view || perms.contacts_ledger || perms.reports_profit;
     case 'accounting':
       return perms.reports_profit || perms.accounting_coding;
+    case 'tax':
+      return perms.reports_profit || perms.accounting_coding || perms.settings_manage;
+    case 'performance':
+      return perms.reports_profit || perms.sales_view || perms.warehouses_manage || perms.users_manage;
     case 'management':
       return perms.reports_profit;
+    case 'smart':
+      return perms.reports_profit || perms.inventory_view || perms.sales_view || perms.contacts_view;
     case 'other':
       return perms.inventory_view || perms.treasury_view || perms.checks_view || perms.reports_profit;
     case 'builder':
@@ -83,9 +101,13 @@ export function getAccessibleReportCategories(perms: PermissionMap): ReportCateg
   const all: ReportCategory[] = [
     'sales',
     'purchases',
+    'products',
     'contacts',
     'accounting',
+    'tax',
+    'performance',
     'management',
+    'smart',
     'other',
     'builder',
   ];

@@ -15,6 +15,7 @@ import {
   ShoppingBag,
   ShoppingCart,
   Smartphone,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
@@ -62,6 +63,12 @@ const QUICK_MODULES: QuickModuleDef[] = [
   { tab: 'offline_pos', label: 'فروش آفلاین موبایل', desc: 'ثبت فروش بدون اینترنت', icon: Smartphone },
   { tab: 'purchases', label: 'فاکتور خرید', desc: 'ورود خرید تأمین‌کنندگان', icon: ShoppingCart },
   { tab: 'treasury', label: 'دریافت و پرداخت', desc: 'ثبت عملیات خزانه‌داری', icon: ArrowLeftRight },
+  {
+    tab: 'cashier_control',
+    label: 'تحویل صندوق و صندوقدار',
+    desc: 'کنترل نقدی، پوز و نسیه',
+    icon: UserCheck,
+  },
   { tab: 'checks', label: 'مدیریت چک‌ها', desc: 'چک‌های دریافتی و پرداختی', icon: FileCheck2 },
   { tab: 'journal_vouchers', label: 'اسناد حسابداری', desc: 'دفتر اسناد دوبل خودکار', icon: BookOpen },
   { tab: 'inventory', label: 'کالا و موجودی', desc: 'کنترل انبار و کاردکس', icon: Package },

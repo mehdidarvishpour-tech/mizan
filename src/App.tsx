@@ -1,20 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   ArrowLeftRight,
   BarChart3,
   BookOpen,
+  BrainCircuit,
   Briefcase,
   ChevronDown,
   CloudUpload,
   Database,
   FileCheck2,
   FolderTree,
+  Gauge,
   Landmark,
   Layers,
   LayoutDashboard,
   LogOut,
   Menu,
   Package,
+  PackageCheck,
   Plus,
   ReceiptText,
   RotateCcw,
@@ -24,6 +28,7 @@ import {
   ShoppingCart,
   Smartphone,
   Sparkles,
+  UserCheck,
   Users,
   Warehouse as WarehouseIcon,
   X,
@@ -66,6 +71,8 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
 import { ReportsView } from './components/ReportsView';
 import { LoginView } from './components/LoginView';
 import { BackupModal } from './components/BackupModal';
+import { CashierControlView } from './components/CashierControlView';
+import { SystemControlRoomView } from './components/SystemControlRoomView';
 
 interface NavItem {
   id: ViewTab;
@@ -83,6 +90,7 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
 const MASTER_DATA_ITEMS: NavItem[] = [
   { id: 'master_overview', label: 'نمای جامع اطلاعات اولیه', icon: Layers },
   { id: 'settings', label: 'تنظیمات نرم‌افزار', icon: Settings },
+  { id: 'system_control', label: 'اتاق کنترل نرم‌افزار', icon: Activity },
   { id: 'accounting_coding', label: 'کدینگ حسابداری', icon: FolderTree },
   { id: 'contacts', label: 'اشخاص', icon: Users },
   { id: 'inventory', label: 'کالا', icon: Package },
@@ -105,15 +113,24 @@ const REPORT_SUB_ITEMS: {
 }[] = [
   { id: 'sales', label: 'گزارش‌های فروش', icon: ReceiptText },
   { id: 'purchases', label: 'گزارش‌های خرید', icon: ShoppingCart },
+  { id: 'products', label: 'گزارش کالا و انبار', icon: PackageCheck },
   { id: 'contacts', label: 'گزارش‌های اشخاص', icon: Users },
   { id: 'accounting', label: 'گزارش‌های حسابداری', icon: BookOpen },
+  { id: 'tax', label: 'مالیات و دفاتر الکترونیک', icon: Landmark },
+  { id: 'performance', label: 'گزارش‌های عملکردی', icon: Gauge },
   { id: 'management', label: 'گزارش‌های مدیریتی', icon: Briefcase },
+  { id: 'smart', label: 'گزارش‌های هوشمند', icon: BrainCircuit },
   { id: 'other', label: 'سایر گزارش‌ها', icon: Layers },
   { id: 'builder', label: 'گزارش‌ساز پیشرفته', icon: Sparkles },
 ];
 
 const MASTER_DATA_IDS = new Set<ViewTab>(MASTER_DATA_ITEMS.map((i) => i.id));
-const FINANCE_IDS = new Set<ViewTab>(['treasury', 'journal_vouchers', 'checks']);
+const FINANCE_IDS = new Set<ViewTab>([
+  'treasury',
+  'journal_vouchers',
+  'cashier_control',
+  'checks',
+]);
 
 const PAGE_TITLES: Record<ViewTab, string> = {
   dashboard: 'پیشخوان مدیریت فروشگاه',
@@ -122,16 +139,18 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   purchases: 'خرید کالا و فاکتور تأمین‌کنندگان',
   treasury: 'خزانه‌داری، دریافت و پرداخت',
   journal_vouchers: 'دفتر اسناد حسابداری (صدور خودکار)',
+  cashier_control: 'کنترل عملکرد صندوقدار و تحویل صندوق',
   reports: 'گزارشات جامع و گزارش‌ساز',
   master_overview: 'نمای جامع اطلاعات اولیه (کالا، کدینگ، اشخاص و چک‌ها)',
   settings: 'تنظیمات نرم‌افزار',
   accounting_coding: 'کدینگ حسابداری (درخت حساب‌ها)',
   contacts: 'تعریف و مدیریت اشخاص (مشتریان و فروشندگان)',
   inventory: 'تعریف کالا و کنترل موجودی انبار',
-  warehouses: 'مدیریت و تعریف انبارها',
+  warehouses: 'مدیریت شعبه‌ها، انبارها، لوکیشن‌ها و انتقال بین انبار',
   users: 'تعریف کاربران، حساب‌های مجاز و سطوح دسترسی',
   checks: 'مدیریت چک‌های دریافتی، پرداختی و بین راهی',
   opening_balances: 'اطلاعات و تراز اول دوره',
+  system_control: 'اتاق کنترل نرم‌افزار و تحلیل سلامت سیستم',
 };
 
 const StoreWorkspace: React.FC = () => {
@@ -385,8 +404,10 @@ const StoreWorkspace: React.FC = () => {
   );
   const canSeeTreasury = canAccessTab('treasury', effectivePermissions);
   const canSeeJournal = canAccessTab('journal_vouchers', effectivePermissions);
+  const canSeeCashierControl = canAccessTab('cashier_control', effectivePermissions);
   const canSeeChecks = canAccessTab('checks', effectivePermissions);
-  const showFinanceGroup = canSeeTreasury || canSeeJournal || canSeeChecks;
+  const showFinanceGroup =
+    canSeeTreasury || canSeeJournal || canSeeCashierControl || canSeeChecks;
   const visibleReportItems = REPORT_SUB_ITEMS.filter((sub) =>
     allowedReportCategories.includes(sub.id)
   );
@@ -553,6 +574,28 @@ const StoreWorkspace: React.FC = () => {
                       }`}
                     />
                     <span className="truncate">اسناد حسابداری</span>
+                  </button>
+                )}
+
+                {canSeeCashierControl && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('cashier_control');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      activeTab === 'cashier_control'
+                        ? 'bg-teal-50 text-teal-800 font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <UserCheck
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === 'cashier_control' ? 'text-teal-700' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">تحویل صندوق و صندوقدار</span>
                   </button>
                 )}
 
@@ -949,6 +992,14 @@ const StoreWorkspace: React.FC = () => {
 
           {activeTab === 'journal_vouchers' && <JournalVouchersView />}
 
+          {activeTab === 'cashier_control' && (
+            <CashierControlView
+              currentUser={effectiveUser}
+              isAdmin={effectiveIsAdmin}
+              permissions={effectivePermissions}
+            />
+          )}
+
           {activeTab === 'reports' && (
             <ReportsView
               activeCategory={activeReportCategory}
@@ -1004,6 +1055,13 @@ const StoreWorkspace: React.FC = () => {
           )}
 
           {activeTab === 'opening_balances' && <OpeningBalancesView />}
+
+          {activeTab === 'system_control' && (
+            <SystemControlRoomView
+              onNavigate={setActiveTab}
+              onOpenBackup={() => setBackupModalOpen(true)}
+            />
+          )}
         </main>
       </div>
 

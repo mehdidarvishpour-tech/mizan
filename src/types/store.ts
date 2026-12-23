@@ -58,6 +58,8 @@ export interface Product {
   warehouseNumber?: string;
   aisleNumber?: string; // شماره لاین
   shelfNumber?: string; // شماره قفسه
+  /** موجودی تفکیک‌شده بر اساس کلید `${warehouseId}::${locationId || 'root'}` */
+  locationStock?: Record<string, number>;
   imageUrl?: string; // تصویر کالا / غذا (URL یا Data URL)
   notes?: string;
   createdAt: string;
@@ -123,6 +125,8 @@ export interface Invoice {
   guestCount?: number;
   waiterName?: string;
   pickupNumber?: string;
+  cashierId?: string;
+  cashierName?: string;
   notes?: string;
   createdAt: string;
 }
@@ -161,11 +165,23 @@ export interface Transaction {
   linkedCheckId?: string;
   journalVoucherId?: string;
   journalVoucherNumber?: string;
+  cashierId?: string;
+  cashierName?: string;
   description: string;
   createdAt: string;
 }
 
-export type StockMovementType = 'sale' | 'purchase' | 'adjustment_in' | 'adjustment_out' | 'opening';
+export type StockMovementType =
+  | 'sale'
+  | 'purchase'
+  | 'adjustment_in'
+  | 'adjustment_out'
+  | 'opening'
+  | 'transfer_in'
+  | 'transfer_out'
+  | 'waste'
+  | 'theft_loss'
+  | 'supplier_return';
 
 export interface StockMovement {
   id: string;
@@ -414,19 +430,113 @@ export interface AccountNode {
   description?: string;
 }
 
-export type WarehouseType = 'main' | 'shop' | 'branch' | 'waste' | 'virtual';
+export type WarehouseType =
+  | 'main'
+  | 'shop'
+  | 'branch'
+  | 'waste'
+  | 'in_transit'
+  | 'supplier_return'
+  | 'theft_loss'
+  | 'quarantine'
+  | 'customer_return'
+  | 'sample'
+  | 'virtual';
+
+export type WarehouseLocationType =
+  | 'storage'
+  | 'waste'
+  | 'in_transit'
+  | 'supplier_return'
+  | 'theft_loss'
+  | 'quarantine'
+  | 'customer_return'
+  | 'sample';
+
+export interface WarehouseLocation {
+  id: string;
+  code: string;
+  name: string;
+  type: WarehouseLocationType;
+  isActive: boolean;
+  notes?: string;
+}
+
+export interface Branch {
+  id: string;
+  code: string;
+  name: string;
+  manager?: string;
+  phone?: string;
+  address?: string;
+  isActive: boolean;
+  isMain?: boolean;
+  notes?: string;
+  createdAt: string;
+}
 
 export interface Warehouse {
   id: string;
   code: string;
   name: string;
   type: WarehouseType;
+  branchId?: string;
+  locations?: WarehouseLocation[];
   manager?: string;
   phone?: string;
   address?: string;
   isActive: boolean;
   isDefault?: boolean;
   notes?: string;
+  createdAt: string;
+}
+
+export type WarehouseTransferStatus = 'completed' | 'in_transit' | 'cancelled';
+
+export type WarehouseTransferReason =
+  | 'restock'
+  | 'transit'
+  | 'waste'
+  | 'theft_loss'
+  | 'supplier_return'
+  | 'quarantine'
+  | 'customer_return'
+  | 'sample'
+  | 'other';
+
+export interface WarehouseTransferItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  unitCost: number;
+  lineValue: number;
+}
+
+export interface WarehouseTransfer {
+  id: string;
+  transferNumber: string;
+  date: string; // YYYY-MM-DD
+  fromBranchId?: string;
+  fromWarehouseId: string;
+  fromWarehouseName: string;
+  fromLocationId?: string;
+  fromLocationName?: string;
+  toBranchId?: string;
+  toWarehouseId: string;
+  toWarehouseName: string;
+  toLocationId?: string;
+  toLocationName?: string;
+  status: WarehouseTransferStatus;
+  reason: WarehouseTransferReason;
+  items: WarehouseTransferItem[];
+  totalValue: number;
+  affectsSellableStock?: boolean;
+  driverOrCourier?: string;
+  notes?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
   createdAt: string;
 }
 
@@ -587,13 +697,63 @@ export interface JournalVoucher {
   totalDebit: number;
   totalCredit: number;
   isBalanced: boolean;
+  isHidden?: boolean;
+  hiddenAt?: string;
+  hiddenReason?: string;
   createdAt: string;
+}
+
+export type CashierShiftStatus = 'open' | 'closed';
+
+export type CashierShiftScopeMode = 'cashier_only' | 'all_in_window';
+
+export interface CashierShift {
+  id: string;
+  shiftNumber: string;
+  cashierId: string;
+  cashierName: string;
+  registerAccountId?: string;
+  registerAccountName?: string;
+  date: string; // YYYY-MM-DD (open date)
+  openedAt: string; // ISO
+  closedAt?: string; // ISO
+  status: CashierShiftStatus;
+  openingFloat: number;
+  scopeMode: CashierShiftScopeMode;
+  expectedCash?: number;
+  expectedPos?: number;
+  expectedCardToCard?: number;
+  expectedBankTransfer?: number;
+  expectedCredit?: number;
+  expectedCheck?: number;
+  expectedBarter?: number;
+  totalSales?: number;
+  invoiceCount?: number;
+  totalDiscount?: number;
+  cashReceipts?: number;
+  cashPayments?: number;
+  countedCash?: number;
+  countedPos?: number;
+  countedCardToCard?: number;
+  countedBankTransfer?: number;
+  cashDifference?: number;
+  posDifference?: number;
+  cardToCardDifference?: number;
+  bankTransferDifference?: number;
+  totalDifference?: number;
+  handoverToName?: string;
+  notes?: string;
+  approvedByAdmin?: boolean;
+  approvedByName?: string;
+  approvedAt?: string;
 }
 
 export interface StoreState {
   settings: StoreSettings;
   accounts: AccountNode[];
+  branches?: Branch[];
   warehouses: Warehouse[];
+  warehouseTransfers?: WarehouseTransfer[];
   checks: CheckRecord[];
   financialAccounts: FinancialAccount[];
   userGroups: UserGroup[];
@@ -604,14 +764,19 @@ export interface StoreState {
   invoices: Invoice[];
   transactions: Transaction[];
   stockMovements: StockMovement[];
+  cashierShifts?: CashierShift[];
 }
 
 export type ReportCategory =
   | 'sales'
   | 'purchases'
+  | 'products'
   | 'contacts'
   | 'accounting'
+  | 'tax'
+  | 'performance'
   | 'management'
+  | 'smart'
   | 'other'
   | 'builder';
 
@@ -623,6 +788,7 @@ export type ViewTab =
   | 'inventory'
   | 'treasury'
   | 'journal_vouchers'
+  | 'cashier_control'
   | 'reports'
   | 'contacts'
   | 'master_overview'
@@ -631,7 +797,8 @@ export type ViewTab =
   | 'warehouses'
   | 'checks'
   | 'opening_balances'
-  | 'users';
+  | 'users'
+  | 'system_control';
 
 export interface ContactLedgerRow {
   id: string;

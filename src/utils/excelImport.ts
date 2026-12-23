@@ -179,6 +179,12 @@ function parseWarehouseType(raw: unknown): WarehouseType {
   const s = String(raw ?? '').trim().toLowerCase().replace(/ي/g, 'ی').replace(/ك/g, 'ک');
   if (s.includes('اصلی') || s === 'main') return 'main';
   if (s.includes('فروشگاه') || s.includes('ویترین') || s === 'shop') return 'shop';
+  if (s.includes('بین راه') || s.includes('راهی') || s === 'in_transit') return 'in_transit';
+  if (s.includes('تأمین') || s.includes('تامین') || s.includes('برگشت به') || s === 'supplier_return') return 'supplier_return';
+  if (s.includes('دزد') || s.includes('سرقت') || s.includes('مفقود') || s.includes('کسری') || s === 'theft_loss') return 'theft_loss';
+  if (s.includes('قرنطینه') || s.includes('معیوب') || s === 'quarantine') return 'quarantine';
+  if (s.includes('مرجوعی مشتری') || s === 'customer_return') return 'customer_return';
+  if (s.includes('نمونه') || s.includes('امانی') || s === 'sample') return 'sample';
   if (s.includes('ضایعات') || s.includes('مرجوعی') || s === 'waste') return 'waste';
   if (s.includes('مجازی') || s === 'virtual') return 'virtual';
   return 'branch';

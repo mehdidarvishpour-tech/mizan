@@ -13,6 +13,7 @@ import { buildVouchersForExistingInvoices } from '../utils/journal';
 import { DEFAULT_PRINT_SETTINGS, DEFAULT_SHARING_SETTINGS } from '../utils/printAndShare';
 import { DEFAULT_PRINTER_SETTINGS } from '../utils/printers';
 import { DEFAULT_KITCHEN_NOTE_PRESETS } from '../utils/restaurant';
+import { createDefaultBranches, createDefaultControlLocations } from '../utils/warehouse';
 
 export function createDefaultFinancialAccounts(): FinancialAccount[] {
   const now = new Date().toISOString();
@@ -351,6 +352,8 @@ export function createDefaultWarehouses(): Warehouse[] {
       code: 'انبار ۱',
       name: 'انبار مرکزی لوازم خانگی',
       type: 'main',
+      branchId: 'br-main',
+      locations: createDefaultControlLocations('wh-1'),
       manager: 'حسین رضایی',
       phone: '۰۲۱-۸۸۴۵۲۳۱۱',
       address: 'تهران، خیابان شریعتی، ساختمان مرکزی، طبقه همکف',
@@ -364,6 +367,8 @@ export function createDefaultWarehouses(): Warehouse[] {
       code: 'انبار ۲',
       name: 'انبار تجهیزات دیجیتال و شبکه',
       type: 'branch',
+      branchId: 'br-main',
+      locations: [],
       manager: 'امیرحسین مرادی',
       phone: '۰۲۱-۸۸۴۵۲۳۱۲',
       address: 'تهران، خیابان شریعتی، طبقه اول، واحد ۳',
@@ -377,6 +382,8 @@ export function createDefaultWarehouses(): Warehouse[] {
       code: 'انبار ۳',
       name: 'انبار فروشگاه (ویترین فروش)',
       type: 'shop',
+      branchId: 'br-main',
+      locations: [],
       manager: 'مهسا کاظمی',
       phone: '۰۲۱-۸۸۴۵۲۳۱۳',
       address: 'طبقه فروش و تحویل فوری مشتری',
@@ -564,7 +571,9 @@ export function createSeedData(): StoreState {
       ...DEFAULT_SETTINGS_EXTENDED,
     },
     accounts: createDefaultAccounts(),
+    branches: createDefaultBranches(),
     warehouses: createDefaultWarehouses(),
+    warehouseTransfers: [],
     checks: createDefaultChecks(),
     financialAccounts: createDefaultFinancialAccounts(),
     userGroups: createDefaultUserGroups(),
