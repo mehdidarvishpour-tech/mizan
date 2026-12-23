@@ -293,6 +293,19 @@ export interface StoreSettings {
 
   // تنظیمات ارسال لینک و پیام‌رسان‌ها
   sharingSettings?: InvoiceSharingSettings;
+
+  // تنظیمات اختیاری پشتیبان‌گیری ابری (گوگل درایو و دراپ‌باکس)
+  backupSettings?: CloudBackupSettings;
+}
+
+export interface CloudBackupSettings {
+  backupFilePrefix?: string;
+  googleDriveEnabled: boolean;
+  googleDriveFolderName?: string;
+  googleDriveAccountHint?: string;
+  dropboxEnabled: boolean;
+  dropboxFolderPath?: string;
+  dropboxAccountHint?: string;
 }
 
 export type PrintConnectionType = 'network_lan' | 'usb' | 'bluetooth' | 'browser';

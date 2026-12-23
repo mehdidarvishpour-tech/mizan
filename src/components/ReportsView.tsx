@@ -43,14 +43,29 @@ const CATEGORY_ICONS: Record<ReportCategory, React.FC<{ className?: string }>> =
 interface ReportsViewProps {
   activeCategory: ReportCategory;
   onCategoryChange: (category: ReportCategory) => void;
+  allowedCategories?: ReportCategory[];
 }
 
 export const ReportsView: React.FC<ReportsViewProps> = ({
   activeCategory,
   onCategoryChange,
+  allowedCategories,
 }) => {
   const { state, notify } = useStore();
   const allReports = useMemo(() => buildAllBuiltInReports(state), [state]);
+  const visibleCategories = useMemo(
+    () =>
+      allowedCategories && allowedCategories.length > 0
+        ? REPORT_CATEGORY_ORDER.filter((c) => allowedCategories.includes(c))
+        : REPORT_CATEGORY_ORDER,
+    [allowedCategories]
+  );
+
+  useEffect(() => {
+    if (!visibleCategories.includes(activeCategory) && visibleCategories[0]) {
+      onCategoryChange(visibleCategories[0]);
+    }
+  }, [visibleCategories, activeCategory, onCategoryChange]);
 
   const categoryReports = useMemo(
     () =>
@@ -114,7 +129,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-          {REPORT_CATEGORY_ORDER.map((cat) => {
+          {visibleCategories.map((cat) => {
             const Icon = CATEGORY_ICONS[cat];
             const isActive = activeCategory === cat;
             const count =

@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type {
+  CloudBackupSettings,
   InvoiceActionMode,
   InvoicePrintSettings,
   InvoicePrintTemplate,
@@ -30,8 +31,14 @@ import { PrintableInvoiceSheet } from './PrintableInvoiceSheet';
 import { PrinterSettingsSection } from './PrinterSettingsSection';
 import { resolvePrinterSettings } from '../utils/printers';
 import { DEFAULT_KITCHEN_NOTE_PRESETS } from '../utils/restaurant';
+import {
+  resolveBackupSettings,
+  sanitizeBackupPrefix,
+  sanitizeDriveFolderName,
+  sanitizeDropboxFolderPath,
+} from '../utils/backupDestinations';
 
-type SettingsTab =
+export type SettingsTab =
   | 'sales'
   | 'purchase'
   | 'finance'
@@ -41,6 +48,7 @@ type SettingsTab =
   | 'printers'
   | 'messengers'
   | 'sms'
+  | 'backup'
   | 'general';
 
 const TABS: { id: SettingsTab; label: string }[] = [
@@ -53,6 +61,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'printers', label: 'پرینترها و ایستگاه‌های چاپ' },
   { id: 'messengers', label: 'ارسال لینک و پیام‌رسان‌ها' },
   { id: 'sms', label: 'تنظیمات پیامک' },
+  { id: 'backup', label: 'پشتیبان‌گیری و فضای ابری' },
   { id: 'general', label: 'تنظیمات کلی' },
 ];
 
@@ -100,14 +109,19 @@ const ToggleRow: React.FC<ToggleRowProps> = ({ title, description, checked, onCh
   </div>
 );
 
-export const SettingsView: React.FC = () => {
+interface SettingsViewProps {
+  initialTab?: SettingsTab;
+}
+
+export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales' }) => {
   const { state, updateSettings, exportBackup, importBackup, resetSampleData, notify } = useStore();
-  const [activeTab, setActiveTab] = useState<SettingsTab>('sales');
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [draft, setDraft] = useState<StoreSettings>(() => ({
     ...state.settings,
     printSettings: resolvePrintSettings(state.settings),
     printerSettings: resolvePrinterSettings(state.settings),
     sharingSettings: resolveSharingSettings(state.settings),
+    backupSettings: resolveBackupSettings(state.settings),
   }));
   const [newKitchenPreset, setNewKitchenPreset] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -115,6 +129,7 @@ export const SettingsView: React.FC = () => {
   const printDraft = resolvePrintSettings(draft);
   const printerDraft: PrinterRoutingSettings = resolvePrinterSettings(draft);
   const sharingDraft = resolveSharingSettings(draft);
+  const backupDraft = resolveBackupSettings(draft);
   const availableCategories = Array.from(
     new Set(state.products.map((p) => p.category?.trim()).filter(Boolean) as string[])
   );
@@ -149,6 +164,19 @@ export const SettingsView: React.FC = () => {
     }));
   };
 
+  const setBackupField = <K extends keyof CloudBackupSettings>(
+    key: K,
+    value: CloudBackupSettings[K]
+  ) => {
+    setDraft((prev) => ({
+      ...prev,
+      backupSettings: {
+        ...resolveBackupSettings(prev),
+        [key]: value,
+      },
+    }));
+  };
+
   const updateChannel = (
     channelId: MessengerChannelId,
     patch: Partial<MessengerChannelConfig>
@@ -178,11 +206,20 @@ export const SettingsView: React.FC = () => {
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft.storeName.trim()) return;
+    const rawBackup = resolveBackupSettings(draft);
     updateSettings({
       ...draft,
       storeName: draft.storeName.trim(),
       storePhone: draft.storePhone.trim(),
       storeAddress: draft.storeAddress.trim(),
+      backupSettings: {
+        ...rawBackup,
+        backupFilePrefix: sanitizeBackupPrefix(rawBackup.backupFilePrefix),
+        googleDriveFolderName: sanitizeDriveFolderName(rawBackup.googleDriveFolderName) || 'MizanBackups',
+        googleDriveAccountHint: (rawBackup.googleDriveAccountHint ?? '').trim(),
+        dropboxFolderPath: sanitizeDropboxFolderPath(rawBackup.dropboxFolderPath),
+        dropboxAccountHint: (rawBackup.dropboxAccountHint ?? '').trim(),
+      },
     });
   };
 
@@ -1827,7 +1864,143 @@ export const SettingsView: React.FC = () => {
           </div>
         )}
 
-        {/* 7. تنظیمات کلی */}
+        {/* 9. تنظیمات پشتیبان‌گیری و فضای ابری (اختیاری) */}
+        {activeTab === 'backup' && (
+          <div>
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h2 className="text-sm font-bold text-slate-900">تنظیمات پشتیبان‌گیری و فضای ابری</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                ذخیره روی سیستم محلی و فلش مموری همیشه فعال است. اتصال به گوگل درایو و دراپ‌باکس کاملاً اختیاری است و تنها در صورت فعال‌سازی، اطلاعات مسیر آن وارد می‌شود.
+              </p>
+            </div>
+            <div className="p-6 space-y-6">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+                <div className="space-y-1 flex-1">
+                  <div className="text-xs font-bold text-slate-900">پیشوند نام فایل پشتیبان</div>
+                  <p className="text-[11px] text-slate-500">
+                    برای همه مسیرها (سیستم محلی، فلش مموری و فضای ابری) استفاده می‌شود.
+                  </p>
+                </div>
+                <div className="w-full sm:w-64">
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={backupDraft.backupFilePrefix ?? 'mizan-backup'}
+                    onChange={(e) => setBackupField('backupFilePrefix', e.target.value)}
+                    placeholder="mizan-backup"
+                    className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg bg-white text-left focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  />
+                </div>
+              </div>
+
+              {/* Google Drive Optional Block */}
+              <div className="border border-slate-200 rounded-xl p-5 space-y-4 bg-white">
+                <ToggleRow
+                  title="پشتیبان‌گیری ابری در گوگل درایو (اختیاری)"
+                  description="در صورت فعال کردن، گزینه اتصال و ارسال پشتیبان به گوگل درایو در مرکز پشتیبان‌گیری نمایش داده می‌شود."
+                  checked={backupDraft.googleDriveEnabled}
+                  onChange={(v) => setBackupField('googleDriveEnabled', v)}
+                />
+                {backupDraft.googleDriveEnabled && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-slate-100">
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        نام پوشه ذخیره در گوگل درایو
+                      </label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={backupDraft.googleDriveFolderName ?? 'MizanBackups'}
+                        onChange={(e) => setBackupField('googleDriveFolderName', e.target.value)}
+                        placeholder="MizanBackups"
+                        className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg text-left focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                      />
+                      <div className="text-[11px] text-slate-400 mt-1">
+                        اگر این پوشه در گوگل درایو وجود نداشته باشد، به‌صورت خودکار ساخته می‌شود.
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                        ایمیل یا یادداشت حساب مرجع (اختیاری)
+                      </label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={backupDraft.googleDriveAccountHint ?? ''}
+                        onChange={(e) => setBackupField('googleDriveAccountHint', e.target.value)}
+                        placeholder="example@gmail.com"
+                        className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg text-left focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                      />
+                      <div className="text-[11px] text-slate-400 mt-1">
+                        صرفاً برای یادآوری؛ ورود واقعی در پنجره پشتیبان‌گیری انجام می‌شود.
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Dropbox Optional Block */}
+              <div className="border border-slate-200 rounded-xl p-5 space-y-4 bg-white">
+                <ToggleRow
+                  title="پشتیبان‌گیری ابری در دراپ‌باکس (اختیاری)"
+                  description="در صورت فعال کردن، می‌توانید مسیر پوشه ذخیره در دراپ‌باکس را مشخص کرده و در پنجره پشتیبان‌گیری به حساب خود متصل شوید."
+                  checked={backupDraft.dropboxEnabled}
+                  onChange={(v) => setBackupField('dropboxEnabled', v)}
+                />
+                {backupDraft.dropboxEnabled && (
+                  <div className="space-y-4 pt-3 border-t border-slate-100">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          مسیر پوشه ذخیره در دراپ‌باکس
+                        </label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={backupDraft.dropboxFolderPath ?? '/MizanBackups'}
+                          onChange={(e) => setBackupField('dropboxFolderPath', e.target.value)}
+                          placeholder="/MizanBackups"
+                          className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-lg text-left focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                        />
+                        <div className="text-[11px] text-slate-400 mt-1">
+                          فایل‌های پشتیبان داخل این مسیر در حساب دراپ‌باکس ذخیره می‌شوند.
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                          ایمیل یا یادداشت حساب مرجع (اختیاری)
+                        </label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={backupDraft.dropboxAccountHint ?? ''}
+                          onChange={(e) => setBackupField('dropboxAccountHint', e.target.value)}
+                          placeholder="owner@company.com"
+                          className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg text-left focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="text-[11px] text-slate-600 bg-slate-50 border border-slate-200 rounded-lg p-3 leading-relaxed">
+                      برای امنیت بیشتر، کلیدهای اتصال دراپ‌باکس (
+                      <span className="font-mono font-semibold">DROPBOX_CLIENT_ID</span> و{' '}
+                      <span className="font-mono font-semibold">DROPBOX_CLIENT_SECRET</span>) در فرم
+                      تنظیمات محیطی سرور (<strong>Settings &gt; Secrets</strong>) قرار می‌گیرند.
+                      آدرس بازگشت (Redirect URI) اپلیکیشن:
+                      <div className="mt-1.5 font-mono text-[10px] break-all text-slate-800 bg-white border border-slate-200 rounded px-2 py-1 dir-ltr text-left">
+                        {typeof window !== 'undefined'
+                          ? `${window.location.origin}/auth/callback`
+                          : '/auth/callback'}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* 10. تنظیمات کلی */}
         {activeTab === 'general' && (
           <div>
             <div className="px-6 py-4 border-b border-slate-200">

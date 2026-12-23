@@ -1,17 +1,18 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   BarChart3,
   BookOpen,
   Briefcase,
   ChevronDown,
+  CloudUpload,
   Database,
-  Download,
   FileCheck2,
   FolderTree,
   Landmark,
   Layers,
   LayoutDashboard,
+  LogOut,
   Menu,
   Package,
   Plus,
@@ -23,7 +24,6 @@ import {
   ShoppingCart,
   Smartphone,
   Sparkles,
-  Upload,
   Users,
   Warehouse as WarehouseIcon,
   X,
@@ -32,12 +32,27 @@ import { StoreProvider, useStore } from './context/StoreContext';
 import type { Invoice, ReportCategory, TransactionType, ViewTab } from './types/store';
 import { formatJalaliDate, todayISODate, toPersianDigits } from './utils/format';
 import { getPendingOfflineCount, OFFLINE_QUEUE_EVENT } from './utils/offlineSales';
+import {
+  canAccessTab,
+  getAccessibleReportCategories,
+  getFirstAccessibleTab,
+  getUserGroupName,
+  isAdminUser,
+  resolveUserPermissions,
+} from './utils/accessControl';
+import {
+  type ActiveAuthSession,
+  clearActiveSession,
+  loadActiveSession,
+  saveActiveSession,
+} from './utils/authSession';
+import { initGoogleAuthListener, signOutGoogle } from './utils/googleDrive';
 import { DashboardView } from './components/DashboardView';
 import { InvoicesView } from './components/InvoicesView';
 import { InventoryView } from './components/InventoryView';
 import { TreasuryView, type PrefillTransactionRequest } from './components/TreasuryView';
 import { ContactsView } from './components/ContactsView';
-import { SettingsView } from './components/SettingsView';
+import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { AccountingCodingView } from './components/AccountingCodingView';
 import { OpeningBalancesView } from './components/OpeningBalancesView';
 import { WarehousesView } from './components/WarehousesView';
@@ -49,6 +64,8 @@ import { InvoicePreviewModal } from './components/InvoicePreviewModal';
 import { OfflineSalesView } from './components/OfflineSalesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
 import { ReportsView } from './components/ReportsView';
+import { LoginView } from './components/LoginView';
+import { BackupModal } from './components/BackupModal';
 
 interface NavItem {
   id: ViewTab;
@@ -118,7 +135,14 @@ const PAGE_TITLES: Record<ViewTab, string> = {
 };
 
 const StoreWorkspace: React.FC = () => {
-  const { state, toasts, dismissToast, exportBackup, importBackup, resetSampleData } = useStore();
+  const { state, toasts, dismissToast, resetSampleData } = useStore();
+  const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
+    loadActiveSession()
+  );
+  const [previewUserId, setPreviewUserId] = useState<string | null>(null);
+  const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('sales');
+
   const [activeTab, setActiveTab] = useState<ViewTab>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [financeMenuOpen, setFinanceMenuOpen] = useState(true);
@@ -144,7 +168,73 @@ const StoreWorkspace: React.FC = () => {
     getPendingOfflineCount()
   );
 
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  // Sync Firebase Google auth listener (clears in-memory Drive token on sign out)
+  useEffect(() => {
+    const unsub = initGoogleAuthListener(() => {});
+    return unsub;
+  }, []);
+
+  const signedInUser = useMemo(() => {
+    if (!authSession) return null;
+    return state.users.find((u) => u.id === authSession.userId && u.isActive) ?? null;
+  }, [authSession, state.users]);
+
+  const signedInPermissions = useMemo(
+    () => (signedInUser ? resolveUserPermissions(signedInUser, state.userGroups) : null),
+    [signedInUser, state.userGroups]
+  );
+
+  const realIsAdmin = useMemo(
+    () => (signedInUser && signedInPermissions ? isAdminUser(signedInUser, signedInPermissions) : false),
+    [signedInUser, signedInPermissions]
+  );
+
+  // Allow admins to preview the exact workspace of any other user
+  const effectiveUser = useMemo(() => {
+    if (realIsAdmin && previewUserId) {
+      const target = state.users.find((u) => u.id === previewUserId && u.isActive);
+      if (target) return target;
+    }
+    return signedInUser;
+  }, [realIsAdmin, previewUserId, state.users, signedInUser]);
+
+  const effectivePermissions = useMemo(
+    () => (effectiveUser ? resolveUserPermissions(effectiveUser, state.userGroups) : null),
+    [effectiveUser, state.userGroups]
+  );
+
+  const effectiveRoleLabel = useMemo(
+    () => (effectiveUser ? getUserGroupName(effectiveUser, state.userGroups) : ''),
+    [effectiveUser, state.userGroups]
+  );
+
+  const effectiveIsAdmin = useMemo(
+    () =>
+      effectiveUser && effectivePermissions
+        ? isAdminUser(effectiveUser, effectivePermissions)
+        : false,
+    [effectiveUser, effectivePermissions]
+  );
+
+  const allowedReportCategories = useMemo(
+    () => (effectivePermissions ? getAccessibleReportCategories(effectivePermissions) : []),
+    [effectivePermissions]
+  );
+
+  // Ensure activeTab and activeReportCategory remain inside allowed set when role changes
+  useEffect(() => {
+    if (!effectivePermissions) return;
+    if (!canAccessTab(activeTab, effectivePermissions)) {
+      setActiveTab(getFirstAccessibleTab(effectivePermissions));
+    }
+    if (
+      activeTab === 'reports' &&
+      allowedReportCategories.length > 0 &&
+      !allowedReportCategories.includes(activeReportCategory)
+    ) {
+      setActiveReportCategory(allowedReportCategories[0]);
+    }
+  }, [effectivePermissions, activeTab, allowedReportCategories, activeReportCategory]);
 
   // Keep sidebar/banner pending offline invoice badge synced
   useEffect(() => {
@@ -257,21 +347,81 @@ const StoreWorkspace: React.FC = () => {
     checks: 'ثبت چک جدید',
   };
 
-  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        importBackup(reader.result);
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = '';
+  const handleAuthenticated = (session: ActiveAuthSession) => {
+    saveActiveSession(session);
+    setAuthSession(session);
+    setPreviewUserId(null);
+    setActiveTab('dashboard');
+  };
+
+  const handleLogout = async () => {
+    clearActiveSession();
+    setAuthSession(null);
+    setPreviewUserId(null);
+    try {
+      await signOutGoogle();
+    } catch {
+      // Ignore if not signed into Google
+    }
   };
 
   const isMasterChildActive = MASTER_DATA_IDS.has(activeTab);
   const isFinanceChildActive = FINANCE_IDS.has(activeTab);
+
+  // Gate app behind the modern login screen when signed out
+  if (!signedInUser || !effectiveUser || !effectivePermissions) {
+    return (
+      <LoginView
+        storeName={state.settings.storeName}
+        users={state.users}
+        userGroups={state.userGroups}
+        onAuthenticated={handleAuthenticated}
+      />
+    );
+  }
+
+  const visiblePrimaryItems = PRIMARY_NAV_ITEMS.filter((item) =>
+    canAccessTab(item.id, effectivePermissions)
+  );
+  const canSeeTreasury = canAccessTab('treasury', effectivePermissions);
+  const canSeeJournal = canAccessTab('journal_vouchers', effectivePermissions);
+  const canSeeChecks = canAccessTab('checks', effectivePermissions);
+  const showFinanceGroup = canSeeTreasury || canSeeJournal || canSeeChecks;
+  const visibleReportItems = REPORT_SUB_ITEMS.filter((sub) =>
+    allowedReportCategories.includes(sub.id)
+  );
+  const showReportsGroup = visibleReportItems.length > 0;
+  const visibleMasterItems = MASTER_DATA_ITEMS.filter((sub) =>
+    canAccessTab(sub.id, effectivePermissions)
+  );
+  const showMasterGroup = visibleMasterItems.length > 0;
+  const canManageBackups = effectiveIsAdmin || effectivePermissions.settings_manage;
+
+  const canRunPrimaryAction = (() => {
+    switch (activeTab) {
+      case 'dashboard':
+      case 'sales':
+        return effectivePermissions.sales_create;
+      case 'purchases':
+        return effectivePermissions.purchases_create;
+      case 'inventory':
+        return effectivePermissions.inventory_edit_product;
+      case 'treasury':
+        return effectivePermissions.treasury_receipt;
+      case 'contacts':
+        return effectivePermissions.contacts_manage;
+      case 'accounting_coding':
+        return effectivePermissions.accounting_coding;
+      case 'warehouses':
+        return effectivePermissions.warehouses_manage;
+      case 'users':
+        return effectivePermissions.users_manage;
+      case 'checks':
+        return effectivePermissions.checks_manage;
+      default:
+        return false;
+    }
+  })();
 
   const sidebarContent = (
     <div className="flex flex-col h-full bg-white border-l border-slate-200">
@@ -297,9 +447,9 @@ const StoreWorkspace: React.FC = () => {
         </button>
       </div>
 
-      {/* Navigation Links */}
+      {/* Navigation Links (Filtered by Role & Permissions) */}
       <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="منوی اصلی نرم‌افزار">
-        {PRIMARY_NAV_ITEMS.map((item) => {
+        {visiblePrimaryItems.map((item) => {
           const Icon = item.icon;
           const isActive = activeTab === item.id;
           const showPendingBadge = item.id === 'offline_pos' && pendingOfflineCount > 0;
@@ -333,296 +483,330 @@ const StoreWorkspace: React.FC = () => {
         })}
 
         {/* Collapsible Section: مالی و حسابداری */}
-        <div className="pt-2 mt-2 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={() => setFinanceMenuOpen((open) => !open)}
-            aria-expanded={financeMenuOpen}
-            className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-              isFinanceChildActive
-                ? 'text-teal-800 bg-teal-50/60 font-semibold'
-                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            <span className="flex items-center gap-3 min-w-0">
-              <Landmark
-                className={`w-4 h-4 shrink-0 ${
-                  isFinanceChildActive ? 'text-teal-700' : 'text-slate-400'
+        {showFinanceGroup && (
+          <div className="pt-2 mt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setFinanceMenuOpen((open) => !open)}
+              aria-expanded={financeMenuOpen}
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                isFinanceChildActive
+                  ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Landmark
+                  className={`w-4 h-4 shrink-0 ${
+                    isFinanceChildActive ? 'text-teal-700' : 'text-slate-400'
+                  }`}
+                />
+                <span className="truncate">مالی و حسابداری</span>
+              </span>
+              <ChevronDown
+                className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                  financeMenuOpen ? 'rotate-180' : 'rotate-0'
                 }`}
               />
-              <span className="truncate">مالی و حسابداری</span>
-            </span>
-            <ChevronDown
-              className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
-                financeMenuOpen ? 'rotate-180' : 'rotate-0'
-              }`}
-            />
-          </button>
+            </button>
 
-          {financeMenuOpen && (
-            <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('treasury');
-                  setMobileNavOpen(false);
-                }}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                  activeTab === 'treasury'
-                    ? 'bg-teal-50 text-teal-800 font-semibold'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <ArrowLeftRight
-                  className={`w-4 h-4 shrink-0 ${
-                    activeTab === 'treasury' ? 'text-teal-700' : 'text-slate-400'
-                  }`}
-                />
-                <span className="truncate">دریافت و پرداخت</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab('journal_vouchers');
-                  setMobileNavOpen(false);
-                }}
-                className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                  activeTab === 'journal_vouchers'
-                    ? 'bg-teal-50 text-teal-800 font-semibold'
-                    : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                }`}
-              >
-                <BookOpen
-                  className={`w-4 h-4 shrink-0 ${
-                    activeTab === 'journal_vouchers' ? 'text-teal-700' : 'text-slate-400'
-                  }`}
-                />
-                <span className="truncate">اسناد حسابداری</span>
-              </button>
-
-              {/* Sub-group: اسناد دریافتنی و پرداختنی */}
-              <div className="pt-0.5">
-                <button
-                  type="button"
-                  onClick={() => setNotesMenuOpen((open) => !open)}
-                  aria-expanded={notesMenuOpen}
-                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                    activeTab === 'checks'
-                      ? 'text-teal-800 bg-teal-50/70 font-semibold'
-                      : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <FileCheck2
+            {financeMenuOpen && (
+              <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+                {canSeeTreasury && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('treasury');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      activeTab === 'treasury'
+                        ? 'bg-teal-50 text-teal-800 font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <ArrowLeftRight
                       className={`w-4 h-4 shrink-0 ${
-                        activeTab === 'checks' ? 'text-teal-700' : 'text-slate-400'
+                        activeTab === 'treasury' ? 'text-teal-700' : 'text-slate-400'
                       }`}
                     />
-                    <span className="truncate">اسناد دریافتنی و پرداختنی</span>
-                  </span>
-                  <ChevronDown
-                    className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform duration-200 ${
-                      notesMenuOpen ? 'rotate-180' : 'rotate-0'
-                    }`}
-                  />
-                </button>
+                    <span className="truncate">دریافت و پرداخت</span>
+                  </button>
+                )}
 
-                {notesMenuOpen && (
-                  <div className="mt-0.5 mr-3 pr-2.5 border-r border-slate-200 space-y-0.5">
-                    {CHECK_SUB_ITEMS.map((sub) => {
-                      const isSubActive = activeTab === 'checks' && activeCheckTab === sub.id;
-                      return (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          onClick={() => {
-                            setActiveCheckTab(sub.id);
-                            setActiveTab('checks');
-                            setMobileNavOpen(false);
-                          }}
-                          className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                            isSubActive
-                              ? 'bg-teal-50 text-teal-800 font-semibold'
-                              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                {canSeeJournal && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('journal_vouchers');
+                      setMobileNavOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      activeTab === 'journal_vouchers'
+                        ? 'bg-teal-50 text-teal-800 font-semibold'
+                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    }`}
+                  >
+                    <BookOpen
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === 'journal_vouchers' ? 'text-teal-700' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">اسناد حسابداری</span>
+                  </button>
+                )}
+
+                {canSeeChecks && (
+                  <div className="pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setNotesMenuOpen((open) => !open)}
+                      aria-expanded={notesMenuOpen}
+                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        activeTab === 'checks'
+                          ? 'text-teal-800 bg-teal-50/70 font-semibold'
+                          : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <FileCheck2
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTab === 'checks' ? 'text-teal-700' : 'text-slate-400'
                           }`}
-                        >
-                          <span className="truncate">{sub.label}</span>
-                        </button>
-                      );
-                    })}
+                        />
+                        <span className="truncate">اسناد دریافتنی و پرداختنی</span>
+                      </span>
+                      <ChevronDown
+                        className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform duration-200 ${
+                          notesMenuOpen ? 'rotate-180' : 'rotate-0'
+                        }`}
+                      />
+                    </button>
+
+                    {notesMenuOpen && (
+                      <div className="mt-0.5 mr-3 pr-2.5 border-r border-slate-200 space-y-0.5">
+                        {CHECK_SUB_ITEMS.map((sub) => {
+                          const isSubActive = activeTab === 'checks' && activeCheckTab === sub.id;
+                          return (
+                            <button
+                              key={sub.id}
+                              type="button"
+                              onClick={() => {
+                                setActiveCheckTab(sub.id);
+                                setActiveTab('checks');
+                                setMobileNavOpen(false);
+                              }}
+                              className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                isSubActive
+                                  ? 'bg-teal-50 text-teal-800 font-semibold'
+                                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                              }`}
+                            >
+                              <span className="truncate">{sub.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Section: گزارشات */}
-        <div className="pt-2 mt-2 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={() => setReportsMenuOpen((open) => !open)}
-            aria-expanded={reportsMenuOpen}
-            className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-              activeTab === 'reports'
-                ? 'text-teal-800 bg-teal-50/60 font-semibold'
-                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            <span className="flex items-center gap-3 min-w-0">
-              <BarChart3
-                className={`w-4 h-4 shrink-0 ${
-                  activeTab === 'reports' ? 'text-teal-700' : 'text-slate-400'
+        {showReportsGroup && (
+          <div className="pt-2 mt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setReportsMenuOpen((open) => !open)}
+              aria-expanded={reportsMenuOpen}
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                activeTab === 'reports'
+                  ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <BarChart3
+                  className={`w-4 h-4 shrink-0 ${
+                    activeTab === 'reports' ? 'text-teal-700' : 'text-slate-400'
+                  }`}
+                />
+                <span className="truncate">گزارشات</span>
+              </span>
+              <ChevronDown
+                className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                  reportsMenuOpen ? 'rotate-180' : 'rotate-0'
                 }`}
               />
-              <span className="truncate">گزارشات</span>
-            </span>
-            <ChevronDown
-              className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
-                reportsMenuOpen ? 'rotate-180' : 'rotate-0'
-              }`}
-            />
-          </button>
+            </button>
 
-          {reportsMenuOpen && (
-            <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
-              {REPORT_SUB_ITEMS.map((sub) => {
-                const SubIcon = sub.icon;
-                const isSubActive = activeTab === 'reports' && activeReportCategory === sub.id;
-                return (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveReportCategory(sub.id);
-                      setActiveTab('reports');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                      isSubActive
-                        ? 'bg-teal-50 text-teal-800 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <SubIcon
-                      className={`w-4 h-4 shrink-0 ${
-                        isSubActive ? 'text-teal-700' : 'text-slate-400'
+            {reportsMenuOpen && (
+              <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+                {visibleReportItems.map((sub) => {
+                  const SubIcon = sub.icon;
+                  const isSubActive = activeTab === 'reports' && activeReportCategory === sub.id;
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveReportCategory(sub.id);
+                        setActiveTab('reports');
+                        setMobileNavOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        isSubActive
+                          ? 'bg-teal-50 text-teal-800 font-semibold'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                       }`}
-                    />
-                    <span className="truncate">{sub.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                    >
+                      <SubIcon
+                        className={`w-4 h-4 shrink-0 ${
+                          isSubActive ? 'text-teal-700' : 'text-slate-400'
+                        }`}
+                      />
+                      <span className="truncate">{sub.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Section: اطلاعات اولیه */}
-        <div className="pt-2 mt-2 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={() => setMasterMenuOpen((open) => !open)}
-            aria-expanded={masterMenuOpen}
-            className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-              isMasterChildActive
-                ? 'text-teal-800 bg-teal-50/60 font-semibold'
-                : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-            }`}
-          >
-            <span className="flex items-center gap-3 min-w-0">
-              <Database
-                className={`w-4 h-4 shrink-0 ${
-                  isMasterChildActive ? 'text-teal-700' : 'text-slate-400'
+        {showMasterGroup && (
+          <div className="pt-2 mt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setMasterMenuOpen((open) => !open)}
+              aria-expanded={masterMenuOpen}
+              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                isMasterChildActive
+                  ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+            >
+              <span className="flex items-center gap-3 min-w-0">
+                <Database
+                  className={`w-4 h-4 shrink-0 ${
+                    isMasterChildActive ? 'text-teal-700' : 'text-slate-400'
+                  }`}
+                />
+                <span className="truncate">اطلاعات اولیه</span>
+              </span>
+              <ChevronDown
+                className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                  masterMenuOpen ? 'rotate-180' : 'rotate-0'
                 }`}
               />
-              <span className="truncate">اطلاعات اولیه</span>
-            </span>
-            <ChevronDown
-              className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
-                masterMenuOpen ? 'rotate-180' : 'rotate-0'
-              }`}
-            />
-          </button>
+            </button>
 
-          {masterMenuOpen && (
-            <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
-              {MASTER_DATA_ITEMS.map((sub) => {
-                const SubIcon = sub.icon;
-                const isSubActive = activeTab === sub.id;
-                return (
-                  <button
-                    key={sub.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveTab(sub.id);
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                      isSubActive
-                        ? 'bg-teal-50 text-teal-800 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <SubIcon
-                      className={`w-4 h-4 shrink-0 ${
-                        isSubActive ? 'text-teal-700' : 'text-slate-400'
+            {masterMenuOpen && (
+              <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+                {visibleMasterItems.map((sub) => {
+                  const SubIcon = sub.icon;
+                  const isSubActive = activeTab === sub.id;
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab(sub.id);
+                        setMobileNavOpen(false);
+                      }}
+                      className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                        isSubActive
+                          ? 'bg-teal-50 text-teal-800 font-semibold'
+                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                       }`}
-                    />
-                    <span className="truncate">{sub.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                    >
+                      <SubIcon
+                        className={`w-4 h-4 shrink-0 ${
+                          isSubActive ? 'text-teal-700' : 'text-slate-400'
+                        }`}
+                      />
+                      <span className="truncate">{sub.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </nav>
 
-      {/* Store Info & Data Backup Controls */}
-      <div className="p-4 border-t border-slate-200 space-y-3 shrink-0">
+      {/* User Info, Role Preview, Backup Hub & Logout */}
+      <div className="p-3.5 border-t border-slate-200 space-y-2.5 shrink-0">
         <PWAInstallButton variant="sidebar" />
-        <div className="text-xs">
-          <div className="font-semibold text-slate-800 truncate">{state.settings.storeName}</div>
-          <div className="text-slate-500 mt-0.5 tabular-nums">
-            امروز: {formatJalaliDate(todayISODate())}
+
+        {/* Active User Summary */}
+        <div className="text-xs bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 space-y-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <div className="font-bold text-slate-900 truncate">{effectiveUser.fullName}</div>
+              <div className="text-[11px] text-slate-500 mt-0.5 truncate">
+                {effectiveRoleLabel} · {formatJalaliDate(todayISODate())}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="p-1 text-slate-400 hover:text-red-600 hover:bg-white rounded transition-colors shrink-0"
+              title="خروج از حساب کاربری"
+              aria-label="خروج از حساب کاربری"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
           </div>
+
+          {realIsAdmin && state.users.filter((u) => u.isActive).length > 1 && (
+            <select
+              value={previewUserId ?? ''}
+              onChange={(e) => setPreviewUserId(e.target.value || null)}
+              className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-md text-slate-700"
+              aria-label="پیش‌نمایش دسترسی کاربر"
+              title="مشاهده پیشخوان و منوها با سطح دسترسی کاربر دیگر"
+            >
+              <option value="">نمای مدیر (حساب خودم)</option>
+              {state.users
+                .filter((u) => u.isActive && u.id !== signedInUser.id)
+                .map((u) => (
+                  <option key={u.id} value={u.id}>
+                    پیش‌نمایش: {u.fullName}
+                  </option>
+                ))}
+            </select>
+          )}
         </div>
 
-        <div className="flex items-center gap-1.5 pt-2 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={exportBackup}
-            className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap"
-            title="خروجی فایل پشتیبان JSON"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>پشتیبان</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap"
-            title="بازیابی اطلاعات از فایل پشتیبان"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>بازیابی</span>
-          </button>
-          <button
-            type="button"
-            onClick={resetSampleData}
-            className="p-1.5 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-md transition-colors shrink-0"
-            title="بازنشانی به داده‌های نمونه"
-            aria-label="بازنشانی به داده‌های نمونه"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-          </button>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="application/json"
-            onChange={handleImportFile}
-            className="hidden"
-          />
+        {/* Backup & Reset Controls */}
+        <div className="flex items-center gap-1.5">
+          {canManageBackups && (
+            <button
+              type="button"
+              onClick={() => setBackupModalOpen(true)}
+              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap"
+              title="پشتیبان‌گیری روی سیستم، فلش، گوگل درایو و دراپ‌باکس"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              <span>پشتیبان‌گیری ابری و محلی</span>
+            </button>
+          )}
+          {effectiveIsAdmin && (
+            <button
+              type="button"
+              onClick={resetSampleData}
+              className="p-2 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
+              title="بازنشانی به داده‌های نمونه"
+              aria-label="بازنشانی به داده‌های نمونه"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -692,7 +876,7 @@ const StoreWorkspace: React.FC = () => {
             </div>
           </div>
 
-          {actionLabel && (
+          {actionLabel && canRunPrimaryAction && (
             <button
               type="button"
               onClick={handlePrimaryHeaderAction}
@@ -713,9 +897,14 @@ const StoreWorkspace: React.FC = () => {
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {activeTab === 'dashboard' && (
             <DashboardView
+              currentUser={effectiveUser}
+              roleLabel={effectiveRoleLabel}
+              isAdmin={effectiveIsAdmin}
+              permissions={effectivePermissions}
               onNavigate={setActiveTab}
               onRestockProduct={handleRestockProduct}
               onQuickTransaction={handleQuickTransaction}
+              onOpenBackup={canManageBackups ? () => setBackupModalOpen(true) : undefined}
             />
           )}
 
@@ -764,6 +953,7 @@ const StoreWorkspace: React.FC = () => {
             <ReportsView
               activeCategory={activeReportCategory}
               onCategoryChange={setActiveReportCategory}
+              allowedCategories={allowedReportCategories}
             />
           )}
 
@@ -779,7 +969,9 @@ const StoreWorkspace: React.FC = () => {
             <MasterDataOverviewView onNavigate={setActiveTab} />
           )}
 
-          {activeTab === 'settings' && <SettingsView />}
+          {activeTab === 'settings' && (
+            <SettingsView key={settingsInitialTab} initialTab={settingsInitialTab} />
+          )}
 
           {activeTab === 'accounting_coding' && (
             <AccountingCodingView
@@ -855,6 +1047,21 @@ const StoreWorkspace: React.FC = () => {
             window.history.replaceState(null, '', window.location.pathname + window.location.search);
           }
         }}
+      />
+
+      {/* 4-Destination Backup Modal */}
+      <BackupModal
+        open={backupModalOpen}
+        onClose={() => setBackupModalOpen(false)}
+        onOpenSettings={
+          canAccessTab('settings', effectivePermissions)
+            ? () => {
+                setBackupModalOpen(false);
+                setSettingsInitialTab('backup');
+                setActiveTab('settings');
+              }
+            : undefined
+        }
       />
     </div>
   );

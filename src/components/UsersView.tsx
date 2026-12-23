@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Banknote,
   CreditCard,
+  KeyRound,
   Landmark,
   Pencil,
   Plus,
@@ -31,6 +32,11 @@ import {
   PERMISSION_MODULES,
   TOTAL_PERMISSION_COUNT,
 } from '../utils/permissions';
+import {
+  clearUserPassword,
+  hasUserPassword,
+  setUserPassword,
+} from '../utils/authSession';
 import { Modal } from './Modal';
 
 type ActiveSubTab = 'users' | 'groups' | 'accounts';
@@ -83,6 +89,8 @@ export const UsersView: React.FC<UsersViewProps> = ({
   const [uDefaultC2c, setUDefaultC2c] = useState('');
   const [uPermMode, setUPermMode] = useState<UserPermissionMode>('group');
   const [uCustomPerms, setUCustomPerms] = useState<PermissionMap>(() => buildAllPermissions(false));
+  const [uPasswordInput, setUPasswordInput] = useState('');
+  const [uHasExistingPassword, setUHasExistingPassword] = useState(false);
   const [userError, setUserError] = useState('');
 
   // --- Groups tab state ---
@@ -166,6 +174,8 @@ export const UsersView: React.FC<UsersViewProps> = ({
     setUDefaultC2c(defC2c?.id ?? '');
     setUPermMode('group');
     setUCustomPerms(defaultGrp ? { ...defaultGrp.permissions } : buildAllPermissions(false));
+    setUPasswordInput('');
+    setUHasExistingPassword(false);
     setUserError('');
     setUserModalOpen(true);
   };
@@ -195,6 +205,8 @@ export const UsersView: React.FC<UsersViewProps> = ({
           ? { ...grp.permissions }
           : buildAllPermissions(false)
     );
+    setUPasswordInput('');
+    setUHasExistingPassword(hasUserPassword(u.id));
     setUserError('');
     setUserModalOpen(true);
   };
@@ -247,7 +259,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
     }
   };
 
-  const handleUserSubmit = (e: React.FormEvent) => {
+  const handleUserSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setUserError('');
     if (!uFullName.trim() || !uUsername.trim()) {
@@ -257,6 +269,12 @@ export const UsersView: React.FC<UsersViewProps> = ({
     }
     if (!uGroupId) {
       setUserError('لطفاً یک گروه کاربری انتخاب کنید.');
+      setUserModalTab('info');
+      return;
+    }
+    const cleanPassword = uPasswordInput.trim();
+    if (cleanPassword.length > 0 && cleanPassword.length < 6) {
+      setUserError('رمز عبور باید حداقل ۶ کاراکتر باشد (یا برای تنظیم در اولین ورود خالی بگذارید).');
       setUserModalTab('info');
       return;
     }
@@ -286,6 +304,14 @@ export const UsersView: React.FC<UsersViewProps> = ({
       setUserError(res.error ?? 'خطا در ذخیره اطلاعات کاربر.');
       return;
     }
+
+    const createdUser = (res as { user?: AppUser }).user;
+    const targetId = editingUser?.id ?? createdUser?.id ?? null;
+    if (targetId && cleanPassword.length >= 6) {
+      await setUserPassword(targetId, cleanPassword);
+    }
+
+    setUPasswordInput('');
     setUserModalOpen(false);
   };
 
@@ -1134,6 +1160,52 @@ export const UsersView: React.FC<UsersViewProps> = ({
                   placeholder="مثلاً: صندوقدار شیفت عصر طبقه همکف..."
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
                 />
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                    <KeyRound className="w-3.5 h-3.5 text-teal-700" />
+                    <span>
+                      {editingUser
+                        ? 'تغییر یا بازنشانی رمز عبور کاربر'
+                        : 'رمز عبور اولیه کاربر (اختیاری)'}
+                    </span>
+                  </label>
+                  {editingUser && uHasExistingPassword && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearUserPassword(editingUser.id);
+                        setUHasExistingPassword(false);
+                        setUPasswordInput('');
+                      }}
+                      className="text-xs font-medium text-red-700 hover:text-red-800 hover:underline"
+                    >
+                      بازنشانی رمز (اجبار به تعریف در ورود بعدی)
+                    </button>
+                  )}
+                </div>
+                <input
+                  type="password"
+                  dir="ltr"
+                  autoComplete="new-password"
+                  value={uPasswordInput}
+                  onChange={(e) => setUPasswordInput(e.target.value)}
+                  placeholder={
+                    editingUser && uHasExistingPassword
+                      ? 'برای تغییر رمز، رمز جدید (حداقل ۶ کاراکتر) را وارد کنید'
+                      : 'حداقل ۶ کاراکتر — یا خالی بگذارید تا کاربر در اولین ورود تعیین کند'
+                  }
+                  className="w-full px-3 py-2 text-sm text-left border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                />
+                <p className="text-[11px] text-slate-500">
+                  {editingUser
+                    ? uHasExistingPassword
+                      ? 'رمز عبور برای این حساب ثبت شده است. تنها به‌صورت هش نمک‌دار نگهداری می‌شود.'
+                      : 'در حال حاضر رمز عبوری ثبت نشده؛ کاربر در اولین ورود رمز خود را تعیین می‌کند.'
+                    : 'اگر این کادر خالی بماند، کاربر در اولین ورود به سامانه رمز عبور اختصاصی خود را ثبت خواهد کرد.'}
+                </p>
               </div>
             </div>
           )}
