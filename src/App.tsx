@@ -7,6 +7,8 @@ import {
   BrainCircuit,
   Briefcase,
   ChevronDown,
+  Cloud,
+  CloudOff,
   CloudUpload,
   Database,
   FileCheck2,
@@ -14,6 +16,7 @@ import {
   Gauge,
   Landmark,
   Layers,
+  Loader2,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -31,6 +34,7 @@ import {
   UserCheck,
   Users,
   Warehouse as WarehouseIcon,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
@@ -71,6 +75,7 @@ import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
 import { ReportsView } from './components/ReportsView';
 import { LoginView } from './components/LoginView';
 import { BackupModal } from './components/BackupModal';
+import { ServerSyncModal } from './components/ServerSyncModal';
 import { CashierControlView } from './components/CashierControlView';
 import { SystemControlRoomView } from './components/SystemControlRoomView';
 
@@ -154,12 +159,13 @@ const PAGE_TITLES: Record<ViewTab, string> = {
 };
 
 const StoreWorkspace: React.FC = () => {
-  const { state, toasts, dismissToast, resetSampleData } = useStore();
+  const { state, toasts, dismissToast, resetSampleData, cloudSync } = useStore();
   const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
     loadActiveSession()
   );
   const [previewUserId, setPreviewUserId] = useState<string | null>(null);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
+  const [serverSyncModalOpen, setServerSyncModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('sales');
 
   const [activeTab, setActiveTab] = useState<ViewTab>('dashboard');
@@ -919,21 +925,72 @@ const StoreWorkspace: React.FC = () => {
             </div>
           </div>
 
-          {actionLabel && canRunPrimaryAction && (
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={handlePrimaryHeaderAction}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              onClick={() => setServerSyncModalOpen(true)}
+              className={`inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                cloudSync.mode === 'offline' || cloudSync.mode === 'pending'
+                  ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
+                  : cloudSync.mode === 'error'
+                    ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
+                    : cloudSync.mode === 'synced'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                      : cloudSync.mode === 'syncing' || cloudSync.mode === 'connecting'
+                        ? 'bg-teal-50 text-teal-800 border-teal-200'
+                        : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+              title="وضعیت اتصال به دیتابیس سرور و صف همگام‌سازی آفلاین"
             >
-              <Plus className="w-4 h-4" />
-              <span>{actionLabel}</span>
+              {cloudSync.mode === 'offline' ? (
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              ) : cloudSync.mode === 'syncing' || cloudSync.mode === 'connecting' ? (
+                <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
+              ) : cloudSync.mode === 'unlinked' ? (
+                <CloudOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="hidden sm:inline tabular-nums">
+                {cloudSync.mode === 'offline'
+                  ? cloudSync.pendingCount > 0
+                    ? `آفلاین (${toPersianDigits(cloudSync.pendingCount)})`
+                    : 'آفلاین'
+                  : cloudSync.mode === 'syncing'
+                    ? 'در حال همگام‌سازی'
+                    : cloudSync.mode === 'pending'
+                      ? `${toPersianDigits(cloudSync.pendingCount)} در صف`
+                      : cloudSync.mode === 'error'
+                        ? 'خطای سرور'
+                        : cloudSync.mode === 'synced'
+                          ? 'همگام با سرور'
+                          : 'اتصال سرور'}
+              </span>
+              {cloudSync.pendingCount > 0 && (
+                <span className="sm:hidden tabular-nums">
+                  {toPersianDigits(cloudSync.pendingCount)}
+                </span>
+              )}
             </button>
-          )}
+
+            {actionLabel && canRunPrimaryAction && (
+              <button
+                type="button"
+                onClick={handlePrimaryHeaderAction}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs sm:text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{actionLabel}</span>
+              </button>
+            )}
+          </div>
         </header>
 
         <OfflineIndicator
           pendingCount={pendingOfflineCount}
+          serverPendingCount={cloudSync.pendingCount}
           onOpenOfflineView={() => setActiveTab('offline_pos')}
+          onOpenServerSync={() => setServerSyncModalOpen(true)}
         />
 
         {/* Active Module Viewport */}
@@ -1060,6 +1117,7 @@ const StoreWorkspace: React.FC = () => {
             <SystemControlRoomView
               onNavigate={setActiveTab}
               onOpenBackup={() => setBackupModalOpen(true)}
+              onOpenServerSync={() => setServerSyncModalOpen(true)}
             />
           )}
         </main>
@@ -1120,6 +1178,12 @@ const StoreWorkspace: React.FC = () => {
               }
             : undefined
         }
+      />
+
+      {/* Server Database Live Sync & Offline Outbox Modal */}
+      <ServerSyncModal
+        open={serverSyncModalOpen}
+        onClose={() => setServerSyncModalOpen(false)}
       />
     </div>
   );

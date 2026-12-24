@@ -1,0 +1,252 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny everything not explicitly permitted below
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ==================== GLOBAL PRIMITIVES ====================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'mehdi.darvishpour@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isWorkspaceMember(workspaceId) {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid))
+      );
+    }
+
+    function canWriteWorkspace(workspaceId) {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/workspaces/$(workspaceId)/members/$(request.auth.uid)).data.role in ['owner', 'editor']
+      );
+    }
+
+    function isAllowedCollection(collectionName) {
+      return collectionName in [
+        'settings',
+        'accounts',
+        'branches',
+        'warehouses',
+        'warehouseTransfers',
+        'checks',
+        'financialAccounts',
+        'userGroups',
+        'users',
+        'journalVouchers',
+        'contacts',
+        'products',
+        'invoices',
+        'transactions',
+        'stockMovements',
+        'cashierShifts'
+      ];
+    }
+
+    // ==================== VALIDATION BLUEPRINTS ====================
+    function isValidAdminMarker(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        data.uid is string && data.uid == userId && isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidWorkspaceMeta(data, workspaceId) {
+      return data.keys().hasAll(['workspaceId', 'name', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['workspaceId', 'name', 'ownerId', 'createdAt', 'updatedAt']) &&
+        data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 160 &&
+        data.ownerId is string && isValidId(data.ownerId) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceMember(data, memberUid) {
+      return data.keys().hasAll(['uid', 'role', 'displayName', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'role', 'displayName', 'grantedBy', 'createdAt']) &&
+        data.uid is string && data.uid == memberUid && isValidId(data.uid) &&
+        data.role in ['owner', 'editor', 'viewer'] &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.grantedBy is string && isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSyncedRecord(data, workspaceId, collectionName, recordId) {
+      return data.keys().hasAll([
+          'id',
+          'workspaceId',
+          'collectionName',
+          'payload',
+          'clientRev',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'workspaceId',
+          'collectionName',
+          'payload',
+          'clientRev',
+          'updatedByUid',
+          'updatedByName',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.id is string && data.id == recordId && isValidId(data.id) &&
+        data.workspaceId is string && data.workspaceId == workspaceId && isValidId(data.workspaceId) &&
+        data.collectionName is string && data.collectionName == collectionName &&
+        data.payload is map && data.payload.size() <= 120 &&
+        data.clientRev is int && data.clientRev >= 1 &&
+        data.updatedByUid is string && isValidId(data.updatedByUid) &&
+        data.updatedByName is string && data.updatedByName.size() >= 1 && data.updatedByName.size() <= 120 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ==================== STARTUP CONNECTION PROBE ====================
+    match /test/{probeId} {
+      allow get: if isValidId(probeId);
+      allow list, write: if false;
+    }
+
+    // ==================== ADMIN MARKERS ====================
+    match /admins/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (request.auth.uid == userId || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() && isValidId(userId) &&
+        isValidAdminMarker(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isValidId(userId) && isBootstrappedAdmin();
+    }
+
+    // ==================== WORKSPACES ====================
+    match /workspaces/{workspaceId} {
+      allow get: if isVerifiedUser() && isValidId(workspaceId) && isWorkspaceMember(workspaceId);
+      allow list: if isVerifiedUser() && isAdmin();
+      allow create: if isVerifiedUser() && isValidId(workspaceId) &&
+        isValidWorkspaceMeta(incoming(), workspaceId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+      allow update: if isVerifiedUser() && isValidId(workspaceId) &&
+        isValidWorkspaceMeta(incoming(), workspaceId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().workspaceId == existing().workspaceId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'updatedAt']) &&
+        isAdmin();
+      allow delete: if isValidId(workspaceId) && isBootstrappedAdmin();
+
+      // Workspace authorized terminals / members
+      match /members/{memberUid} {
+        allow get: if isVerifiedUser() && isValidId(workspaceId) && isValidId(memberUid) &&
+          (request.auth.uid == memberUid || isAdmin());
+        allow list: if isVerifiedUser() && isAdmin();
+        allow create: if isVerifiedUser() && isValidId(workspaceId) && isValidId(memberUid) &&
+          isValidWorkspaceMember(incoming(), memberUid) &&
+          incoming().grantedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          isAdmin() &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId));
+        allow update: if isVerifiedUser() && isValidId(workspaceId) && isValidId(memberUid) &&
+          isValidWorkspaceMember(incoming(), memberUid) &&
+          incoming().uid == existing().uid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().grantedBy == request.auth.uid &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'displayName', 'grantedBy']) &&
+          isAdmin();
+        allow delete: if isValidId(workspaceId) && isValidId(memberUid) && isAdmin();
+      }
+
+      // Normalized multi-user accounting collections
+      match /{collectionName}/{recordId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isAllowedCollection(collectionName) &&
+          isValidId(recordId) &&
+          isWorkspaceMember(workspaceId);
+
+        allow list: if isVerifiedUser() &&
+          isAllowedCollection(collectionName) &&
+          resource.data.workspaceId == workspaceId &&
+          isWorkspaceMember(workspaceId);
+
+        allow create: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isAllowedCollection(collectionName) &&
+          isValidId(recordId) &&
+          isValidSyncedRecord(incoming(), workspaceId, collectionName, recordId) &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          canWriteWorkspace(workspaceId) &&
+          exists(/databases/$(database)/documents/workspaces/$(workspaceId));
+
+        allow update: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isAllowedCollection(collectionName) &&
+          isValidId(recordId) &&
+          isValidSyncedRecord(incoming(), workspaceId, collectionName, recordId) &&
+          incoming().id == existing().id &&
+          incoming().workspaceId == existing().workspaceId &&
+          incoming().collectionName == existing().collectionName &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedByUid == request.auth.uid &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'payload',
+            'clientRev',
+            'updatedByUid',
+            'updatedByName',
+            'updatedAt'
+          ]) &&
+          canWriteWorkspace(workspaceId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(workspaceId) &&
+          isAllowedCollection(collectionName) &&
+          isValidId(recordId) &&
+          canWriteWorkspace(workspaceId);
+      }
+    }
+  }
+}

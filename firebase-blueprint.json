@@ -1,0 +1,259 @@
+{
+  "entities": {
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted marker document granting administrator privileges for a verified Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the administrator."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254,
+          "description": "Verified email address of the administrator."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "Shared accounting workspace metadata owned by the bootstrapped administrator.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["workspaceId", "name", "ownerId", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Authorized terminal or operator account allowed to synchronize with a workspace.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["owner", "editor", "viewer"]
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "grantedBy": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "role", "displayName", "grantedBy", "createdAt"]
+    },
+    "SyncedRecord": {
+      "title": "SyncedRecord",
+      "description": "A single normalized accounting record synchronized across concurrent multi-user terminals with offline-first outbox queuing.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "collectionName": {
+          "type": "string",
+          "enum": [
+            "settings",
+            "accounts",
+            "branches",
+            "warehouses",
+            "warehouseTransfers",
+            "checks",
+            "financialAccounts",
+            "userGroups",
+            "users",
+            "journalVouchers",
+            "contacts",
+            "products",
+            "invoices",
+            "transactions",
+            "stockMovements",
+            "cashierShifts"
+          ]
+        },
+        "payload": {
+          "type": "object",
+          "description": "Native Firestore map representing the entity fields."
+        },
+        "clientRev": {
+          "type": "integer",
+          "description": "Monotonic client revision number for conflict tracking."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "collectionName",
+        "payload",
+        "clientRev",
+        "updatedByUid",
+        "updatedByName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ConnectionProbe": {
+      "title": "ConnectionProbe",
+      "description": "Read-only probe document path used by startup testConnection().",
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "maxLength": 32
+        }
+      }
+    }
+  },
+  "firestore": {
+    "/test/{probeId}": {
+      "schema": { "$ref": "#/entities/ConnectionProbe" },
+      "description": "Startup Firestore connectivity probe."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Trusted administrator UIDs."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMeta" },
+      "description": "Root accounting workspace metadata."
+    },
+    "/workspaces/{workspaceId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Authorized device/operator memberships for a workspace."
+    },
+    "/workspaces/{workspaceId}/settings/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Store settings synchronized across terminals."
+    },
+    "/workspaces/{workspaceId}/accounts/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Chart of accounts nodes."
+    },
+    "/workspaces/{workspaceId}/branches/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Store branches."
+    },
+    "/workspaces/{workspaceId}/warehouses/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Warehouses and nested control locations."
+    },
+    "/workspaces/{workspaceId}/warehouseTransfers/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Inter-warehouse and loss/return transfer documents."
+    },
+    "/workspaces/{workspaceId}/checks/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Received and paid checks."
+    },
+    "/workspaces/{workspaceId}/financialAccounts/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Cash registers and bank accounts."
+    },
+    "/workspaces/{workspaceId}/userGroups/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "RBAC user permission groups."
+    },
+    "/workspaces/{workspaceId}/users/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Workspace operator accounts metadata."
+    },
+    "/workspaces/{workspaceId}/journalVouchers/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Double-entry accounting vouchers."
+    },
+    "/workspaces/{workspaceId}/contacts/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Customers and suppliers."
+    },
+    "/workspaces/{workspaceId}/products/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Products, pricing, and inventory stocks."
+    },
+    "/workspaces/{workspaceId}/invoices/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Sales and purchase invoices."
+    },
+    "/workspaces/{workspaceId}/transactions/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Treasury receipt and payment transactions."
+    },
+    "/workspaces/{workspaceId}/stockMovements/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Inventory kardex stock movements."
+    },
+    "/workspaces/{workspaceId}/cashierShifts/{recordId}": {
+      "schema": { "$ref": "#/entities/SyncedRecord" },
+      "description": "Cashier shift logs and handover audits."
+    }
+  }
+}

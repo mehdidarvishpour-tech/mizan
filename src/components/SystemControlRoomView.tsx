@@ -5,6 +5,8 @@ import {
   ArrowLeft,
   CheckCircle2,
   ChevronDown,
+  Cloud,
+  CloudOff,
   Cpu,
   Database,
   Download,
@@ -12,6 +14,7 @@ import {
   HardDrive,
   Info,
   RefreshCw,
+  Server,
   ShieldAlert,
   ShieldCheck,
   TerminalSquare,
@@ -41,6 +44,7 @@ import { Modal } from './Modal';
 interface SystemControlRoomViewProps {
   onNavigate: (tab: ViewTab) => void;
   onOpenBackup: () => void;
+  onOpenServerSync?: () => void;
 }
 
 type ControlTab = 'overview' | 'storage' | 'integrity' | 'logs';
@@ -160,8 +164,9 @@ function formatDateTimeFa(iso: string | null): string {
 export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
   onNavigate,
   onOpenBackup,
+  onOpenServerSync,
 }) => {
-  const { state, syncMissingJournalVouchers, notify } = useStore();
+  const { state, syncMissingJournalVouchers, notify, cloudSync, flushCloudOutboxNow } = useStore();
   const [activeTab, setActiveTab] = useState<ControlTab>('overview');
   const [severityFilter, setSeverityFilter] = useState<'all' | DiagnosticSeverity>('all');
   const [scanTick, setScanTick] = useState(0);
@@ -629,6 +634,72 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
               </div>
             </div>
 
+            {(cloudSync.mode === 'offline' ||
+              cloudSync.mode === 'error' ||
+              cloudSync.pendingCount > 0 ||
+              cloudSync.mode === 'unlinked') && (
+              <div
+                className={`rounded-xl border p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs ${
+                  cloudSync.mode === 'error'
+                    ? 'bg-rose-50 border-rose-200 text-rose-900'
+                    : cloudSync.mode === 'offline' || cloudSync.pendingCount > 0
+                      ? 'bg-amber-50 border-amber-200 text-amber-950'
+                      : 'bg-slate-50 border-slate-200 text-slate-800'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  {cloudSync.mode === 'offline' ? (
+                    <WifiOff className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                  ) : cloudSync.mode === 'error' ? (
+                    <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-rose-700" />
+                  ) : cloudSync.mode === 'unlinked' ? (
+                    <CloudOff className="w-4 h-4 shrink-0 mt-0.5 text-slate-500" />
+                  ) : (
+                    <Cloud className="w-4 h-4 shrink-0 mt-0.5 text-amber-700" />
+                  )}
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-bold">
+                      {cloudSync.mode === 'offline'
+                        ? 'شبکه قطع است — ثبت آفلاین و صف انتظار فعال است'
+                        : cloudSync.mode === 'error'
+                          ? 'اختلال در همگام‌سازی با دیتابیس سرور'
+                          : cloudSync.mode === 'unlinked'
+                            ? 'دستگاه به دیتابیس مشترک سرور متصل نشده است'
+                            : `${toPersianDigits(cloudSync.pendingCount)} تغییر در صف انتظار ارسال به سرور`}
+                    </div>
+                    <div className="opacity-90 leading-relaxed">
+                      {cloudSync.lastError ||
+                        (cloudSync.pendingCount > 0
+                          ? 'اطلاعات بدون توقف ذخیره شده‌اند و پس از برقراری ارتباط خودکار ارسال می‌شوند.'
+                          : 'برای اشتراک‌گذاری هم‌زمان داده‌ها بین چند کاربر، وضعیت اتصال سرور را بررسی کنید.')}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {cloudSync.firebaseUser && cloudSync.isOnline && cloudSync.pendingCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void flushCloudOutboxNow()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold bg-white hover:bg-slate-50 text-slate-800 border border-slate-300 rounded-lg whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>ارسال اکنون</span>
+                    </button>
+                  )}
+                  {onOpenServerSync && (
+                    <button
+                      type="button"
+                      onClick={onOpenServerSync}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold bg-teal-700 hover:bg-teal-800 text-white rounded-lg whitespace-nowrap"
+                    >
+                      <Server className="w-3.5 h-3.5" />
+                      <span>مدیریت سرور و صف</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {filteredIssues.length === 0 ? (
               <div className="py-12 text-center text-sm text-slate-500">
                 موردی در این سطح اولویت یافت نشد.
@@ -693,6 +764,99 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
         {/* TAB 2: STORAGE & PERFORMANCE */}
         {activeTab === 'storage' && (
           <div className="p-4 sm:p-5 space-y-5">
+            {/* Server Sync & Offline Outbox Status Card */}
+            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/50 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <Server className="w-4 h-4 text-teal-700 shrink-0" />
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-bold text-slate-900">
+                      وضعیت دیتابیس سرور و همگام‌سازی چندکاربره
+                    </h3>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      صف آفلاین پایدار برای جلوگیری از توقف عملیات در زمان قطعی شبکه
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {cloudSync.firebaseUser && cloudSync.isOnline && cloudSync.pendingCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void flushCloudOutboxNow()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>ارسال صف</span>
+                    </button>
+                  )}
+                  {onOpenServerSync && (
+                    <button
+                      type="button"
+                      onClick={onOpenServerSync}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg"
+                    >
+                      <span>تنظیمات و جزئیات همگام‌سازی</span>
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                <div className="bg-white border border-slate-200 rounded-lg p-3">
+                  <div className="text-slate-500">وضعیت اتصال</div>
+                  <div
+                    className={`mt-1 font-bold ${
+                      cloudSync.mode === 'synced'
+                        ? 'text-emerald-700'
+                        : cloudSync.mode === 'error'
+                          ? 'text-rose-700'
+                          : cloudSync.mode === 'offline' || cloudSync.mode === 'pending'
+                            ? 'text-amber-800'
+                            : 'text-slate-800'
+                    }`}
+                  >
+                    {cloudSync.mode === 'synced'
+                      ? 'متصل و همگام'
+                      : cloudSync.mode === 'syncing'
+                        ? 'در حال ارسال'
+                        : cloudSync.mode === 'pending'
+                          ? 'دارای صف ارسال'
+                          : cloudSync.mode === 'offline'
+                            ? 'آفلاین (ذخیره محلی)'
+                            : cloudSync.mode === 'error'
+                              ? 'خطا در اتصال'
+                              : 'اتصال انجام نشده'}
+                  </div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-lg p-3">
+                  <div className="text-slate-500">تغییرات منتظر ارسال</div>
+                  <div className="mt-1 font-bold text-slate-900 tabular-nums">
+                    {toPersianDigits(cloudSync.pendingCount)} مورد
+                  </div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-lg p-3">
+                  <div className="text-slate-500">کانال‌های فعال زنده</div>
+                  <div className="mt-1 font-bold text-slate-900 tabular-nums">
+                    {toPersianDigits(cloudSync.activeListeners)} بخش
+                  </div>
+                </div>
+                <div className="bg-white border border-slate-200 rounded-lg p-3">
+                  <div className="text-slate-500">آخرین همگام‌سازی موفق</div>
+                  <div className="mt-1 font-bold text-slate-900 tabular-nums text-[11px]">
+                    {formatDateTimeFa(cloudSync.lastSyncAt)}
+                  </div>
+                </div>
+              </div>
+
+              {cloudSync.lastError && (
+                <div className="text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+                  <strong>خطای اخیر سرور: </strong>
+                  {cloudSync.lastError}
+                </div>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
               {/* Storage Breakdown */}
               <div className="lg:col-span-2 border border-slate-200 rounded-xl p-4 space-y-4">

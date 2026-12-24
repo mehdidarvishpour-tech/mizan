@@ -37,6 +37,7 @@ import {
   sanitizeDriveFolderName,
   sanitizeDropboxFolderPath,
 } from '../utils/backupDestinations';
+import { SqlSetupPanel } from './SqlSetupPanel';
 
 export type SettingsTab =
   | 'sales'
@@ -49,6 +50,7 @@ export type SettingsTab =
   | 'messengers'
   | 'sms'
   | 'backup'
+  | 'sql_database'
   | 'general';
 
 const TABS: { id: SettingsTab; label: string }[] = [
@@ -62,6 +64,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'messengers', label: 'ارسال لینک و پیام‌رسان‌ها' },
   { id: 'sms', label: 'تنظیمات پیامک' },
   { id: 'backup', label: 'پشتیبان‌گیری و فضای ابری' },
+  { id: 'sql_database', label: 'دیتابیس SQL (نصب خودکار)' },
   { id: 'general', label: 'تنظیمات کلی' },
 ];
 
@@ -2000,7 +2003,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
           </div>
         )}
 
-        {/* 10. تنظیمات کلی */}
+        {/* 10. راه‌اندازی خودکار دیتابیس SQL */}
+        {activeTab === 'sql_database' && (
+          <div className="p-6">
+            <SqlSetupPanel />
+          </div>
+        )}
+
+        {/* 11. تنظیمات کلی */}
         {activeTab === 'general' && (
           <div>
             <div className="px-6 py-4 border-b border-slate-200">
@@ -2116,18 +2126,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
         )}
 
         {/* Shared Save Footer */}
-        <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
-          <span className="text-xs text-slate-500">
-            تغییرات با زدن دکمه ذخیره در حافظه نرم‌افزار ثبت می‌شوند.
-          </span>
-          <button
-            type="submit"
-            className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-          >
-            <Save className="w-4 h-4" />
-            <span>ذخیره تنظیمات</span>
-          </button>
-        </div>
+        {activeTab !== 'sql_database' && (
+          <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
+            <span className="text-xs text-slate-500">
+              تغییرات با زدن دکمه ذخیره در حافظه نرم‌افزار ثبت می‌شوند.
+            </span>
+            <button
+              type="submit"
+              className="inline-flex items-center gap-2 px-5 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+            >
+              <Save className="w-4 h-4" />
+              <span>ذخیره تنظیمات</span>
+            </button>
+          </div>
+        )}
       </form>
     </div>
   );

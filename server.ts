@@ -16,6 +16,16 @@ import {
   renderOAuthCallbackHtml,
   saveSessionEntry,
 } from './server/oauthHelpers.ts';
+import {
+  SQL_SESSION_COOKIE_NAME,
+  type SqlConnectionParams,
+  disconnectSqlSession,
+  getSqlSessionStatus,
+  provisionSqlDatabase,
+  pullSnapshotFromSql,
+  syncChangesToSql,
+} from './server/sqlManager.ts';
+import type { SqlBatchChange } from './shared/sqlSchema.ts';
 
 const DROPBOX_AUTHORIZE_URL = 'https://www.dropbox.com/oauth2/authorize';
 const DROPBOX_TOKEN_URL = 'https://api.dropboxapi.com/oauth2/token';
@@ -291,6 +301,127 @@ app.post('/api/dropbox/disconnect', (req, res) => {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   deleteSessionEntry(sid);
   res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+  res.json({ ok: true });
+});
+
+// ==================== SQL Server / PostgreSQL / MySQL Auto-Provision & Sync ====================
+
+const SQL_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  partitioned: true,
+  path: '/',
+};
+
+function isAllowedSqlOrigin(req: express.Request): boolean {
+  const origin = req.headers.origin;
+  if (!origin) return false;
+  if (isAllowedRequestOrigin(origin)) return true;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const reqHost = String(req.headers.host || '').trim().toLowerCase();
+    return Boolean(
+      (forwardedHost && originHost === forwardedHost) ||
+        (reqHost && originHost === reqHost)
+    );
+  } catch {
+    return false;
+  }
+}
+
+app.get('/api/sql/status', (req, res) => {
+  const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  res.json(getSqlSessionStatus(sid));
+});
+
+app.post('/api/sql/provision', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({
+      ok: false,
+      steps: [],
+      diagnosis: {
+        code: 'CSRF_ORIGIN',
+        title: 'درخواست غیرمجاز',
+        step: 'validate',
+        cause: 'مبدأ درخواست (Origin) با آدرس برنامه مطابقت ندارد.',
+        solutions: ['صفحه برنامه را بازآوری کرده و دوباره تلاش کنید.'],
+      },
+    });
+    return;
+  }
+
+  const body = req.body as {
+    connection?: SqlConnectionParams;
+    snapshot?: Partial<Record<string, unknown>>;
+  };
+  if (!body?.connection || typeof body.connection !== 'object') {
+    res.status(400).json({
+      ok: false,
+      steps: [],
+      diagnosis: {
+        code: 'BAD_PAYLOAD',
+        title: 'اطلاعات اتصال ناقص ارسال شده است',
+        step: 'validate',
+        cause: 'بدنه درخواست فاقد نام سرور و تنظیمات اتصال SQL است.',
+        solutions: ['نام سرور SQL را وارد کرده و مجدداً روی دکمه راه‌اندازی کلیک کنید.'],
+      },
+    });
+    return;
+  }
+
+  const existingSid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  const { response, sessionId } = await provisionSqlDatabase(
+    body.connection,
+    body.snapshot,
+    existingSid
+  );
+
+  if (response.ok && sessionId) {
+    res.cookie(SQL_SESSION_COOKIE_NAME, sessionId, {
+      ...SQL_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.json(response);
+    return;
+  }
+  res.status(response.diagnosis?.step === 'validate' ? 400 : 502).json(response);
+});
+
+app.post('/api/sql/sync', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, applied: 0, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  const body = req.body as { changes?: unknown };
+  const changes = Array.isArray(body?.changes) ? (body.changes as SqlBatchChange[]) : [];
+  const result = await syncChangesToSql(sid, changes);
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.post('/api/sql/pull', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  const result = await pullSnapshotFromSql(sid);
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.post('/api/sql/disconnect', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  disconnectSqlSession(sid);
+  res.clearCookie(SQL_SESSION_COOKIE_NAME, SQL_COOKIE_OPTIONS);
   res.json({ ok: true });
 });
 

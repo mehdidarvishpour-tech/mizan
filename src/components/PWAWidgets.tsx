@@ -161,16 +161,20 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 
 interface OfflineIndicatorProps {
   pendingCount: number;
+  serverPendingCount?: number;
   onOpenOfflineView: () => void;
+  onOpenServerSync?: () => void;
 }
 
 export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
   pendingCount,
+  serverPendingCount = 0,
   onOpenOfflineView,
+  onOpenServerSync,
 }) => {
   const isOnline = useOnlineStatus();
 
-  if (isOnline) return null;
+  if (isOnline && serverPendingCount <= 0) return null;
 
   return (
     <div
@@ -178,24 +182,48 @@ export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
       aria-live="polite"
       className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 no-print"
     >
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="flex flex-wrap items-center gap-2 min-w-0">
         <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
-        <span className="font-semibold">
-          حالت آفلاین فعال است — فاکتورهای فروش به‌صورت ایمن در صف دستگاه ذخیره می‌شوند.
-        </span>
+        {!isOnline ? (
+          <span className="font-semibold">
+            حالت آفلاین فعال است — عملیات متوقف نمی‌شود و تغییرات پس از اتصال شبکه خودکار در سرور ثبت می‌شوند.
+          </span>
+        ) : (
+          <span className="font-semibold">
+            تغییرات آفلاین در صف انتظار انتقال به دیتابیس سرور قرار دارند.
+          </span>
+        )}
         {pendingCount > 0 && (
           <span className="font-bold tabular-nums text-amber-800">
-            ({toPersianDigits(pendingCount)} فاکتور منتظر انتقال)
+            ({toPersianDigits(pendingCount)} فاکتور موبایل)
+          </span>
+        )}
+        {serverPendingCount > 0 && (
+          <span className="font-bold tabular-nums text-amber-800">
+            ({toPersianDigits(serverPendingCount)} تغییر در صف سرور)
           </span>
         )}
       </div>
-      <button
-        type="button"
-        onClick={onOpenOfflineView}
-        className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold transition-colors whitespace-nowrap shrink-0"
-      >
-        مدیریت صف آفلاین
-      </button>
+      <div className="flex items-center gap-2 shrink-0">
+        {onOpenServerSync && (
+          <button
+            type="button"
+            onClick={onOpenServerSync}
+            className="px-2.5 py-1 rounded-md bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 font-semibold transition-colors whitespace-nowrap"
+          >
+            وضعیت صف سرور
+          </button>
+        )}
+        {!isOnline && (
+          <button
+            type="button"
+            onClick={onOpenOfflineView}
+            className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold transition-colors whitespace-nowrap"
+          >
+            مدیریت صف آفلاین
+          </button>
+        )}
+      </div>
     </div>
   );
 };

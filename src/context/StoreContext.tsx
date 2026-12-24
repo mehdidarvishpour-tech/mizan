@@ -55,8 +55,22 @@ import {
   resolveTreasuryAccountCodeName,
 } from '../utils/journal';
 import { resolvePrintSettings, resolveSharingSettings } from '../utils/printAndShare';
+import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
+import { auth } from '../firebase';
 import { loadActiveSession } from '../utils/authSession';
 import { computeShiftSummary } from '../utils/cashierShift';
+import {
+  buildFingerprints,
+  type CloudSyncSnapshot,
+  connectServerSyncDevice,
+  diffStateIntoOutbox,
+  disconnectServerSyncDevice,
+  enqueueFullWorkspace,
+  flushOutboxToFirestore,
+  getSyncMetaSnapshot,
+  type RemoteDelta,
+  subscribeWorkspaceCollections,
+} from '../utils/cloudSync';
 import { recordSaveFailure, recordSaveSuccess } from '../utils/systemDiagnostics';
 import {
   getNextTransferNumber,
@@ -369,6 +383,13 @@ interface StoreContextValue {
   approveCashierShift: (shiftId: string, approverName: string) => void;
   deleteCashierShift: (shiftId: string) => void;
 
+  // Server Sync & Offline Queue (Multi-user Firestore)
+  cloudSync: CloudSyncSnapshot;
+  connectServerDevice: () => Promise<{ ok: boolean; error?: string }>;
+  disconnectServerDevice: () => Promise<void>;
+  flushCloudOutboxNow: () => Promise<{ flushed: number; remaining: number; error?: string }>;
+  pushFullWorkspaceToServer: () => Promise<{ ok: boolean; queued: number; flushed: number; error?: string }>;
+
   // Backup / Reset
   exportBackup: () => void;
   importBackup: (jsonText: string) => boolean;
@@ -521,7 +542,103 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const lastSaveErrorToastAt = React.useRef<number>(0);
+  const stateRef = React.useRef<StoreState>(state);
+  stateRef.current = state;
 
+  // Offline-first multi-user Firestore sync state
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
+  const [syncMetaTick, setSyncMetaTick] = useState(0);
+  const [activeListeners, setActiveListeners] = useState(0);
+  const [remoteUpdatesReceived, setRemoteUpdatesReceived] = useState(0);
+
+  const prevFingerprintsRef = React.useRef<Map<string, string> | null>(null);
+  const applyingRemoteRef = React.useRef<boolean>(false);
+  const knownRemoteKeysRef = React.useRef<Set<string>>(new Set());
+  const flushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushingRef = React.useRef<boolean>(false);
+
+  const getOperatorName = useCallback((): string => {
+    const sess = loadActiveSession();
+    if (!sess) return 'اپراتور سیستم';
+    const user = stateRef.current.users.find((u) => u.id === sess.userId);
+    return user?.fullName || user?.username || 'اپراتور سیستم';
+  }, []);
+
+  const runFlushInternal = useCallback(
+    async (user: FirebaseUser | null) => {
+      if (!user || !navigator.onLine || flushingRef.current) return { flushed: 0, remaining: getSyncMetaSnapshot().pendingCount };
+      flushingRef.current = true;
+      setIsSyncing(true);
+      setLastSyncError(null);
+      try {
+        const res = await flushOutboxToFirestore(
+          user,
+          stateRef.current.settings.storeName,
+          knownRemoteKeysRef.current
+        );
+        if (res.error) setLastSyncError(res.error);
+        setSyncMetaTick((t) => t + 1);
+        return res;
+      } finally {
+        flushingRef.current = false;
+        setIsSyncing(false);
+      }
+    },
+    []
+  );
+
+  const scheduleFlush = useCallback(
+    (user: FirebaseUser | null) => {
+      if (!user || !navigator.onLine) return;
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = setTimeout(() => {
+        void runFlushInternal(user);
+      }, 1200);
+    },
+    [runFlushInternal]
+  );
+
+  // Track Firebase Auth readiness (separate from private username/password login)
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setFirebaseUser(u);
+      setAuthReady(true);
+      if (u && navigator.onLine) {
+        void runFlushInternal(u);
+      }
+    });
+    return unsub;
+  }, [runFlushInternal]);
+
+  // Track network online/offline & auto-flush pending queue upon reconnect
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      setSyncMetaTick((t) => t + 1);
+      if (auth.currentUser) {
+        void runFlushInternal(auth.currentUser);
+      }
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setSyncMetaTick((t) => t + 1);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
+    };
+  }, [runFlushInternal]);
+
+  // Persist locally immediately AND enqueue diffs into durable offline outbox
   useEffect(() => {
     const t0 = performance.now();
     let payloadBytes = 0;
@@ -546,7 +663,79 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ]);
       }
     }
-  }, [state]);
+
+    // Initialize fingerprint baseline on first mount without writing to Firestore
+    if (!prevFingerprintsRef.current) {
+      prevFingerprintsRef.current = buildFingerprints(state);
+      return;
+    }
+
+    // Skip echoing remote updates back to the outbox
+    if (applyingRemoteRef.current) {
+      applyingRemoteRef.current = false;
+      prevFingerprintsRef.current = buildFingerprints(state);
+      return;
+    }
+
+    const { nextFp, queuedChanges } = diffStateIntoOutbox(
+      prevFingerprintsRef.current,
+      state,
+      getOperatorName()
+    );
+    prevFingerprintsRef.current = nextFp;
+    if (queuedChanges > 0) {
+      setSyncMetaTick((t) => t + 1);
+      scheduleFlush(firebaseUser);
+    }
+  }, [state, firebaseUser, getOperatorName, scheduleFlush]);
+
+  // Live multi-user listeners (active only when device has verified Firebase Auth session)
+  useEffect(() => {
+    if (!authReady || !firebaseUser) {
+      setActiveListeners(0);
+      return;
+    }
+    const handleRemoteDelta = (delta: RemoteDelta) => {
+      applyingRemoteRef.current = true;
+      setRemoteUpdatesReceived((c) => c + delta.upserts.size + delta.deletes.length);
+      setState((prev) => {
+        if (delta.collectionName === 'settings') {
+          const remoteSettings = delta.upserts.get('main');
+          if (!remoteSettings) return prev;
+          return {
+            ...prev,
+            settings: { ...prev.settings, ...(remoteSettings as Partial<StoreSettings>) },
+          };
+        }
+        const currentArr = ((prev[delta.collectionName] as unknown as Array<{ id: string }>) ?? []);
+        const deleteSet = new Set(delta.deletes);
+        const byId = new Map<string, { id: string }>();
+        for (const item of currentArr) {
+          if (item && item.id && !deleteSet.has(item.id)) {
+            byId.set(item.id, item);
+          }
+        }
+        delta.upserts.forEach((payload, id) => {
+          byId.set(id, payload as unknown as { id: string });
+        });
+        return {
+          ...prev,
+          [delta.collectionName]: Array.from(byId.values()),
+        };
+      });
+    };
+
+    const unsubs = subscribeWorkspaceCollections(
+      handleRemoteDelta,
+      knownRemoteKeysRef.current,
+      (errMsg) => setLastSyncError(errMsg)
+    );
+    setActiveListeners(unsubs.length);
+    return () => {
+      unsubs.forEach((u) => u());
+      setActiveListeners(0);
+    };
+  }, [authReady, firebaseUser]);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -4063,6 +4252,109 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         exportBackup,
         importBackup,
         resetSampleData,
+        cloudSync: (() => {
+          void syncMetaTick;
+          const meta = getSyncMetaSnapshot();
+          const mode: CloudSyncSnapshot['mode'] = !isOnline
+            ? 'offline'
+            : !firebaseUser
+              ? 'unlinked'
+              : isSyncing
+                ? 'syncing'
+                : lastSyncError
+                  ? 'error'
+                  : meta.pendingCount > 0
+                    ? 'pending'
+                    : 'synced';
+          return {
+            mode,
+            isOnline,
+            firebaseUser: firebaseUser
+              ? {
+                  uid: firebaseUser.uid,
+                  email: firebaseUser.email,
+                  displayName: firebaseUser.displayName,
+                }
+              : null,
+            pendingCount: meta.pendingCount,
+            lastSyncAt: meta.lastSyncAt,
+            lastError: lastSyncError,
+            activeListeners,
+            remoteUpdatesReceived,
+            recordsSyncedTotal: meta.recordsSyncedTotal,
+          };
+        })(),
+        connectServerDevice: async () => {
+          const res = await connectServerSyncDevice();
+          if (res.ok) {
+            setLastSyncError(null);
+            notify('دستگاه با موفقیت به دیتابیس سرور متصل شد.');
+            if (res.user && navigator.onLine) {
+              void runFlushInternal(res.user);
+            }
+          } else if (res.error) {
+            setLastSyncError(res.error);
+            notify(res.error, 'error');
+          }
+          return { ok: res.ok, error: res.error };
+        },
+        disconnectServerDevice: async () => {
+          await disconnectServerSyncDevice();
+          knownRemoteKeysRef.current.clear();
+          setLastSyncError(null);
+          notify('اتصال دستگاه به دیتابیس سرور قطع شد؛ ثبت آفلاین همچنان فعال است.', 'info');
+        },
+        flushCloudOutboxNow: async () => {
+          if (!firebaseUser) {
+            return {
+              flushed: 0,
+              remaining: getSyncMetaSnapshot().pendingCount,
+              error: 'ابتدا دستگاه را به دیتابیس سرور متصل کنید.',
+            };
+          }
+          if (!navigator.onLine) {
+            return {
+              flushed: 0,
+              remaining: getSyncMetaSnapshot().pendingCount,
+              error: 'شبکه قطع است؛ تغییرات در صف آفلاین ذخیره مانده‌اند.',
+            };
+          }
+          const res = await runFlushInternal(firebaseUser);
+          if (res.flushed > 0) {
+            notify(`${toPersianDigits(res.flushed)} تغییر با دیتابیس سرور همگام‌سازی شد.`);
+          } else if (res.error) {
+            notify(res.error, 'error');
+          } else {
+            notify('تمام تغییرات با سرور همگام است.', 'info');
+          }
+          return res;
+        },
+        pushFullWorkspaceToServer: async () => {
+          if (!firebaseUser) {
+            return {
+              ok: false,
+              queued: 0,
+              flushed: 0,
+              error: 'ابتدا دستگاه را به دیتابیس سرور متصل کنید.',
+            };
+          }
+          const queued = enqueueFullWorkspace(stateRef.current, getOperatorName());
+          setSyncMetaTick((t) => t + 1);
+          if (!navigator.onLine) {
+            notify(
+              `${toPersianDigits(queued)} رکورد در صف آفلاین قرار گرفت و پس از اتصال شبکه ارسال می‌شود.`,
+              'info'
+            );
+            return { ok: true, queued, flushed: 0 };
+          }
+          const res = await runFlushInternal(firebaseUser);
+          if (!res.error) {
+            notify(`${toPersianDigits(res.flushed)} رکورد به دیتابیس سرور ارسال شد.`);
+          } else {
+            notify(res.error, 'error');
+          }
+          return { ok: !res.error, queued, flushed: res.flushed, error: res.error };
+        },
       }}
     >
       {children}
