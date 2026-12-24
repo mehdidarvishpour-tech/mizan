@@ -165,7 +165,39 @@ export interface Invoice {
   cashierId?: string;
   cashierName?: string;
   notes?: string;
+  attachments?: DocumentAttachment[];
+  auditHistory?: InvoiceChangeLogEntry[];
+  updatedAt?: string;
   createdAt: string;
+}
+
+export interface DocumentAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataUrl: string;
+  uploadedAt: string;
+  uploadedBy?: string;
+}
+
+export interface InvoiceFieldDiff {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export interface InvoiceChangeLogEntry {
+  id: string;
+  invoiceId: string;
+  invoiceNumber: string;
+  invoiceType: InvoiceType;
+  action: 'created' | 'updated' | 'deleted';
+  changedAt: string;
+  changedBy: string;
+  summary: string;
+  diffs: InvoiceFieldDiff[];
 }
 
 export type TransactionType = 'receipt' | 'payment';
@@ -361,6 +393,13 @@ export interface StoreSettings {
   lastInstalledReleaseTag?: string;
   lastUpdateCheckedAt?: string;
   updateHistory?: AppUpdateLogEntry[];
+
+  // تنظیمات جدید انبارگردانی و روش قیمت‌گذاری، کدینگ سند خودکار، قالب لیبل/تگ و ماژول‌های تخصصی
+  inventoryConfig?: InventoryConfigSettings;
+  accountingCodingConfig?: AccountingCodingSettings;
+  labelPrintConfig?: LabelPrintSettings;
+  industryConfig?: IndustryModulesConfig;
+  wordpressConfig?: WordPressStoreConfig;
 }
 
 export interface AppUpdateLogEntry {
@@ -828,6 +867,322 @@ export interface StoreState {
   transactions: Transaction[];
   stockMovements: StockMovement[];
   cashierShifts?: CashierShift[];
+  inventoryVouchers?: InventoryVoucher[];
+  stocktakingSessions?: StocktakingSession[];
+  productionBoms?: ProductionBom[];
+  productionOrders?: ProductionOrder[];
+  invoiceAuditLogs?: InvoiceChangeLogEntry[];
+  networkEvents?: NetworkAuditLogItem[];
+  wordpressOrders?: WordPressOrderRecord[];
+}
+
+// ==================== Inventory Valuation, Vouchers & Stocktaking ====================
+
+export type InventoryValuationMethod =
+  | 'weighted_avg'
+  | 'moving_avg'
+  | 'fifo'
+  | 'lifo'
+  | 'specific_id';
+
+export interface InventoryConfigSettings {
+  valuationMethod: InventoryValuationMethod;
+  autoSyncValuationCost: boolean;
+  requireStocktakeApproval: boolean;
+  defaultBranchId?: string;
+}
+
+export type InventoryVoucherKind =
+  | 'receipt'
+  | 'issue'
+  | 'waste'
+  | 'stocktake_surplus'
+  | 'stocktake_shortage'
+  | 'production_consume'
+  | 'production_output'
+  | 'return_in'
+  | 'return_out';
+
+export interface InventoryVoucherItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  unitCost: number;
+  lineValue: number;
+  serialNumbers?: string[];
+  size?: string;
+  color?: string;
+  note?: string;
+}
+
+export interface InventoryVoucher {
+  id: string;
+  voucherNumber: string;
+  kind: InventoryVoucherKind;
+  date: string; // YYYY-MM-DD
+  branchId?: string;
+  warehouseId: string;
+  warehouseName: string;
+  items: InventoryVoucherItem[];
+  totalValue: number;
+  valuationMethod: InventoryValuationMethod;
+  reference?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
+  notes?: string;
+  attachments?: DocumentAttachment[];
+  createdBy?: string;
+  createdAt: string;
+}
+
+export type StocktakingStatus = 'draft' | 'counting' | 'reconciled' | 'closed';
+
+export interface StocktakingLine {
+  productId: string;
+  productName: string;
+  sku: string;
+  unit: string;
+  tagNumber: string;
+  aisle?: string;
+  shelf?: string;
+  systemQty: number;
+  countedQty: number | null;
+  varianceQty: number;
+  unitCost: number;
+  varianceValue: number;
+  note?: string;
+}
+
+export interface StocktakingSession {
+  id: string;
+  sessionNumber: string;
+  title: string;
+  date: string; // YYYY-MM-DD
+  branchId?: string;
+  branchName?: string;
+  warehouseId: string;
+  warehouseName: string;
+  valuationMethod: InventoryValuationMethod;
+  status: StocktakingStatus;
+  lines: StocktakingLine[];
+  surplusQtyTotal: number;
+  shortageQtyTotal: number;
+  surplusValueTotal: number;
+  shortageValueTotal: number;
+  surplusVoucherId?: string;
+  shortageVoucherId?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
+  counterName?: string;
+  supervisorName?: string;
+  notes?: string;
+  attachments?: DocumentAttachment[];
+  createdBy?: string;
+  createdAt: string;
+  reconciledAt?: string;
+}
+
+// ==================== Printable Labels, Price Tags & Stocktaking Tags ====================
+
+export type LabelPrintKind = 'product_label' | 'price_tag' | 'stocktake_tag';
+
+export interface LabelTemplateConfig {
+  widthMm: number;
+  heightMm: number;
+  columnsPerRow: number;
+  gapMm: number;
+  fontSizeScale: 'xs' | 'sm' | 'md' | 'lg';
+  primaryColor: string;
+  borderColor: string;
+  borderStyle: 'solid' | 'dashed' | 'none';
+  showStoreName: boolean;
+  showProductName: boolean;
+  showSku: boolean;
+  showBarcode: boolean;
+  showPrice: boolean;
+  showOldPrice: boolean;
+  showUnit: boolean;
+  showCategory: boolean;
+  showSizeColor: boolean;
+  showSerial: boolean;
+  showWarehouseLocation: boolean;
+  showDate: boolean;
+  showTagNumber: boolean;
+  showSystemQty: boolean;
+  showCountBox: boolean;
+  showSignatures: boolean;
+  headerText: string;
+  footerText: string;
+}
+
+export interface SavedLabelPreset {
+  id: string;
+  name: string;
+  kind: LabelPrintKind;
+  template: LabelTemplateConfig;
+}
+
+export interface LabelPrintSettings {
+  activeKind: LabelPrintKind;
+  templates: Record<LabelPrintKind, LabelTemplateConfig>;
+  savedPresets: SavedLabelPreset[];
+}
+
+// ==================== Accounting Coding Mapping Settings ====================
+
+export type AccountingOperationKey =
+  | 'sale'
+  | 'sale_return'
+  | 'sale_discount'
+  | 'sale_tax'
+  | 'purchase'
+  | 'purchase_return'
+  | 'receipt_cash'
+  | 'receipt_bank'
+  | 'payment_cash'
+  | 'payment_bank'
+  | 'check_received'
+  | 'check_paid'
+  | 'inventory_in'
+  | 'inventory_out'
+  | 'inventory_waste'
+  | 'stocktake_surplus'
+  | 'stocktake_shortage'
+  | 'production_consume'
+  | 'production_output';
+
+export interface AccountingCodingRule {
+  operation: AccountingOperationKey;
+  label: string;
+  category: 'sales_purchase' | 'treasury' | 'inventory' | 'production';
+  autoCreateVoucher: boolean;
+  autoCreateInventoryVoucher?: boolean;
+  debitAccountCode: string;
+  creditAccountCode: string;
+  descriptionTemplate: string;
+}
+
+export interface AccountingCodingSettings {
+  autoPostInvoices: boolean;
+  autoPostTreasury: boolean;
+  autoPostInventory: boolean;
+  autoPostProduction: boolean;
+  rules: AccountingCodingRule[];
+}
+
+// ==================== Manufacturing (BOM & Production Orders) ====================
+
+export interface ProductionBomMaterial {
+  productId: string;
+  productName: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  wastePercent?: number;
+}
+
+export interface ProductionBom {
+  id: string;
+  code: string;
+  name: string;
+  outputProductId: string;
+  outputProductName: string;
+  outputQty: number;
+  laborCost: number;
+  overheadCost: number;
+  materials: ProductionBomMaterial[];
+  notes?: string;
+  createdAt: string;
+}
+
+export type ProductionOrderStatus = 'planned' | 'in_progress' | 'completed' | 'cancelled';
+
+export interface ProductionOrder {
+  id: string;
+  orderNumber: string;
+  date: string;
+  bomId: string;
+  bomName: string;
+  outputProductId: string;
+  outputProductName: string;
+  plannedQty: number;
+  actualQty: number;
+  wasteQty: number;
+  rawWarehouseId: string;
+  finishedWarehouseId: string;
+  status: ProductionOrderStatus;
+  materialCost: number;
+  laborCost: number;
+  overheadCost: number;
+  totalCost: number;
+  unitCost: number;
+  batchNumber?: string;
+  operator?: string;
+  consumeVoucherId?: string;
+  outputVoucherId?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
+  notes?: string;
+  createdAt: string;
+  completedAt?: string;
+}
+
+// ==================== Industry Modules Config ====================
+
+export type IndustryModuleId = 'retail' | 'hypermarket' | 'restaurant' | 'manufacturing';
+
+export interface RestaurantSalonTable {
+  id: string;
+  number: number;
+  zone: string;
+  capacity: number;
+  status: 'free' | 'occupied' | 'reserved' | 'billing';
+  waiterName?: string;
+  guestCount?: number;
+  openedAt?: string;
+  items: Array<{
+    productId: string;
+    productName: string;
+    quantity: number;
+    unitPrice: number;
+    note?: string;
+  }>;
+  notes?: string;
+}
+
+export interface ProductExpiryBatch {
+  id: string;
+  productId: string;
+  productName: string;
+  batchNumber: string;
+  expiryDate: string; // YYYY-MM-DD
+  quantity: number;
+  warehouseId?: string;
+  shelfCode?: string;
+  note?: string;
+}
+
+export interface RetailPromoRule {
+  id: string;
+  name: string;
+  category?: string;
+  discountPercent: number;
+  minCartAmount: number;
+  isActive: boolean;
+  validUntil?: string;
+}
+
+export interface IndustryModulesConfig {
+  activeModule: IndustryModuleId;
+  loyaltyRatePer100k: number;
+  expiryWarnDays: number;
+  restaurantZones: string[];
+  salonTables: RestaurantSalonTable[];
+  expiryBatches: ProductExpiryBatch[];
+  retailPromos: RetailPromoRule[];
+  loyaltyAdjustments: Record<string, number>;
 }
 
 export type ReportCategory =
@@ -849,8 +1204,12 @@ export type ViewTab =
   | 'offline_pos'
   | 'purchases'
   | 'inventory'
+  | 'stocktaking'
+  | 'labels_studio'
+  | 'industry_modules'
   | 'treasury'
   | 'journal_vouchers'
+  | 'voucher_coding'
   | 'cashier_control'
   | 'reports'
   | 'contacts'
@@ -861,7 +1220,88 @@ export type ViewTab =
   | 'checks'
   | 'opening_balances'
   | 'users'
+  | 'wordpress_store'
   | 'system_control';
+
+export interface NetworkAuditLogItem {
+  id: string;
+  clientId: string;
+  stationName: string;
+  userFullName: string;
+  kind:
+    | 'connected'
+    | 'disconnected'
+    | 'reconnected'
+    | 'heartbeat_timeout'
+    | 'offline_queue_enqueued'
+    | 'offline_queue_flushed'
+    | 'sync_error'
+    | 'admin_command'
+    | 'user_switched'
+    | 'wp_sync'
+    | 'wp_order_received';
+  severity: 'info' | 'warning' | 'critical' | 'ok';
+  title: string;
+  detail?: string;
+  operator?: string;
+  pendingOps?: number;
+  ipAddress?: string;
+  timestamp: string;
+}
+
+export interface WordPressProductLink {
+  wpProductId: number;
+  permalink?: string;
+  lastSyncedPrice: number;
+  lastSyncedStock: number;
+  lastSyncedAt: string;
+  lastError?: string;
+}
+
+export interface WordPressStoreConfig {
+  siteUrl?: string;
+  priceMarkupPercent: number;
+  roundToThousands: boolean;
+  syncStock: boolean;
+  defaultStatus: 'publish' | 'draft';
+  warehouseId?: string;
+  autoImportOrders: boolean;
+  currencyUnit: 'toman' | 'rial';
+  productLinks?: Record<string, WordPressProductLink>;
+  lastCatalogSyncAt?: string;
+  lastOrderSyncAt?: string;
+}
+
+export interface WordPressOrderItem {
+  wpProductId?: number;
+  sku: string;
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  total: number;
+}
+
+export interface WordPressOrderRecord {
+  id: string;
+  wpOrderId: number;
+  orderNumber: string;
+  status: string;
+  currency: string;
+  totalAmount: number;
+  discountTotal: number;
+  shippingTotal: number;
+  paymentMethodTitle?: string;
+  customerName: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  customerAddress?: string;
+  customerNote?: string;
+  dateCreated: string;
+  items: WordPressOrderItem[];
+  importedInvoiceId?: string;
+  importedInvoiceNumber?: string;
+  importedAt?: string;
+}
 
 export interface ContactLedgerRow {
   id: string;

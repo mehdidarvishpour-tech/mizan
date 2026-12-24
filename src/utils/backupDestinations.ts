@@ -1,6 +1,13 @@
 import type { CloudBackupSettings, StoreSettings, StoreState } from '../types/store';
+import {
+  SQL_COLLECTION_TABLES,
+  SQL_ENGINE_DEFAULTS,
+  type SqlEngine,
+  generateFullSqlScript,
+} from '../../shared/sqlSchema';
 
 export type BackupDestinationId = 'local' | 'usb' | 'google_drive' | 'dropbox';
+export type BackupFileFormat = 'json' | 'sql';
 
 export interface BackupHistoryItem {
   id: string;
@@ -9,6 +16,7 @@ export interface BackupHistoryItem {
   sizeBytes: number;
   createdAt: string; // ISO
   locationNote?: string;
+  format?: BackupFileFormat;
 }
 
 export const DEFAULT_BACKUP_SETTINGS: CloudBackupSettings = {
@@ -103,16 +111,161 @@ export function serializeStoreBackup(
   return { filename, json, sizeBytes };
 }
 
+export function buildSqlBackupFilename(prefix?: string, engine: SqlEngine = 'mssql'): string {
+  const safePrefix = sanitizeBackupPrefix(prefix);
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `${safePrefix}-${engine}-${y}-${m}-${d}_${hh}-${mm}.sql`;
+}
+
+export function serializeStoreSqlBackup(
+  state: StoreState,
+  engine: SqlEngine = 'mssql',
+  dbName?: string,
+  prefix?: string
+): {
+  filename: string;
+  sql: string;
+  sizeBytes: number;
+} {
+  const effectivePrefix = prefix ?? state.settings?.backupSettings?.backupFilePrefix;
+  const filename = buildSqlBackupFilename(effectivePrefix, engine);
+  const targetDb = dbName?.trim() || SQL_ENGINE_DEFAULTS[engine].defaultDb;
+  const sqlBody = generateFullSqlScript(engine, targetDb, {
+    includeData: true,
+    dataSnapshot: state as unknown as Partial<
+      Record<(typeof SQL_COLLECTION_TABLES)[number]['collectionKey'], unknown>
+    >,
+  });
+  const sql = '\uFEFF' + sqlBody;
+  const sizeBytes = new Blob([sql]).size;
+  return { filename, sql, sizeBytes };
+}
+
+function parseSqlQuotedStringsFromLine(line: string, isMysqlStyle: boolean): string[] {
+  const out: string[] = [];
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === "'") {
+      let buf = '';
+      i += 1;
+      while (i < line.length) {
+        const ch = line[i];
+        if (isMysqlStyle && ch === '\\' && i + 1 < line.length) {
+          buf += line[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === "'") {
+          if (line[i + 1] === "'") {
+            buf += "'";
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        buf += ch;
+        i += 1;
+      }
+      out.push(buf);
+    } else {
+      i += 1;
+    }
+  }
+  return out;
+}
+
+export function extractStoreStateFromSqlDump(rawSql: string): string {
+  const text = rawSql.replace(/^\uFEFF/, '');
+  const isMysqlStyle = /ON DUPLICATE KEY UPDATE/i.test(text);
+  const tableToCol = new Map<string, string>(
+    SQL_COLLECTION_TABLES.map((t) => [t.tableName.toLowerCase(), t.collectionKey])
+  );
+  const restored: Record<string, unknown> = {};
+  for (const def of SQL_COLLECTION_TABLES) {
+    if (def.collectionKey !== 'settings') {
+      restored[def.collectionKey] = [];
+    }
+  }
+
+  let foundRecords = 0;
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let tableMatch: RegExpMatchArray | null = null;
+    if (/^MERGE\s+/i.test(trimmed)) {
+      tableMatch = trimmed.match(/\[dbo\]\.\[([a-z0-9_]+)\]/i);
+    } else if (/^INSERT\s+INTO\s+/i.test(trimmed)) {
+      tableMatch = trimmed.match(/^INSERT\s+INTO\s+["`]?([a-z0-9_]+)["`]?/i);
+    }
+    if (!tableMatch) continue;
+    const colKey = tableToCol.get(tableMatch[1].toLowerCase());
+    if (!colKey) continue;
+
+    const literals = parseSqlQuotedStringsFromLine(trimmed, isMysqlStyle);
+    let parsedObj: Record<string, unknown> | null = null;
+    // Try literals starting from the last (VALUES payload) or matching JSON object
+    for (let idx = literals.length - 1; idx >= 0; idx -= 1) {
+      const candidate = literals[idx].trim();
+      if (!candidate.startsWith('{') || !candidate.endsWith('}')) continue;
+      try {
+        const obj = JSON.parse(candidate) as Record<string, unknown>;
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          parsedObj = obj;
+          break;
+        }
+      } catch {
+        // continue checking earlier literal
+      }
+    }
+    if (!parsedObj) continue;
+
+    if (colKey === 'settings') {
+      restored['settings'] = parsedObj;
+    } else {
+      const arr = restored[colKey] as unknown[];
+      arr.push(parsedObj);
+    }
+    foundRecords += 1;
+  }
+
+  if (foundRecords === 0) {
+    throw new Error('هیچ رکورد قابل بازیابی میزان در فایل SQL یافت نشد.');
+  }
+  return JSON.stringify(restored);
+}
+
 export function extractStoreStateJson(rawText: string): string {
-  const parsed = JSON.parse(rawText) as { app?: string; data?: unknown };
+  const cleaned = rawText.replace(/^\uFEFF/, '').trim();
+  if (
+    /^--/.test(cleaned) ||
+    /^(CREATE|IF NOT EXISTS|INSERT|MERGE|USE)\b/i.test(cleaned)
+  ) {
+    return extractStoreStateFromSqlDump(cleaned);
+  }
+  const parsed = JSON.parse(cleaned) as { app?: string; data?: unknown };
   if (parsed && parsed.app === 'mizan' && parsed.data && typeof parsed.data === 'object') {
     return JSON.stringify(parsed.data);
   }
-  return rawText;
+  return cleaned;
 }
 
-export function downloadBackupToLocal(filename: string, json: string): void {
-  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+export function downloadBackupToLocal(
+  filename: string,
+  content: string,
+  format: BackupFileFormat = 'json'
+): void {
+  const mime =
+    format === 'sql'
+      ? 'application/sql;charset=utf-8'
+      : 'application/json;charset=utf-8';
+  const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -151,25 +304,34 @@ export function supportsUsbDirectPicker(): boolean {
 
 export async function saveBackupToUsbOrPicker(
   filename: string,
-  json: string
+  content: string,
+  format: BackupFileFormat = 'json'
 ): Promise<{ savedDirectly: boolean; filename: string }> {
   const w = window as SavePickerWindow;
   if (typeof w.showSaveFilePicker === 'function') {
     const handle = await w.showSaveFilePicker({
       suggestedName: filename,
-      types: [
-        {
-          description: 'فایل پشتیبان میزان (JSON)',
-          accept: { 'application/json': ['.json'] },
-        },
-      ],
+      types:
+        format === 'sql'
+          ? [
+              {
+                description: 'فایل پشتیبان میزان (SQL)',
+                accept: { 'application/sql': ['.sql'], 'text/plain': ['.sql'] },
+              },
+            ]
+          : [
+              {
+                description: 'فایل پشتیبان میزان (JSON)',
+                accept: { 'application/json': ['.json'] },
+              },
+            ],
     });
     const writable = await handle.createWritable();
-    await writable.write(json);
+    await writable.write(content);
     await writable.close();
     return { savedDirectly: true, filename: handle.name || filename };
   }
-  downloadBackupToLocal(filename, json);
+  downloadBackupToLocal(filename, content, format);
   return { savedDirectly: false, filename };
 }
 
@@ -183,8 +345,12 @@ export async function openBackupFromUsbOrPicker(): Promise<{
       multiple: false,
       types: [
         {
-          description: 'فایل پشتیبان میزان (JSON)',
-          accept: { 'application/json': ['.json'] },
+          description: 'فایل پشتیبان میزان (JSON یا SQL)',
+          accept: {
+            'application/json': ['.json'],
+            'application/sql': ['.sql'],
+            'text/plain': ['.sql'],
+          },
         },
       ],
     });

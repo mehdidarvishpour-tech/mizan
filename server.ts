@@ -29,6 +29,29 @@ import {
 } from './server/sqlManager.ts';
 import type { SqlBatchChange } from './shared/sqlSchema.ts';
 import { checkGithubUpdate, confirmAndRecordUpdate } from './server/updateManager.ts';
+import {
+  type AdminRemoteCommandType,
+  appendNetworkEvent,
+  attachNetworkControlWebSocket,
+  getNetworkEvents,
+  getNetworkSummary,
+  ingestClientEventsBatch,
+  issueAdminCommand,
+  listStations,
+  removeStationRecord,
+  upsertStationHeartbeat,
+} from './server/networkControlManager.ts';
+import {
+  WP_SESSION_COOKIE_NAME,
+  type WpProductSyncItem,
+  disconnectWordPressSession,
+  fetchOrdersFromWordPress,
+  generateWordPressHelperPluginPhp,
+  getWordPressSessionStatus,
+  syncProductsToWordPress,
+  testAndSaveWordPressConnection,
+  updateWordPressOrderStatus,
+} from './server/wordpressManager.ts';
 
 const DROPBOX_AUTHORIZE_URL = 'https://www.dropbox.com/oauth2/authorize';
 const DROPBOX_TOKEN_URL = 'https://api.dropboxapi.com/oauth2/token';
@@ -62,7 +85,8 @@ function sanitizeBackupFilename(raw: unknown): string {
     .replace(/-+/g, '-')
     .slice(0, 80);
   if (!cleaned) return fallback;
-  return cleaned.endsWith('.json') ? cleaned : `${cleaned}.json`;
+  if (cleaned.endsWith('.json') || cleaned.endsWith('.sql')) return cleaned;
+  return `${cleaned}.json`;
 }
 
 function sanitizeBackupFolderPath(raw: unknown): string {
@@ -543,9 +567,258 @@ app.post('/api/updates/apply', (req, res) => {
   res.status(result.ok ? 200 : 400).json(result);
 });
 
+// ==================== Multi-User Network Client Control & Offline Audit ====================
+
+app.get('/api/network/stations', (req, res) => {
+  const clientId = typeof req.query['clientId'] === 'string' ? req.query['clientId'] : undefined;
+  const limit = typeof req.query['limit'] === 'string' ? Number(req.query['limit']) : 200;
+  res.json({
+    ok: true,
+    stations: listStations(),
+    summary: getNetworkSummary(),
+    events: getNetworkEvents(Number.isFinite(limit) ? limit : 200, clientId),
+  });
+});
+
+app.post('/api/network/heartbeat', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const clientId = typeof body.clientId === 'string' ? body.clientId : '';
+  if (!clientId) {
+    res.status(400).json({ ok: false, error: 'شناسه کلاینت ارسال نشده است.' });
+    return;
+  }
+  const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+    .split(',')[0]
+    .trim()
+    .replace(/^::ffff:/, '')
+    .slice(0, 64);
+  const ua = String(req.headers['user-agent'] || 'Browser').slice(0, 220);
+  const result = upsertStationHeartbeat({
+    clientId,
+    stationName: typeof body.stationName === 'string' ? body.stationName : undefined,
+    userId: typeof body.userId === 'string' ? body.userId : undefined,
+    userFullName: typeof body.userFullName === 'string' ? body.userFullName : undefined,
+    roleLabel: typeof body.roleLabel === 'string' ? body.roleLabel : undefined,
+    deviceMode: body.deviceMode === 'mobile' ? 'mobile' : 'desktop',
+    branchName: typeof body.branchName === 'string' ? body.branchName : undefined,
+    activeTab: typeof body.activeTab === 'string' ? body.activeTab : undefined,
+    appVersion: typeof body.appVersion === 'string' ? body.appVersion : undefined,
+    pendingOfflineOps: body.pendingOfflineOps as number | undefined,
+    sqlPendingCount: body.sqlPendingCount as number | undefined,
+    offlineInvoicesCount: body.offlineInvoicesCount as number | undefined,
+    cloudPendingCount: body.cloudPendingCount as number | undefined,
+    networkLatencyMs: typeof body.networkLatencyMs === 'number' ? body.networkLatencyMs : null,
+    lastSyncAt: typeof body.lastSyncAt === 'string' ? body.lastSyncAt : undefined,
+    ipAddress: ip,
+    userAgent: ua,
+  });
+  res.json({
+    ok: true,
+    stationStatus: result.station.status,
+    lockReason: result.station.lockReason,
+    queuedCommands: result.queuedCommands,
+    summary: getNetworkSummary(),
+  });
+});
+
+app.post('/api/network/events/batch', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as { clientId?: unknown; events?: unknown };
+  const clientId = typeof body.clientId === 'string' ? body.clientId : '';
+  const events = Array.isArray(body.events) ? body.events : [];
+  if (!clientId) {
+    res.status(400).json({ ok: false, error: 'شناسه کلاینت الزامی است.' });
+    return;
+  }
+  const ip = String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+    .split(',')[0]
+    .trim()
+    .replace(/^::ffff:/, '')
+    .slice(0, 64);
+  const accepted = ingestClientEventsBatch(
+    clientId,
+    events as Parameters<typeof ingestClientEventsBatch>[1],
+    ip
+  );
+  res.json({ ok: true, accepted });
+});
+
+app.post('/api/network/command', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    targetClientId?: unknown;
+    command?: unknown;
+    reason?: unknown;
+    message?: unknown;
+    issuedBy?: unknown;
+  };
+  const result = issueAdminCommand({
+    targetClientId: typeof body.targetClientId === 'string' ? body.targetClientId : '',
+    command: (typeof body.command === 'string' ? body.command : '') as AdminRemoteCommandType,
+    reason: typeof body.reason === 'string' ? body.reason : undefined,
+    message: typeof body.message === 'string' ? body.message : undefined,
+    issuedBy: typeof body.issuedBy === 'string' ? body.issuedBy : 'مدیر سیستم',
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.delete('/api/network/stations/:clientId', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const ok = removeStationRecord(String(req.params.clientId || ''));
+  res.status(ok ? 200 : 400).json({
+    ok,
+    error: ok ? undefined : 'فقط رکورد سیستم‌های آفلاین قابل حذف است.',
+  });
+});
+
+// ==================== WordPress / WooCommerce Store Proxy ====================
+
+app.get('/api/wordpress/status', (req, res) => {
+  const sid = req.cookies?.[WP_SESSION_COOKIE_NAME] as string | undefined;
+  res.json({ ok: true, ...getWordPressSessionStatus(sid) });
+});
+
+app.post('/api/wordpress/connect', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    siteUrl?: string;
+    consumerKey?: string;
+    consumerSecret?: string;
+  };
+  const existingSid = req.cookies?.[WP_SESSION_COOKIE_NAME] as string | undefined;
+  const result = await testAndSaveWordPressConnection(
+    {
+      siteUrl: String(body.siteUrl || ''),
+      consumerKey: body.consumerKey ? String(body.consumerKey) : undefined,
+      consumerSecret: body.consumerSecret ? String(body.consumerSecret) : undefined,
+    },
+    existingSid
+  );
+  if (result.ok && result.sessionId) {
+    res.cookie(WP_SESSION_COOKIE_NAME, result.sessionId, {
+      ...SQL_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    appendNetworkEvent({
+      clientId: 'server-wp',
+      stationName: 'فروشگاه وردپرس',
+      userFullName: 'اتصال وب‌سایت',
+      kind: 'wp_sync',
+      severity: 'ok',
+      title: `اتصال فروشگاه وردپرس برقرار شد`,
+      detail: result.siteUrl,
+    });
+    res.json(result);
+    return;
+  }
+  res.status(400).json(result);
+});
+
+app.post('/api/wordpress/disconnect', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[WP_SESSION_COOKIE_NAME] as string | undefined;
+  disconnectWordPressSession(sid);
+  res.clearCookie(WP_SESSION_COOKIE_NAME, SQL_COOKIE_OPTIONS);
+  res.json({ ok: true });
+});
+
+app.post('/api/wordpress/sync-products', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[WP_SESSION_COOKIE_NAME] as string | undefined;
+  const body = (req.body || {}) as { items?: unknown; operator?: unknown };
+  const items = Array.isArray(body.items) ? (body.items as WpProductSyncItem[]) : [];
+  if (items.length === 0) {
+    res.status(400).json({ ok: false, error: 'هیچ کالایی برای ارسال به وردپرس انتخاب نشده است.' });
+    return;
+  }
+  const result = await syncProductsToWordPress(sid, items);
+  if (result.ok) {
+    appendNetworkEvent({
+      clientId: 'server-wp',
+      stationName: 'فروشگاه وردپرس',
+      userFullName: typeof body.operator === 'string' ? body.operator : 'مدیر سیستم',
+      kind: 'wp_sync',
+      severity: result.errors.length > 0 ? 'warning' : 'ok',
+      title: `همگام‌سازی کالا و قیمت با وردپرس`,
+      detail: `ایجاد: ${result.created.length} · به‌روزرسانی: ${result.updated.length} · خطا: ${result.errors.length}`,
+    });
+  }
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/wordpress/orders', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[WP_SESSION_COOKIE_NAME] as string | undefined;
+  const body = (req.body || {}) as { status?: string; perPage?: number };
+  const result = await fetchOrdersFromWordPress(sid, {
+    status: body.status,
+    perPage: body.perPage,
+  });
+  if (result.ok && result.orders.length > 0) {
+    appendNetworkEvent({
+      clientId: 'server-wp',
+      stationName: 'فروشگاه وردپرس',
+      userFullName: 'وب‌سایت ووکامرس',
+      kind: 'wp_order_received',
+      severity: 'info',
+      title: `دریافت ${result.orders.length} سفارش از فروشگاه وردپرس`,
+    });
+  }
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/wordpress/orders/update-status', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sid = req.cookies?.[WP_SESSION_COOKIE_NAME] as string | undefined;
+  const body = (req.body || {}) as { wpOrderId?: unknown; status?: unknown };
+  const result = await updateWordPressOrderStatus(
+    sid,
+    Number(body.wpOrderId),
+    String(body.status || '')
+  );
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.get('/api/wordpress/plugin.php', (req, res) => {
+  const storeName = typeof req.query['storeName'] === 'string' ? req.query['storeName'] : 'میزان';
+  const php = generateWordPressHelperPluginPhp(storeName);
+  res.setHeader('Content-Type', 'application/x-httpd-php; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="mizan-woocommerce-sync.php"');
+  res.send(php);
+});
+
 async function startServer() {
   const port = Number(process.env['PORT'] || 3000);
   const httpServer = http.createServer(app);
+  attachNetworkControlWebSocket(httpServer);
   if (process.env['NODE_ENV'] !== 'production') {
     const vite = await createViteServer({
       server: {

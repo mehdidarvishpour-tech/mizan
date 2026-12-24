@@ -1,5 +1,25 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeft, FileSpreadsheet, Search, X } from 'lucide-react';
+import {
+  Activity,
+  ArrowLeft,
+  BookOpen,
+  ClipboardCheck,
+  FileSpreadsheet,
+  FolderTree,
+  GitBranch,
+  Globe,
+  Layers,
+  Package,
+  Scale,
+  Search,
+  Settings,
+  ShieldCheck,
+  Store,
+  Tag,
+  Users,
+  Warehouse,
+  X,
+} from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { ExcelImportModal, type ImportEntityType } from './ExcelImportModal';
 import type { AccountLevel, ViewTab } from '../types/store';
@@ -155,8 +175,211 @@ export const MasterDataOverviewView: React.FC<MasterDataOverviewViewProps> = ({
     warehouses: { label: 'مدیریت انبارها', tab: 'warehouses' },
   };
 
+  const hubGroups: Array<{
+    id: string;
+    title: string;
+    subtitle: string;
+    icon: React.FC<{ className?: string }>;
+    items: Array<{
+      label: string;
+      desc: string;
+      count?: string;
+      tab: ViewTab;
+      icon: React.FC<{ className?: string }>;
+    }>;
+  }> = [
+    {
+      id: 'goods',
+      title: 'کالا، انبار و قیمت‌گذاری',
+      subtitle: 'تعاریف کالا، انبارها، انبارگردانی و چاپ لیبل',
+      icon: Package,
+      items: [
+        {
+          label: 'تعریف کالا و موجودی',
+          desc: 'کد، بارکد، سریال، سایز و رنگ',
+          count: `${toPersianDigits(state.products.length)} کالا`,
+          tab: 'inventory',
+          icon: Package,
+        },
+        {
+          label: 'شعبه‌ها و انبارها',
+          desc: 'لوکیشن‌ها و انتقال بین انبار',
+          count: `${toPersianDigits(state.warehouses.length)} انبار`,
+          tab: 'warehouses',
+          icon: Warehouse,
+        },
+        {
+          label: 'انبارگردانی و حواله‌ها',
+          desc: 'شمارش، مغایرت و روش قیمت‌گذاری',
+          count: `${toPersianDigits((state.stocktakingSessions ?? []).length)} دوره`,
+          tab: 'stocktaking',
+          icon: ClipboardCheck,
+        },
+        {
+          label: 'استودیو لیبل، تگ و اتیکت',
+          desc: 'قالب چاپی محصول و تگ انبارگردانی',
+          tab: 'labels_studio',
+          icon: Tag,
+        },
+      ],
+    },
+    {
+      id: 'accounting',
+      title: 'حسابداری و کدینگ مالی',
+      subtitle: 'درخت حساب‌ها، نگاشت سند خودکار و تراز اول دوره',
+      icon: FolderTree,
+      items: [
+        {
+          label: 'کدینگ حسابداری',
+          desc: 'گروه، کل، معین و تفصیل ۳ سطحی',
+          count: `${toPersianDigits(state.accounts.length)} حساب`,
+          tab: 'accounting_coding',
+          icon: FolderTree,
+        },
+        {
+          label: 'تنظیمات سند و اتصال کدینگ',
+          desc: 'صدور خودکار اسناد حسابداری و حواله',
+          count: `${toPersianDigits((state.settings.accountingCodingConfig?.rules ?? []).length || 19)} قاعده`,
+          tab: 'voucher_coding',
+          icon: GitBranch,
+        },
+        {
+          label: 'دفتر اسناد حسابداری',
+          desc: 'مرور و کنترل اسناد دوبل',
+          count: `${toPersianDigits(state.journalVouchers.length)} سند`,
+          tab: 'journal_vouchers',
+          icon: BookOpen,
+        },
+        {
+          label: 'اطلاعات و تراز اول دوره',
+          desc: 'ثبت مانده‌های ابتدای سال مالی',
+          tab: 'opening_balances',
+          icon: Scale,
+        },
+      ],
+    },
+    {
+      id: 'contacts_checks',
+      title: 'اشخاص، خزانه و چک‌ها',
+      subtitle: 'مشتریان، تأمین‌کنندگان و اسناد دریافتنی و پرداختنی',
+      icon: Users,
+      items: [
+        {
+          label: 'اشخاص و طرف‌حساب‌ها',
+          desc: 'خریداران، فروشندگان و اعتبارسنجی',
+          count: `${toPersianDigits(state.contacts.length)} شخص`,
+          tab: 'contacts',
+          icon: Users,
+        },
+        {
+          label: 'مدیریت چک‌ها',
+          desc: 'دریافتی، پرداختی، بین راهی و صیادی',
+          count: `${toPersianDigits(checkStats.total)} چک`,
+          tab: 'checks',
+          icon: Layers,
+        },
+        {
+          label: 'ماژول‌های تخصصی اصناف',
+          desc: 'فروشگاهی، هایپر، رستوران و تولیدی',
+          tab: 'industry_modules',
+          icon: Store,
+        },
+        {
+          label: 'فروشگاه اینترنتی وردپرس',
+          desc: 'ارسال کالا، قیمت و دریافت سفارشات',
+          tab: 'wordpress_store',
+          icon: Globe,
+        },
+      ],
+    },
+    {
+      id: 'system',
+      title: 'تنظیمات، کاربران و کنترل داخلی',
+      subtitle: 'پیکربندی نرم‌افزار، دسترسی‌ها و پایش جداول',
+      icon: Settings,
+      items: [
+        {
+          label: 'تنظیمات نرم‌افزار',
+          desc: 'چاپگر، دیتابیس SQL، فروش و پشتیبان',
+          tab: 'settings',
+          icon: Settings,
+        },
+        {
+          label: 'کاربران و سطوح دسترسی',
+          desc: 'تعریف نقش، حالت موبایل یا ویندوز',
+          count: `${toPersianDigits(state.users.length)} کاربر`,
+          tab: 'users',
+          icon: ShieldCheck,
+        },
+        {
+          label: 'اتاق کنترل نرم‌افزار',
+          desc: 'پایش جداول SQL و تاریخچه ذخیره‌سازی',
+          tab: 'system_control',
+          icon: Activity,
+        },
+      ],
+    },
+  ];
+
   return (
     <div className="space-y-6">
+      {/* Clean Organized Hub Grid */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        {hubGroups.map((group) => {
+          const GroupIcon = group.icon;
+          return (
+            <section
+              key={group.id}
+              className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col gap-4"
+            >
+              <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-9 h-9 rounded-lg bg-teal-50 border border-teal-100 flex items-center justify-center shrink-0">
+                    <GroupIcon className="w-4 h-4 text-teal-700" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm font-bold text-slate-900 truncate">{group.title}</h2>
+                    <p className="text-xs text-slate-500 mt-0.5 truncate">{group.subtitle}</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {group.items.map((item) => {
+                  const ItemIcon = item.icon;
+                  return (
+                    <button
+                      key={item.tab}
+                      type="button"
+                      onClick={() => onNavigate(item.tab)}
+                      className="group text-right p-3.5 rounded-lg border border-slate-200/80 bg-slate-50/50 hover:bg-teal-50/60 hover:border-teal-300 transition-colors flex flex-col justify-between gap-2"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <ItemIcon className="w-4 h-4 text-teal-700 shrink-0" />
+                          <span className="text-xs font-bold text-slate-900 group-hover:text-teal-900 truncate">
+                            {item.label}
+                          </span>
+                        </span>
+                        <ArrowLeft className="w-3.5 h-3.5 text-slate-300 group-hover:text-teal-700 transition-colors shrink-0 mt-0.5" />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <span className="text-slate-500 truncate">{item.desc}</span>
+                        {item.count && (
+                          <span className="font-semibold text-teal-800 tabular-nums shrink-0">
+                            {item.count}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          );
+        })}
+      </div>
+
       {/* 5-Column Master Data Summary Strip */}
       <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
         <button

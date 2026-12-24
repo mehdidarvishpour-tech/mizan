@@ -14,25 +14,16 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { AppUpdateLogEntry } from '../types/store';
-import { formatJalaliDate, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatNumber } from '../utils/format';
+import {
+  UPDATE_RESULT_EVENT,
+  applyUpdateSmart,
+  checkGithubUpdateSmart,
+  emitUpdateCheckResult,
+  normalizeGithubRepoInput,
+  type UpdateStatusResponse,
+} from '../utils/githubUpdateClient';
 import { Modal } from './Modal';
-
-interface UpdateStatusResponse {
-  ok: boolean;
-  configured: boolean;
-  repo?: string;
-  branch?: string;
-  hasUpdate: boolean;
-  currentVersion: string;
-  latestVersion?: string;
-  releaseName?: string;
-  sourceType?: 'release' | 'commit';
-  publishedAt?: string;
-  htmlUrl?: string;
-  changelog: string[];
-  checkedAt: string;
-  error?: string;
-}
 
 const POST_UPDATE_NOTICE_KEY = 'mizan_post_update_notice';
 const AUTO_CHECK_INTERVAL_MS = 15 * 60 * 1000;
@@ -94,28 +85,34 @@ export const AppUpdateBannerAndModal: React.FC = () => {
   }, []);
 
   const checkForUpdate = useCallback(async () => {
-    if (!repo || !navigator.onLine) return;
-    try {
-      const qs = new URLSearchParams({
-        repo,
-        branch,
-        currentVersion,
-        lastInstalledTag,
-      });
-      const resp = await fetch(`/api/updates/status?${qs.toString()}`, {
-        credentials: 'include',
-      });
-      if (!resp.ok) return;
-      const data = (await resp.json()) as UpdateStatusResponse;
-      if (data.ok && data.configured && data.hasUpdate && data.latestVersion) {
-        setUpdateInfo(data);
-      } else if (data.ok && !data.hasUpdate) {
-        setUpdateInfo(null);
-      }
-    } catch {
-      // Silent background check failure
+    if (!repo || (typeof navigator !== 'undefined' && !navigator.onLine)) return;
+    const data = await checkGithubUpdateSmart({
+      repo,
+      branch,
+      currentVersion,
+      lastInstalledTag,
+    });
+    if (data.ok && data.configured && data.hasUpdate && data.latestVersion) {
+      setUpdateInfo(data);
+    } else if (data.ok && !data.hasUpdate) {
+      setUpdateInfo(null);
     }
   }, [repo, branch, currentVersion, lastInstalledTag]);
+
+  useEffect(() => {
+    const onManualResult = (ev: Event) => {
+      const detail = (ev as CustomEvent<UpdateStatusResponse>).detail;
+      if (!detail) return;
+      if (detail.ok && detail.configured && detail.hasUpdate && detail.latestVersion) {
+        setDismissedVersion(null);
+        setUpdateInfo(detail);
+      } else if (detail.ok && !detail.hasUpdate) {
+        setUpdateInfo(null);
+      }
+    };
+    window.addEventListener(UPDATE_RESULT_EVENT, onManualResult);
+    return () => window.removeEventListener(UPDATE_RESULT_EVENT, onManualResult);
+  }, []);
 
   useEffect(() => {
     if (!repo || !autoCheck) return;
@@ -149,32 +146,17 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         }
       }
 
-      // Step 2: Confirm update with server & refresh caches / service worker
+      // Step 2: Confirm update (via backend when available, or safely locally on static deploys)
       setApplyStep(2);
-      const resp = await fetch('/api/updates/apply', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          backupConfirmed: true,
-          backupFilename: filename,
-          version: updateInfo.latestVersion,
-          releaseName: updateInfo.releaseName,
-          changelog: updateInfo.changelog,
-          htmlUrl: updateInfo.htmlUrl,
-        }),
+      const data = await applyUpdateSmart({
+        backupConfirmed: true,
+        backupFilename: filename,
+        version: updateInfo.latestVersion,
+        releaseName: updateInfo.releaseName,
+        changelog: updateInfo.changelog,
+        htmlUrl: updateInfo.htmlUrl,
       });
-      const data = (await resp.json()) as {
-        ok: boolean;
-        version?: string;
-        releaseName?: string;
-        backupFilename?: string;
-        appliedAt?: string;
-        changelog?: string[];
-        htmlUrl?: string;
-        error?: string;
-      };
-      if (!resp.ok || !data.ok) {
+      if (!data.ok) {
         setApplyError(data.error || 'تأیید و ثبت به‌روزرسانی با خطا مواجه شد.');
         setApplying(false);
         return;
@@ -558,12 +540,7 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
   const history = Array.isArray(state.settings.updateHistory) ? state.settings.updateHistory : [];
 
   const handleSave = () => {
-    const cleanRepo = repo
-      .trim()
-      .replace(/^https?:\/\/github\.com\//i, '')
-      .replace(/\.git$/i, '')
-      .replace(/\/+$/, '');
-    const cleanBranch = branch.trim() || 'main';
+    const { repo: cleanRepo, branch: cleanBranch } = normalizeGithubRepoInput(repo, branch);
     updateSettings({
       githubUpdateRepo: cleanRepo,
       githubUpdateBranch: cleanBranch,
@@ -575,31 +552,25 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
   };
 
   const handleManualCheck = async () => {
-    const cleanRepo = repo
-      .trim()
-      .replace(/^https?:\/\/github\.com\//i, '')
-      .replace(/\.git$/i, '')
-      .replace(/\/+$/, '');
-    const cleanBranch = branch.trim() || 'main';
+    const { repo: cleanRepo, branch: cleanBranch } = normalizeGithubRepoInput(repo, branch);
     if (!cleanRepo) {
       notify('ابتدا نام مخزن گیت‌هاب (owner/repo) را وارد کنید.', 'error');
       return;
     }
+    setRepo(cleanRepo);
+    setBranch(cleanBranch);
     setChecking(true);
     setCheckResult(null);
     try {
-      const qs = new URLSearchParams({
+      const data = await checkGithubUpdateSmart({
         repo: cleanRepo,
         branch: cleanBranch,
         currentVersion,
         lastInstalledTag,
       });
-      const resp = await fetch(`/api/updates/status?${qs.toString()}`, {
-        credentials: 'include',
-      });
-      const data = (await resp.json()) as UpdateStatusResponse;
       setCheckResult(data);
       updateSettings({ lastUpdateCheckedAt: data.checkedAt });
+      emitUpdateCheckResult(data);
       if (data.ok && data.hasUpdate) {
         notify(`نسخه جدید ${data.latestVersion} در گیت‌هاب شناسایی شد.`);
       } else if (data.ok && !data.hasUpdate) {
@@ -607,16 +578,6 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
       } else if (data.error) {
         notify(data.error, 'error');
       }
-    } catch {
-      setCheckResult({
-        ok: false,
-        configured: true,
-        hasUpdate: false,
-        currentVersion,
-        changelog: [],
-        checkedAt: new Date().toISOString(),
-        error: 'ارتباط با سرویس بررسی آپدیت برقرار نشد.',
-      });
     } finally {
       setChecking(false);
     }
@@ -734,10 +695,17 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
               </div>
             ) : checkResult.hasUpdate ? (
               <div className="space-y-1.5">
-                <div className="font-bold">
-                  نسخه جدید{' '}
-                  <span dir="ltr" className="font-mono">{checkResult.latestVersion}</span>{' '}
-                  موجود است (اعلان بالای صفحه برای پشتیبان‌گیری و به‌روزرسانی فعال می‌شود).
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold">
+                    نسخه جدید{' '}
+                    <span dir="ltr" className="font-mono">{checkResult.latestVersion}</span>{' '}
+                    موجود است (اعلان بالای صفحه برای پشتیبان‌گیری و به‌روزرسانی فعال می‌شود).
+                  </div>
+                  {checkResult.fetchMode === 'direct_github' && (
+                    <span className="text-[11px] text-amber-800/90">
+                      بررسی مستقیم از گیت‌هاب
+                    </span>
+                  )}
                 </div>
                 <ul className="list-disc pr-5 space-y-0.5 text-[11px]">
                   {checkResult.changelog.slice(0, 6).map((c, i) => (
@@ -746,9 +714,16 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
                 </ul>
               </div>
             ) : (
-              <div className="flex items-center gap-2 font-semibold">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span>برنامه روی آخرین نسخه موجود در مخزن گیت‌هاب قرار دارد.</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>برنامه روی آخرین نسخه موجود در مخزن گیت‌هاب قرار دارد.</span>
+                </div>
+                {checkResult.fetchMode === 'direct_github' && (
+                  <span className="text-[11px] font-normal text-emerald-800/90">
+                    بررسی مستقیم از گیت‌هاب
+                  </span>
+                )}
               </div>
             )}
           </div>
@@ -759,7 +734,7 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center gap-2 font-bold text-slate-900">
           <History className="w-4 h-4 text-teal-700" />
-          <span>تاریخچه به‌روزرسانی‌های انجام‌شده ({toPersianDigits(history.length)})</span>
+          <span>تاریخچه به‌روزرسانی‌های انجام‌شده ({formatNumber(history.length)})</span>
         </div>
 
         {history.length === 0 ? (

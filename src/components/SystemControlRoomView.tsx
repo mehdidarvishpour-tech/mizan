@@ -44,6 +44,7 @@ import {
   subscribeDiagnostics,
 } from '../utils/systemDiagnostics';
 import { Modal } from './Modal';
+import { NetworkClientsControlTab } from './NetworkClientsControlTab';
 
 interface SystemControlRoomViewProps {
   onNavigate: (tab: ViewTab) => void;
@@ -51,7 +52,7 @@ interface SystemControlRoomViewProps {
   onOpenServerSync?: () => void;
 }
 
-type ControlTab = 'overview' | 'tables' | 'storage' | 'integrity' | 'logs';
+type ControlTab = 'overview' | 'network' | 'tables' | 'storage' | 'integrity' | 'logs';
 
 const CATEGORY_LABELS: Record<DiagnosticCategory, string> = {
   storage: 'ذخیره‌سازی و عدم ذخیره',
@@ -611,6 +612,7 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
           {(
             [
               ['overview', 'علت خطاها و تحلیل مشکلات', Activity],
+              ['network', 'شبکه، کلاینت‌ها و صف آفلاین', Wifi],
               ['tables', 'جداول ذخیره‌سازی و ساعت ثبت', Database],
               ['storage', 'ذخیره‌سازی و عملکرد', HardDrive],
               ['integrity', 'سلامت و یکپارچگی داده‌ها', ShieldCheck],
@@ -1505,6 +1507,13 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
                 })}
               </div>
             </div>
+          </div>
+        )}
+
+        {/* TAB: NETWORK CLIENTS, REMOTE CONTROL & OFFLINE SYNC AUDIT */}
+        {activeTab === 'network' && (
+          <div className="p-4 sm:p-5">
+            <NetworkClientsControlTab />
           </div>
         )}
       </div>

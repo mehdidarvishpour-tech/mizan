@@ -147,7 +147,7 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
   const [scriptOpen, setScriptOpen] = useState<boolean>(false);
   const [scriptTab, setScriptTab] = useState<'standard' | 'custom'>('standard');
   const [customScript, setCustomScript] = useState<string>('');
-  const [includeDataInScript, setIncludeDataInScript] = useState<boolean>(false);
+  const [includeDataInScript, setIncludeDataInScript] = useState<boolean>(true);
   const [copiedScript, setCopiedScript] = useState<boolean>(false);
   const [showRawError, setShowRawError] = useState<boolean>(false);
 

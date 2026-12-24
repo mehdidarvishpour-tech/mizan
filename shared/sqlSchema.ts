@@ -17,7 +17,14 @@ export interface SqlCollectionTableDef {
     | 'invoices'
     | 'transactions'
     | 'stockMovements'
-    | 'cashierShifts';
+    | 'cashierShifts'
+    | 'inventoryVouchers'
+    | 'stocktakingSessions'
+    | 'productionBoms'
+    | 'productionOrders'
+    | 'invoiceAuditLogs'
+    | 'networkEvents'
+    | 'wordpressOrders';
   tableName: string;
   labelFa: string;
 }
@@ -39,6 +46,13 @@ export const SQL_COLLECTION_TABLES: readonly SqlCollectionTableDef[] = [
   { collectionKey: 'transactions', tableName: 'mizan_transactions', labelFa: 'تراکنش‌های خزانه‌داری' },
   { collectionKey: 'stockMovements', tableName: 'mizan_stock_movements', labelFa: 'گردش انبار' },
   { collectionKey: 'cashierShifts', tableName: 'mizan_cashier_shifts', labelFa: 'شیفت‌های صندوقدار' },
+  { collectionKey: 'inventoryVouchers', tableName: 'mizan_inventory_vouchers', labelFa: 'اسناد و حواله‌های کالا' },
+  { collectionKey: 'stocktakingSessions', tableName: 'mizan_stocktaking_sessions', labelFa: 'جلسات انبارگردانی' },
+  { collectionKey: 'productionBoms', tableName: 'mizan_production_boms', labelFa: 'فرمول‌های ساخت (BOM)' },
+  { collectionKey: 'productionOrders', tableName: 'mizan_production_orders', labelFa: 'دستورهای تولید صنعتی' },
+  { collectionKey: 'invoiceAuditLogs', tableName: 'mizan_invoice_audit_logs', labelFa: 'لاگ تغییرات فاکتورها' },
+  { collectionKey: 'networkEvents', tableName: 'mizan_network_events', labelFa: 'رویدادهای شبکه و کلاینت‌ها' },
+  { collectionKey: 'wordpressOrders', tableName: 'mizan_wordpress_orders', labelFa: 'سفارشات فروشگاه وردپرس' },
 ] as const;
 
 export const SQL_ENGINE_DEFAULTS: Record<
@@ -218,8 +232,12 @@ export function getTableDefByCollection(
   return SQL_COLLECTION_TABLES.find((t) => t.collectionKey === collectionKey);
 }
 
-function sqlStringLiteral(val: string): string {
-  return `'${val.replace(/'/g, "''")}'`;
+function sqlStringLiteral(val: string, engine: SqlEngine): string {
+  const escapedQuotes = val.replace(/'/g, "''");
+  if (engine === 'mysql') {
+    return `'${escapedQuotes.replace(/\\/g, '\\\\')}'`;
+  }
+  return `'${escapedQuotes}'`;
 }
 
 /**
@@ -354,6 +372,33 @@ export function generateFullSqlScript(
     lines.push('-- ==========================================================');
     lines.push('');
 
+    const backupMetaJson = JSON.stringify({
+      app: 'mizan',
+      engine,
+      databaseName: dbName,
+      exportedAt: nowIso,
+      tableCount: SQL_COLLECTION_TABLES.length,
+    });
+    lines.push('-- ثبت فراداده نسخه پشتیبان');
+    if (engine === 'mssql') {
+      lines.push(
+        `MERGE [dbo].[mizan_sync_meta] AS t USING (SELECT N'last_sql_backup' AS meta_key) AS s ON (t.meta_key = s.meta_key) ` +
+          `WHEN MATCHED THEN UPDATE SET meta_value = N${sqlStringLiteral(backupMetaJson, engine)}, updated_at = SYSUTCDATETIME() ` +
+          `WHEN NOT MATCHED THEN INSERT (meta_key, meta_value) VALUES (N'last_sql_backup', N${sqlStringLiteral(backupMetaJson, engine)});`
+      );
+    } else if (engine === 'postgresql') {
+      lines.push(
+        `INSERT INTO "mizan_sync_meta" ("meta_key", "meta_value") VALUES ('last_sql_backup', ${sqlStringLiteral(backupMetaJson, engine)}) ` +
+          `ON CONFLICT ("meta_key") DO UPDATE SET "meta_value" = EXCLUDED."meta_value", "updated_at" = NOW();`
+      );
+    } else {
+      lines.push(
+        `INSERT INTO \`mizan_sync_meta\` (\`meta_key\`, \`meta_value\`) VALUES ('last_sql_backup', ${sqlStringLiteral(backupMetaJson, engine)}) ` +
+          `ON DUPLICATE KEY UPDATE \`meta_value\` = VALUES(\`meta_value\`), \`updated_at\` = CURRENT_TIMESTAMP(3);`
+      );
+    }
+    lines.push('');
+
     for (const def of SQL_COLLECTION_TABLES) {
       const rawVal = options.dataSnapshot[def.collectionKey];
       if (!rawVal) continue;
@@ -382,18 +427,18 @@ export function generateFullSqlScript(
                 : '';
         if (engine === 'mssql') {
           lines.push(
-            `MERGE [dbo].[${def.tableName}] AS t USING (SELECT N${sqlStringLiteral(item.id)} AS id) AS s ON (t.id = s.id) ` +
-              `WHEN MATCHED THEN UPDATE SET payload = N${sqlStringLiteral(jsonStr)}, record_code = N${sqlStringLiteral(recCode)}, updated_at = SYSUTCDATETIME() ` +
-              `WHEN NOT MATCHED THEN INSERT (id, record_code, payload) VALUES (N${sqlStringLiteral(item.id)}, N${sqlStringLiteral(recCode)}, N${sqlStringLiteral(jsonStr)});`
+            `MERGE [dbo].[${def.tableName}] AS t USING (SELECT N${sqlStringLiteral(item.id, engine)} AS id) AS s ON (t.id = s.id) ` +
+              `WHEN MATCHED THEN UPDATE SET payload = N${sqlStringLiteral(jsonStr, engine)}, record_code = N${sqlStringLiteral(recCode, engine)}, updated_at = SYSUTCDATETIME() ` +
+              `WHEN NOT MATCHED THEN INSERT (id, record_code, payload) VALUES (N${sqlStringLiteral(item.id, engine)}, N${sqlStringLiteral(recCode, engine)}, N${sqlStringLiteral(jsonStr, engine)});`
           );
         } else if (engine === 'postgresql') {
           lines.push(
-            `INSERT INTO "${def.tableName}" ("id", "record_code", "payload") VALUES (${sqlStringLiteral(item.id)}, ${sqlStringLiteral(recCode)}, ${sqlStringLiteral(jsonStr)}::jsonb) ` +
+            `INSERT INTO "${def.tableName}" ("id", "record_code", "payload") VALUES (${sqlStringLiteral(item.id, engine)}, ${sqlStringLiteral(recCode, engine)}, ${sqlStringLiteral(jsonStr, engine)}::jsonb) ` +
               `ON CONFLICT ("id") DO UPDATE SET "record_code" = EXCLUDED."record_code", "payload" = EXCLUDED."payload", "updated_at" = NOW();`
           );
         } else {
           lines.push(
-            `INSERT INTO \`${def.tableName}\` (\`id\`, \`record_code\`, \`payload\`) VALUES (${sqlStringLiteral(item.id)}, ${sqlStringLiteral(recCode)}, ${sqlStringLiteral(jsonStr)}) ` +
+            `INSERT INTO \`${def.tableName}\` (\`id\`, \`record_code\`, \`payload\`) VALUES (${sqlStringLiteral(item.id, engine)}, ${sqlStringLiteral(recCode, engine)}, ${sqlStringLiteral(jsonStr, engine)}) ` +
               `ON DUPLICATE KEY UPDATE \`record_code\` = VALUES(\`record_code\`), \`payload\` = VALUES(\`payload\`), \`updated_at\` = CURRENT_TIMESTAMP(3);`
           );
         }

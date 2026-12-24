@@ -6,8 +6,11 @@ import {
   Copy,
   ExternalLink,
   FileText,
+  History,
   Link2,
   MessageSquare,
+  Paperclip,
+  PencilLine,
   Printer,
   Send,
   Share2,
@@ -46,11 +49,14 @@ import {
 import { Modal } from './Modal';
 import { PrintableInvoiceSheet } from './PrintableInvoiceSheet';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
+import { AttachmentManager } from './AttachmentManager';
+import { InvoiceAuditTimeline } from './InvoiceAuditTimeline';
 
 interface InvoicePreviewModalProps {
   invoice: Invoice | null;
   onClose: () => void;
   onSettleRemaining?: (contactId: string, type: TransactionType, amount: number) => void;
+  onEditInvoice?: (invoice: Invoice) => void;
   sharedView?: boolean;
 }
 
@@ -68,9 +74,10 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
   invoice,
   onClose,
   onSettleRemaining,
+  onEditInvoice,
   sharedView = false,
 }) => {
-  const { state, notify } = useStore();
+  const { state, notify, updateInvoiceAttachments } = useStore();
   const printSettings = useMemo(() => resolvePrintSettings(state.settings), [state.settings]);
   const printerSettings = useMemo(() => resolvePrinterSettings(state.settings), [state.settings]);
   const cashierAssignment = useMemo(
@@ -98,6 +105,7 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
   const [customMessage, setCustomMessage] = useState('');
   const [copiedKey, setCopiedKey] = useState<'link' | 'message' | MessengerChannelId | null>(null);
   const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
+  const [modalSection, setModalSection] = useState<'print' | 'attachments' | 'audit'>('print');
 
   const activePrinter = useMemo(
     () =>
@@ -152,6 +160,7 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
       })
     );
     setCopiedKey(null);
+    setModalSection('print');
   }, [
     invoice,
     contact,
@@ -281,6 +290,87 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
       size="2xl"
     >
       <div className="space-y-4">
+        {!sharedView && (
+          <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+            <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setModalSection('print')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors ${
+                  modalSection === 'print'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>نمای چاپ و ارسال</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalSection('attachments')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors tabular-nums ${
+                  modalSection === 'attachments'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <Paperclip className="w-3.5 h-3.5" />
+                <span>
+                  پیوست‌ها ({toPersianDigits((state.invoices.find((i) => i.id === invoice.id)?.attachments ?? invoice.attachments ?? []).length)})
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalSection('audit')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors tabular-nums ${
+                  modalSection === 'audit'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>
+                  تاریخچه تغییرات ({toPersianDigits((state.invoices.find((i) => i.id === invoice.id)?.auditHistory ?? invoice.auditHistory ?? []).length)})
+                </span>
+              </button>
+            </div>
+            {onEditInvoice && (
+              <button
+                type="button"
+                onClick={() => {
+                  const fresh = state.invoices.find((i) => i.id === invoice.id) ?? invoice;
+                  onClose();
+                  onEditInvoice(fresh);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors"
+              >
+                <PencilLine className="w-3.5 h-3.5" />
+                <span>ویرایش فاکتور</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {!sharedView && modalSection === 'attachments' ? (
+          <AttachmentManager
+            attachments={
+              state.invoices.find((i) => i.id === invoice.id)?.attachments ??
+              invoice.attachments ??
+              []
+            }
+            onChange={(next) => updateInvoiceAttachments(invoice.id, next)}
+            title="پیوست‌های تصویری و فایلی فاکتور"
+          />
+        ) : !sharedView && modalSection === 'audit' ? (
+          <InvoiceAuditTimeline
+            entries={
+              state.invoices.find((i) => i.id === invoice.id)?.auditHistory ??
+              invoice.auditHistory ??
+              []
+            }
+          />
+        ) : (
+        <>
         {/* Top Controls: Print Template + Action Mode */}
         <div className="no-print bg-slate-50 border border-slate-200 rounded-xl p-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           {/* Template Selector */}
@@ -634,6 +724,8 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
             )}
           </div>
         </div>
+        </>
+        )}
       </div>
 
       <JournalVoucherPreviewModal

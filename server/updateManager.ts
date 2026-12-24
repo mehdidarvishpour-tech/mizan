@@ -13,6 +13,7 @@ export interface GithubUpdateCheckResult {
   changelog: string[];
   checkedAt: string;
   error?: string;
+  errorKind?: 'validation' | 'not_found' | 'rate_limit' | 'auth' | 'network' | 'timeout' | 'server';
 }
 
 export interface AppliedUpdateResult {
@@ -82,8 +83,26 @@ export async function checkGithubUpdate(params: {
   lastInstalledTag?: string;
 }): Promise<GithubUpdateCheckResult> {
   const checkedAt = new Date().toISOString();
-  const repo = String(params.repo || process.env['GITHUB_UPDATE_REPO'] || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
-  const branch = String(params.branch || process.env['GITHUB_UPDATE_BRANCH'] || 'main').trim() || 'main';
+  let repo = String(params.repo || process.env['GITHUB_UPDATE_REPO'] || '')
+    .trim()
+    .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
+    .replace(/^git@github\.com:/i, '')
+    .replace(/\.git(?:\/.*)?$/i, '')
+    .replace(/[?#].*$/, '')
+    .replace(/\/+$/, '');
+  let branch = String(params.branch || process.env['GITHUB_UPDATE_BRANCH'] || 'main').trim() || 'main';
+  const treeMatch = repo.match(/^([^/]+\/[^/]+)\/tree\/(.+)$/i);
+  if (treeMatch) {
+    repo = treeMatch[1];
+    if (!params.branch?.trim()) {
+      branch = treeMatch[2].replace(/\/+$/, '') || 'main';
+    }
+  } else {
+    const parts = repo.split('/').filter(Boolean);
+    if (parts.length > 2) {
+      repo = `${parts[0]}/${parts[1]}`;
+    }
+  }
   const currentVersion = String(params.currentVersion || '1.0.0').trim() || '1.0.0';
   const lastInstalled = String(params.lastInstalledTag || currentVersion).trim();
 
@@ -108,6 +127,7 @@ export async function checkGithubUpdate(params: {
       currentVersion,
       changelog: [],
       checkedAt,
+      errorKind: 'validation',
       error: 'فرمت نام مخزن گیت‌هاب نامعتبر است. فرمت صحیح: owner/repo',
     };
   }
@@ -122,6 +142,7 @@ export async function checkGithubUpdate(params: {
       currentVersion,
       changelog: [],
       checkedAt,
+      errorKind: 'validation',
       error: 'نام شاخه (branch) گیت‌هاب نامعتبر است.',
     };
   }
@@ -182,6 +203,7 @@ export async function checkGithubUpdate(params: {
         currentVersion,
         changelog: [],
         checkedAt,
+        errorKind: 'rate_limit',
         error: 'محدودیت نرخ درخواست گیت‌هاب فعال شده است. چند دقیقه دیگر یا با تنظیم GITHUB_TOKEN روی سرور دوباره تلاش کنید.',
       };
     }
@@ -196,6 +218,7 @@ export async function checkGithubUpdate(params: {
         currentVersion,
         changelog: [],
         checkedAt,
+        errorKind: 'auth',
         error: 'توکن دسترسی گیت‌هاب نامعتبر است (GITHUB_TOKEN).',
       };
     }
@@ -219,6 +242,7 @@ export async function checkGithubUpdate(params: {
         currentVersion,
         changelog: [],
         checkedAt,
+        errorKind: 'not_found',
         error: 'مخزن یا شاخه گیت‌هاب یافت نشد. نام owner/repo یا عمومی بودن مخزن را بررسی کنید.',
       };
     }
@@ -233,6 +257,7 @@ export async function checkGithubUpdate(params: {
         currentVersion,
         changelog: [],
         checkedAt,
+        errorKind: 'server',
         error: `پاسخ غیرمنتظره از گیت‌هاب (کد ${commitsResp.status}).`,
       };
     }
@@ -309,6 +334,7 @@ export async function checkGithubUpdate(params: {
       currentVersion,
       changelog: [],
       checkedAt,
+      errorKind: err instanceof Error && err.name === 'TimeoutError' ? 'timeout' : 'network',
       error:
         err instanceof Error && err.name === 'TimeoutError'
           ? 'مهلت ارتباط با سرور گیت‌هاب به پایان رسید. اتصال اینترنت را بررسی کنید.'

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cloud,
+  Database,
   Download,
   HardDrive,
   History,
@@ -17,6 +18,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import {
   type BackupDestinationId,
+  type BackupFileFormat,
   type BackupHistoryItem,
   downloadBackupToLocal,
   extractStoreStateJson,
@@ -29,8 +31,10 @@ import {
   sanitizeDropboxFolderPath,
   saveBackupToUsbOrPicker,
   serializeStoreBackup,
+  serializeStoreSqlBackup,
   supportsUsbDirectPicker,
 } from '../utils/backupDestinations';
+import { SQL_ENGINE_DEFAULTS, type SqlEngine } from '../../shared/sqlSchema';
 import {
   type GoogleDriveBackupFile,
   deleteGoogleDriveBackup,
@@ -58,7 +62,7 @@ interface BackupModalProps {
 }
 
 export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenSettings }) => {
-  const { state, importBackup, notify } = useStore();
+  const { state, importBackup, notify, sqlSync } = useStore();
   const backupSettings = resolveBackupSettings(state.settings);
   const driveFolderName = sanitizeDriveFolderName(backupSettings.googleDriveFolderName);
   const dropboxFolderPath = sanitizeDropboxFolderPath(backupSettings.dropboxFolderPath);
@@ -68,6 +72,31 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
 
   const [history, setHistory] = useState<BackupHistoryItem[]>(() => loadBackupHistory());
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [backupFormat, setBackupFormat] = useState<BackupFileFormat>('json');
+  const [sqlEngine, setSqlEngine] = useState<SqlEngine>(sqlSync.engine ?? 'mssql');
+
+  useEffect(() => {
+    if (open && sqlSync.engine) {
+      setSqlEngine(sqlSync.engine);
+    }
+  }, [open, sqlSync.engine]);
+
+  const buildBackupPayload = useCallback(
+    (forcedFormat?: BackupFileFormat) => {
+      const fmt = forcedFormat ?? backupFormat;
+      if (fmt === 'sql') {
+        const { filename, sql, sizeBytes } = serializeStoreSqlBackup(
+          state,
+          sqlEngine,
+          sqlSync.databaseName
+        );
+        return { filename, content: sql, sizeBytes, format: 'sql' as const };
+      }
+      const { filename, json, sizeBytes } = serializeStoreBackup(state);
+      return { filename, content: json, sizeBytes, format: 'json' as const };
+    },
+    [backupFormat, state, sqlEngine, sqlSync.databaseName]
+  );
 
   // Google Drive state (token kept purely in memory inside googleDrive.ts)
   const [gdriveUserEmail, setGdriveUserEmail] = useState<string | null>(null);
@@ -181,11 +210,16 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
   }, [notify, refreshDropboxStatus, stopPopupPolling]);
 
   // ---------- 1. LOCAL SYSTEM ----------
-  const handleLocalBackup = () => {
-    const { filename, json, sizeBytes } = serializeStoreBackup(state);
-    downloadBackupToLocal(filename, json);
-    setHistory(recordBackupHistory({ destination: 'local', filename, sizeBytes }));
-    notify('فایل پشتیبان روی سیستم شما دانلود شد.', 'success');
+  const handleLocalBackup = (forcedFormat: BackupFileFormat = 'json') => {
+    const { filename, content, sizeBytes, format } = buildBackupPayload(forcedFormat);
+    downloadBackupToLocal(filename, content, format);
+    setHistory(recordBackupHistory({ destination: 'local', filename, sizeBytes, format }));
+    notify(
+      format === 'sql'
+        ? `فایل پشتیبان SQL (${SQL_ENGINE_DEFAULTS[sqlEngine].shortLabel}) با موفقیت دانلود شد.`
+        : 'فایل پشتیبان JSON روی سیستم شما دانلود شد.',
+      'success'
+    );
   };
 
   const handleLocalRestoreInput = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -198,7 +232,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
           importBackup(extractStoreStateJson(reader.result));
         }
       } catch {
-        notify('ساختار فایل پشتیبان نامعتبر است.', 'error');
+        notify('ساختار فایل پشتیبان (JSON یا SQL) نامعتبر است.', 'error');
       }
     };
     reader.readAsText(file);
@@ -209,13 +243,14 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
   const handleUsbBackup = async () => {
     setBusyKey('usb_save');
     try {
-      const { filename, json, sizeBytes } = serializeStoreBackup(state);
-      const res = await saveBackupToUsbOrPicker(filename, json);
+      const { filename, content, sizeBytes, format } = buildBackupPayload();
+      const res = await saveBackupToUsbOrPicker(filename, content, format);
       setHistory(
         recordBackupHistory({
           destination: 'usb',
           filename: res.filename,
           sizeBytes,
+          format,
           locationNote: res.savedDirectly ? 'ذخیره مستقیم در مسیر انتخابی' : 'دانلود برای کپی روی فلش',
         })
       );
@@ -276,10 +311,10 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
     setBusyKey('gdrive_upload');
     setGdriveError(null);
     try {
-      const { filename, json, sizeBytes } = serializeStoreBackup(state);
+      const { filename, content, sizeBytes, format } = buildBackupPayload();
       const uploaded = await uploadBackupToGoogleDrive(
         filename,
-        json,
+        content,
         driveFolderName || undefined
       );
       setHistory(
@@ -287,6 +322,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
           destination: 'google_drive',
           filename: uploaded.name || filename,
           sizeBytes,
+          format,
           locationNote: driveFolderName
             ? `Google Drive / ${driveFolderName}`
             : gdriveUserEmail || 'Google Drive',
@@ -377,12 +413,12 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
     setBusyKey('dropbox_upload');
     setDropboxError(null);
     try {
-      const { filename, json, sizeBytes } = serializeStoreBackup(state);
+      const { filename, content, sizeBytes, format } = buildBackupPayload();
       const resp = await fetch('/api/dropbox/upload', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ filename, content: json, folderPath: dropboxFolderPath }),
+        body: JSON.stringify({ filename, content, folderPath: dropboxFolderPath }),
       });
       const data = (await resp.json()) as {
         ok?: boolean;
@@ -400,6 +436,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
           destination: 'dropbox',
           filename: data.name || filename,
           sizeBytes,
+          format,
           locationNote: data.pathDisplay || dropboxFolderPath,
         })
       );
@@ -439,6 +476,50 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
         size="2xl"
       >
         <div className="space-y-5">
+          {/* Backup Format & SQL Engine Bar */}
+          <div className="bg-white border border-slate-200 rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2 text-slate-700 font-semibold">
+              <Database className="w-4 h-4 text-teal-700 shrink-0" />
+              <span>فرمت پشتیبان‌گیری (فلش و فضای ابری):</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setBackupFormat('json')}
+                  className={`px-3 py-1.5 rounded-md font-bold transition-colors ${
+                    backupFormat === 'json'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  JSON (.json)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setBackupFormat('sql')}
+                  className={`px-3 py-1.5 rounded-md font-bold transition-colors ${
+                    backupFormat === 'sql'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  SQL (.sql)
+                </button>
+              </div>
+              <select
+                value={sqlEngine}
+                onChange={(e) => setSqlEngine(e.target.value as SqlEngine)}
+                aria-label="نوع موتور SQL برای پشتیبان"
+                className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-medium text-slate-800 focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+              >
+                <option value="mssql">SQL Server (.sql)</option>
+                <option value="postgresql">PostgreSQL (.sql)</option>
+                <option value="mysql">MySQL / MariaDB (.sql)</option>
+              </select>
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {/* 1. Local System */}
             <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-4">
@@ -449,31 +530,39 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">سیستم محلی (کامپیوتر / موبایل)</h3>
                   <p className="text-xs text-slate-500 mt-1 leading-relaxed">
-                    دریافت فوری فایل پشتیبان JSON در پوشه دانلودها یا بازیابی از فایل ذخیره‌شده.
+                    دانلود فوری فایل پشتیبان با فرمت JSON یا اسکریپت کامل SQL (شامل جداول و داده‌ها) و بازیابی از هر دو فرمت.
                   </p>
                 </div>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleLocalBackup}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+                  onClick={() => handleLocalBackup('json')}
+                  className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
                 >
                   <Download className="w-4 h-4" />
-                  <span>دانلود پشتیبان</span>
+                  <span>دانلود JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLocalBackup('sql')}
+                  className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-lg transition-colors"
+                >
+                  <Database className="w-4 h-4" />
+                  <span>دانلود SQL (.sql)</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => localFileInputRef.current?.click()}
-                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors"
+                  className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg transition-colors"
                 >
                   <Upload className="w-4 h-4" />
-                  <span>بازیابی از فایل</span>
+                  <span>بازیابی (.json / .sql)</span>
                 </button>
                 <input
                   ref={localFileInputRef}
                   type="file"
-                  accept="application/json"
+                  accept=".json,.sql,application/json,application/sql,text/plain"
                   onChange={handleLocalRestoreInput}
                   className="hidden"
                 />

@@ -57,12 +57,16 @@ interface ReportsViewProps {
   activeCategory: ReportCategory;
   onCategoryChange: (category: ReportCategory) => void;
   allowedCategories?: ReportCategory[];
+  lockedReportId?: string;
+  onOpenReportInNewTab?: (report: { id: string; title: string; category: ReportCategory }) => void;
 }
 
 export const ReportsView: React.FC<ReportsViewProps> = ({
   activeCategory,
   onCategoryChange,
   allowedCategories,
+  lockedReportId,
+  onOpenReportInNewTab,
 }) => {
   const { state, notify } = useStore();
   const allReports = useMemo(() => buildAllBuiltInReports(state), [state]);
@@ -121,6 +125,120 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   };
 
   const meta = REPORT_CATEGORY_META[activeCategory];
+  const lockedReport = useMemo(
+    () => (lockedReportId ? allReports.find((r) => r.id === lockedReportId) ?? null : null),
+    [allReports, lockedReportId]
+  );
+
+  // Dedicated single-report tab mode: show ONLY the selected report table cleanly
+  if (lockedReportId) {
+    return (
+      <div className="space-y-4">
+        {lockedReport ? (
+          <ReportDataTable
+            reportKey={lockedReport.id}
+            title={lockedReport.title}
+            description={lockedReport.description}
+            columns={lockedReport.columns}
+            rows={lockedReport.rows}
+            dateColumnKey={lockedReport.dateColumnKey}
+            quickFilters={lockedReport.quickFilters}
+            defaultSort={lockedReport.defaultSort}
+            kpis={lockedReport.kpis}
+            onOpenInvoice={handleOpenInvoice}
+            onOpenVoucher={handleOpenVoucher}
+            onOpenCheck={handleOpenCheck}
+          />
+        ) : (
+          <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-xs text-slate-500">
+            گزارش انتخاب‌شده یافت نشد یا در دسترس نیست.
+          </div>
+        )}
+
+        <InvoicePreviewModal
+          invoice={previewInvoice}
+          onClose={() => setPreviewInvoice(null)}
+        />
+        <JournalVoucherPreviewModal
+          voucher={previewVoucher}
+          onClose={() => setPreviewVoucher(null)}
+          onOpenInvoice={handleOpenInvoice}
+          onOpenCheck={handleOpenCheck}
+        />
+        <Modal
+          open={Boolean(previewCheck)}
+          onClose={() => setPreviewCheck(null)}
+          title={previewCheck ? `مشخصات چک ${toPersianDigits(previewCheck.serialNumber)}` : 'مشخصات چک'}
+          size="md"
+        >
+          {previewCheck && (
+            <div className="space-y-3 text-xs">
+              <div className="space-y-2.5">
+                <div className="flex justify-between py-1.5 border-b border-slate-100">
+                  <span className="text-slate-500">نوع چک:</span>
+                  <span className="font-semibold text-slate-900">
+                    {previewCheck.type === 'received' ? 'چک دریافتی' : 'چک پرداختی'}
+                  </span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100">
+                  <span className="text-slate-500">طرف حساب:</span>
+                  <span className="font-bold text-slate-900">{previewCheck.contactName}</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100">
+                  <span className="text-slate-500">مبلغ:</span>
+                  <span className="font-bold text-teal-800 tabular-nums">{formatToman(previewCheck.amount)}</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100">
+                  <span className="text-slate-500">بانک:</span>
+                  <span className="text-slate-800">{previewCheck.bankName}</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100">
+                  <span className="text-slate-500">سررسید:</span>
+                  <span className="text-slate-800 tabular-nums">{formatJalaliDate(previewCheck.dueDate)}</span>
+                </div>
+                <div className="flex justify-between py-1.5">
+                  <span className="text-slate-500">وضعیت:</span>
+                  <span className="font-semibold text-slate-900">
+                    {getCheckStatusLabel(previewCheck.type, previewCheck.status)}
+                  </span>
+                </div>
+              </div>
+              {(previewCheck.linkedInvoiceId || previewCheck.journalVoucherId) && (
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
+                  {previewCheck.linkedInvoiceId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const id = previewCheck.linkedInvoiceId!;
+                        setPreviewCheck(null);
+                        handleOpenInvoice(id);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100"
+                    >
+                      مشاهده فاکتور مرتبط
+                    </button>
+                  )}
+                  {previewCheck.journalVoucherId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const id = previewCheck.journalVoucherId!;
+                        setPreviewCheck(null);
+                        handleOpenVoucher(id);
+                      }}
+                      className="px-3 py-1.5 text-xs font-medium text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100"
+                    >
+                      مشاهده سند حسابداری
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </Modal>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5">
@@ -200,16 +318,27 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
           {/* Sub-report Selector Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 no-print">
             {categoryReports.map((rep) => {
-              const selected = activeReport?.id === rep.id;
+              const selected = !onOpenReportInNewTab && activeReport?.id === rep.id;
               return (
                 <button
                   key={rep.id}
                   type="button"
-                  onClick={() => setSelectedReportId(rep.id)}
+                  onClick={() => {
+                    if (onOpenReportInNewTab) {
+                      onOpenReportInNewTab({
+                        id: rep.id,
+                        title: rep.title,
+                        category: rep.category,
+                      });
+                    } else {
+                      setSelectedReportId(rep.id);
+                    }
+                  }}
+                  title={onOpenReportInNewTab ? `باز کردن «${rep.title}» در تب جدید` : rep.title}
                   className={`text-right rounded-xl border p-3 transition-colors ${
                     selected
                       ? 'bg-teal-50 border-teal-400 shadow-xs'
-                      : 'bg-white border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                      : 'bg-white border-slate-200 hover:border-teal-300 hover:bg-teal-50/30'
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
@@ -238,8 +367,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             })}
           </div>
 
-          {/* Active Report Table */}
-          {activeReport && (
+          {/* Active Report Table (only shown inline when single-report tab mode is not active) */}
+          {!onOpenReportInNewTab && activeReport && (
             <ReportDataTable
               reportKey={activeReport.id}
               title={activeReport.title}

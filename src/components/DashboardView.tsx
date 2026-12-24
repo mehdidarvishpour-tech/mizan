@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
@@ -7,6 +8,7 @@ import {
   Banknote,
   BarChart3,
   BookOpen,
+  CalendarClock,
   Check,
   CloudUpload,
   Columns2,
@@ -16,7 +18,6 @@ import {
   GripVertical,
   LayoutGrid,
   Package,
-  ReceiptText,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -24,6 +25,7 @@ import {
   ShoppingCart,
   Smartphone,
   Square,
+  TrendingUp,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -45,6 +47,8 @@ import {
   formatNumber,
   formatToman,
   getInvoiceSettlementStatus,
+  getPaymentMethodLabel,
+  todayISODate,
 } from '../utils/format';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 
@@ -67,7 +71,6 @@ interface QuickModuleDef {
 }
 
 const QUICK_MODULES: QuickModuleDef[] = [
-  { tab: 'sales', label: 'فاکتور فروش', desc: 'صدور و مدیریت فروش', icon: ReceiptText },
   { tab: 'offline_pos', label: 'فروش آفلاین موبایل', desc: 'ثبت فروش بدون اینترنت', icon: Smartphone },
   { tab: 'purchases', label: 'فاکتور خرید', desc: 'ورود خرید تأمین‌کنندگان', icon: ShoppingCart },
   { tab: 'treasury', label: 'دریافت و پرداخت', desc: 'ثبت عملیات خزانه‌داری', icon: ArrowLeftRight },
@@ -78,6 +81,7 @@ const QUICK_MODULES: QuickModuleDef[] = [
     icon: UserCheck,
   },
   { tab: 'checks', label: 'مدیریت چک‌ها', desc: 'چک‌های دریافتی و پرداختی', icon: FileCheck2 },
+  { tab: 'stocktaking', label: 'انبارگردانی و حواله‌ها', desc: 'شمارش، مغایرت و قیمت‌گذاری', icon: Package },
   { tab: 'journal_vouchers', label: 'اسناد حسابداری', desc: 'دفتر اسناد دوبل خودکار', icon: BookOpen },
   { tab: 'inventory', label: 'کالا و موجودی', desc: 'کنترل انبار و کاردکس', icon: Package },
   { tab: 'contacts', label: 'اشخاص', desc: 'مشتریان و فروشندگان', icon: Users },
@@ -89,6 +93,8 @@ const QUICK_MODULES: QuickModuleDef[] = [
 type DashboardWidgetId =
   | 'welcome_shortcuts'
   | 'kpi_strip'
+  | 'check_reminders'
+  | 'management_charts'
   | 'sales_chart'
   | 'low_stock'
   | 'outstanding'
@@ -108,6 +114,8 @@ interface PersistedDashboardLayout {
 const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
   welcome_shortcuts: 'خوش‌آمدگویی و دسترسی سریع ماژول‌ها',
   kpi_strip: 'آمار کلیدی فروشگاه',
+  check_reminders: 'یادآوری سررسید چک‌ها',
+  management_charts: 'نمودارهای مدیریتی و تحلیلی',
   sales_chart: 'نمودار روند خرید و فروش ۷ روز اخیر',
   low_stock: 'هشدار کنترل موجودی انبار',
   outstanding: 'حساب‌های باز (مطالبات و بدهی‌ها)',
@@ -117,10 +125,12 @@ const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
 const DEFAULT_WIDGET_LAYOUT: DashboardWidgetLayoutItem[] = [
   { id: 'welcome_shortcuts', visible: true, span: 'full' },
   { id: 'kpi_strip', visible: true, span: 'full' },
+  { id: 'check_reminders', visible: true, span: 'half' },
   { id: 'sales_chart', visible: true, span: 'half' },
+  { id: 'management_charts', visible: true, span: 'full' },
   { id: 'low_stock', visible: true, span: 'half' },
   { id: 'outstanding', visible: true, span: 'half' },
-  { id: 'recent_invoices', visible: true, span: 'half' },
+  { id: 'recent_invoices', visible: true, span: 'full' },
 ];
 
 function getLayoutStorageKey(userId: string): string {
@@ -185,6 +195,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const { state, notify } = useStore();
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
+  const [chartRange, setChartRange] = useState<7 | 30>(7);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
   const [editMode, setEditMode] = useState(false);
   const [layout, setLayout] = useState<PersistedDashboardLayout>(() =>
@@ -216,6 +227,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     permissions.treasury_view || permissions.treasury_receipt || permissions.treasury_payment;
   const canSeeInventory = permissions.inventory_view;
   const canSeeContacts = permissions.contacts_view || permissions.contacts_manage;
+  const canSeeChecks = permissions.checks_view || permissions.checks_manage;
 
   const accessibleModules = useMemo(() => {
     const allowedMap = new Map(
@@ -383,6 +395,133 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       .slice(0, 6);
   }, [state.invoices, canSeeSales, canSeePurchases]);
 
+  const checkReminderData = useMemo(() => {
+    const today = todayISODate();
+    const todayMs = new Date(`${today}T00:00:00`).getTime();
+    const activeChecks = (state.checks ?? []).filter(
+      (c) => c.status !== 'cleared' && c.status !== 'cancelled'
+    );
+
+    const diffDays = (iso: string) => {
+      const ms = new Date(`${iso}T00:00:00`).getTime();
+      if (Number.isNaN(ms)) return 9999;
+      return Math.round((ms - todayMs) / 86_400_000);
+    };
+
+    const overdue = activeChecks.filter((c) => diffDays(c.dueDate) < 0);
+    const dueToday = activeChecks.filter((c) => diffDays(c.dueDate) === 0);
+    const dueWeek = activeChecks.filter((c) => {
+      const d = diffDays(c.dueDate);
+      return d > 0 && d <= 7;
+    });
+    const dueMonth = activeChecks.filter((c) => {
+      const d = diffDays(c.dueDate);
+      return d > 7 && d <= 30;
+    });
+
+    const urgentList = [...overdue, ...dueToday, ...dueWeek, ...dueMonth]
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate))
+      .slice(0, 5)
+      .map((c) => ({ check: c, daysLeft: diffDays(c.dueDate) }));
+
+    return {
+      overdueCount: overdue.length,
+      overdueSum: overdue.reduce((s, c) => s + c.amount, 0),
+      dueTodayCount: dueToday.length,
+      dueTodaySum: dueToday.reduce((s, c) => s + c.amount, 0),
+      dueWeekCount: dueWeek.length,
+      dueWeekSum: dueWeek.reduce((s, c) => s + c.amount, 0),
+      dueMonthCount: dueMonth.length,
+      dueMonthSum: dueMonth.reduce((s, c) => s + c.amount, 0),
+      totalActive: activeChecks.length,
+      urgentList,
+    };
+  }, [state.checks]);
+
+  const managementChartsData = useMemo(() => {
+    const days = Array.from({ length: chartRange }, (_, idx) => daysAgoISO(chartRange - 1 - idx));
+    const dayMap = new Map<string, { revenue: number; cost: number; profit: number }>();
+    for (const d of days) dayMap.set(d, { revenue: 0, cost: 0, profit: 0 });
+
+    const paymentMap = new Map<string, number>();
+    const categoryMap = new Map<string, number>();
+    const prodCategory = new Map<string, string>();
+    for (const p of state.products) {
+      prodCategory.set(p.id, p.category || 'سایر کالاها');
+    }
+
+    const salesInvoices = state.invoices.filter((i) => i.type === 'sale');
+    for (const inv of salesInvoices) {
+      const bucket = dayMap.get(inv.date);
+      const invCost = inv.items.reduce((s, it) => s + it.unitCost * it.quantity, 0);
+      if (bucket) {
+        bucket.revenue += inv.totalAmount;
+        bucket.cost += invCost;
+        bucket.profit += inv.totalAmount - invCost;
+      }
+
+      const methodKey = inv.paidAmount === 0 ? 'credit' : inv.paymentMethod || 'cash';
+      paymentMap.set(methodKey, (paymentMap.get(methodKey) ?? 0) + inv.totalAmount);
+
+      for (const it of inv.items) {
+        const cat = prodCategory.get(it.productId) ?? 'سایر کالاها';
+        const lineRev = Math.max(0, it.quantity * it.unitPrice - (it.lineDiscount || 0));
+        categoryMap.set(cat, (categoryMap.get(cat) ?? 0) + lineRev);
+      }
+    }
+
+    const trendRows = days.map((date) => {
+      const v = dayMap.get(date) ?? { revenue: 0, cost: 0, profit: 0 };
+      return { date, label: formatJalaliShort(date), ...v };
+    });
+
+    const maxTrend = Math.max(
+      1,
+      ...trendRows.map((r) => Math.max(r.revenue, r.cost, Math.abs(r.profit)))
+    );
+
+    const paymentTotal = Math.max(
+      1,
+      Array.from(paymentMap.values()).reduce((s, v) => s + v, 0)
+    );
+    const paymentShares = Array.from(paymentMap.entries())
+      .map(([method, amount]) => ({
+        method,
+        label: method === 'credit' ? 'نسیه / حساب باز' : getPaymentMethodLabel(method as never),
+        amount,
+        pct: Math.round((amount / paymentTotal) * 100),
+      }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const catTotal = Math.max(
+      1,
+      Array.from(categoryMap.values()).reduce((s, v) => s + v, 0)
+    );
+    const topCategories = Array.from(categoryMap.entries())
+      .map(([name, amount]) => ({
+        name,
+        amount,
+        pct: Math.round((amount / catTotal) * 100),
+      }))
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, 5);
+
+    const totalRevenuePeriod = trendRows.reduce((s, r) => s + r.revenue, 0);
+    const totalProfitPeriod = trendRows.reduce((s, r) => s + r.profit, 0);
+    const marginPct =
+      totalRevenuePeriod > 0 ? Math.round((totalProfitPeriod / totalRevenuePeriod) * 100) : 0;
+
+    return {
+      trendRows,
+      maxTrend,
+      paymentShares,
+      topCategories,
+      totalRevenuePeriod,
+      totalProfitPeriod,
+      marginPct,
+    };
+  }, [state.invoices, state.products, chartRange]);
+
   const activeDayData =
     chartData.rows.find((r) => r.date === hoveredDay) ??
     chartData.rows[chartData.rows.length - 1];
@@ -402,6 +541,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return true;
       case 'kpi_strip':
         return kpiCards.length > 0;
+      case 'check_reminders':
+        return canSeeChecks || canSeeTreasury;
+      case 'management_charts':
+        return canSeeSales || canSeeProfit;
       case 'sales_chart':
         return canSeeSales || canSeePurchases;
       case 'low_stock':
@@ -589,6 +732,327 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             ))}
           </div>
         );
+
+      case 'check_reminders':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl flex flex-col h-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <CalendarClock className="w-4 h-4 text-teal-700 shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold text-slate-900 truncate">یادآوری سررسید چک‌ها</h2>
+                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                    {formatNumber(checkReminderData.totalActive)} چک فعال در جریان
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('checks')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
+              >
+                <span>مدیریت چک‌ها</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 divide-x divide-x-reverse divide-y sm:divide-y-0 divide-slate-100 border-b border-slate-200 text-xs">
+              <div className="p-3">
+                <div className="text-rose-700 font-semibold flex items-center gap-1">
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>سررسیدگذشته</span>
+                </div>
+                <div className="mt-1 text-base font-bold text-slate-900 tabular-nums">
+                  {formatNumber(checkReminderData.overdueCount)}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums truncate">
+                  {formatToman(checkReminderData.overdueSum)}
+                </div>
+              </div>
+              <div className="p-3">
+                <div className="text-amber-700 font-semibold">سررسید امروز</div>
+                <div className="mt-1 text-base font-bold text-slate-900 tabular-nums">
+                  {formatNumber(checkReminderData.dueTodayCount)}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums truncate">
+                  {formatToman(checkReminderData.dueTodaySum)}
+                </div>
+              </div>
+              <div className="p-3">
+                <div className="text-teal-800 font-semibold">تا ۷ روز آینده</div>
+                <div className="mt-1 text-base font-bold text-slate-900 tabular-nums">
+                  {formatNumber(checkReminderData.dueWeekCount)}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums truncate">
+                  {formatToman(checkReminderData.dueWeekSum)}
+                </div>
+              </div>
+              <div className="p-3">
+                <div className="text-slate-600 font-semibold">تا ۳۰ روز آینده</div>
+                <div className="mt-1 text-base font-bold text-slate-900 tabular-nums">
+                  {formatNumber(checkReminderData.dueMonthCount)}
+                </div>
+                <div className="text-[11px] text-slate-500 tabular-nums truncate">
+                  {formatToman(checkReminderData.dueMonthSum)}
+                </div>
+              </div>
+            </div>
+
+            {checkReminderData.urgentList.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-6 text-center">
+                <p className="text-xs font-semibold text-emerald-700">چک نزدیک به سررسید یا معوق وجود ندارد</p>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  یادآور چک‌های دریافتی و پرداختی به‌صورت خودکار این بخش را به‌روز نگه می‌دارد.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 flex-1">
+                {checkReminderData.urgentList.map(({ check, daysLeft }) => {
+                  const statusText =
+                    daysLeft < 0
+                      ? `${formatNumber(Math.abs(daysLeft))} روز گذشته`
+                      : daysLeft === 0
+                        ? 'امروز'
+                        : `${formatNumber(daysLeft)} روز مانده`;
+                  const statusTone =
+                    daysLeft < 0
+                      ? 'text-rose-700'
+                      : daysLeft === 0
+                        ? 'text-amber-700'
+                        : daysLeft <= 7
+                          ? 'text-teal-700'
+                          : 'text-slate-500';
+                  return (
+                    <button
+                      key={check.id}
+                      type="button"
+                      onClick={() => onNavigate('checks')}
+                      className="w-full text-right px-5 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/80 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 truncate">
+                          {check.type === 'received' ? 'دریافتی' : 'پرداختی'} · {check.contactName}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums truncate">
+                          {check.bankName} · سررسید {formatJalaliDate(check.dueDate)}
+                        </div>
+                      </div>
+                      <div className="text-left shrink-0 tabular-nums">
+                        <div className="text-xs font-bold text-slate-900">
+                          {formatToman(check.amount)}
+                        </div>
+                        <div className={`text-[11px] font-semibold ${statusTone}`}>{statusText}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+
+      case 'management_charts': {
+        const {
+          trendRows,
+          maxTrend,
+          paymentShares,
+          topCategories,
+          totalRevenuePeriod,
+          totalProfitPeriod,
+          marginPct,
+        } = managementChartsData;
+        const svgW = 560;
+        const svgH = 160;
+        const padX = 16;
+        const padY = 14;
+        const plotW = svgW - padX * 2;
+        const plotH = svgH - padY * 2;
+        const pointX = (idx: number) =>
+          trendRows.length <= 1 ? padX + plotW / 2 : padX + (idx / (trendRows.length - 1)) * plotW;
+        const pointY = (val: number) => padY + plotH - (Math.max(0, val) / maxTrend) * plotH;
+        const makePolyline = (selector: (r: (typeof trendRows)[number]) => number) =>
+          trendRows.map((r, i) => `${pointX(i).toFixed(1)},${pointY(selector(r)).toFixed(1)}`).join(' ');
+
+        const barColors = ['bg-teal-700', 'bg-slate-700', 'bg-emerald-600', 'bg-amber-600', 'bg-slate-400'];
+
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-5 h-full">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+              <div className="flex items-center gap-2">
+                <TrendingUp className="w-4 h-4 text-teal-700 shrink-0" />
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">نمودارهای مدیریتی و تحلیلی</h2>
+                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                    درآمد دوره: <strong className="text-slate-800">{formatToman(totalRevenuePeriod)}</strong>
+                    {canSeeProfit && (
+                      <>
+                        {' · '}سود ناخالص:{' '}
+                        <strong className={totalProfitPeriod >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
+                          {formatToman(totalProfitPeriod)}
+                        </strong>
+                        {' · '}حاشیه سود: <strong className="text-teal-800">{formatNumber(marginPct)}٪</strong>
+                      </>
+                    )}
+                  </p>
+                </div>
+              </div>
+              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start sm:self-auto">
+                {([7, 30] as const).map((r) => (
+                  <button
+                    key={r}
+                    type="button"
+                    onClick={() => setChartRange(r)}
+                    className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors tabular-nums ${
+                      chartRange === r
+                        ? 'bg-white text-teal-800 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {formatNumber(r)} روز اخیر
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+              {/* Revenue vs Cost vs Profit SVG Trend */}
+              <div className="lg:col-span-6 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-slate-800">روند درآمد، بهای تمام‌شده و سود</span>
+                  <div className="flex items-center gap-3 text-[11px] text-slate-600">
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-0.5 bg-teal-700 inline-block" /> درآمد
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <span className="w-2.5 h-0.5 bg-slate-400 inline-block" /> بها
+                    </span>
+                    {canSeeProfit && (
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2.5 h-0.5 bg-emerald-600 inline-block" /> سود
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="bg-slate-50/70 border border-slate-100 rounded-lg p-3">
+                  <svg viewBox={`0 0 ${svgW} ${svgH}`} className="w-full h-40 overflow-visible" aria-label="نمودار روند درآمد و سود">
+                    {[0.25, 0.5, 0.75, 1].map((g) => {
+                      const y = padY + plotH * (1 - g);
+                      return (
+                        <line
+                          key={g}
+                          x1={padX}
+                          x2={svgW - padX}
+                          y1={y}
+                          y2={y}
+                          stroke="#e2e8f0"
+                          strokeDasharray="3 3"
+                          strokeWidth="1"
+                        />
+                      );
+                    })}
+                    <polyline
+                      fill="none"
+                      stroke="#94a3b8"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={makePolyline((r) => r.cost)}
+                    />
+                    <polyline
+                      fill="none"
+                      stroke="#0f766e"
+                      strokeWidth="2.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={makePolyline((r) => r.revenue)}
+                    />
+                    {canSeeProfit && (
+                      <polyline
+                        fill="none"
+                        stroke="#059669"
+                        strokeWidth="2"
+                        strokeDasharray="5 3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        points={makePolyline((r) => Math.max(0, r.profit))}
+                      />
+                    )}
+                  </svg>
+                  <div className="flex items-center justify-between text-[10px] text-slate-400 tabular-nums mt-1 px-2">
+                    <span>{trendRows[0]?.label}</span>
+                    <span>{trendRows[Math.floor(trendRows.length / 2)]?.label}</span>
+                    <span>{trendRows[trendRows.length - 1]?.label}</span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Payment Method Share */}
+              <div className="lg:col-span-3 space-y-2.5">
+                <div className="text-xs font-bold text-slate-800">ترکیب روش‌های تسویه فروش</div>
+                {paymentShares.length === 0 ? (
+                  <div className="text-xs text-slate-400 py-8 text-center bg-slate-50/70 rounded-lg border border-slate-100">
+                    هنوز فروشی ثبت نشده است.
+                  </div>
+                ) : (
+                  <div className="space-y-3 bg-slate-50/70 border border-slate-100 rounded-lg p-3.5">
+                    {paymentShares.slice(0, 5).map((item, i) => (
+                      <div key={item.method} className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] gap-2">
+                          <span className="font-medium text-slate-700 truncate">{item.label}</span>
+                          <span className="font-bold text-slate-900 tabular-nums shrink-0">
+                            {formatNumber(item.pct)}٪
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${barColors[i % barColors.length]}`}
+                            style={{ width: `${Math.max(4, item.pct)}%` }}
+                          />
+                        </div>
+                        <div className="text-[10px] text-slate-500 tabular-nums">
+                          {formatToman(item.amount)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Top Categories */}
+              <div className="lg:col-span-3 space-y-2.5">
+                <div className="text-xs font-bold text-slate-800">۵ گروه کالای پرفروش</div>
+                {topCategories.length === 0 ? (
+                  <div className="text-xs text-slate-400 py-8 text-center bg-slate-50/70 rounded-lg border border-slate-100">
+                    داده‌ای برای نمایش نیست.
+                  </div>
+                ) : (
+                  <div className="space-y-3 bg-slate-50/70 border border-slate-100 rounded-lg p-3.5">
+                    {topCategories.map((cat, i) => (
+                      <div key={cat.name} className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px] gap-2">
+                          <span className="font-medium text-slate-700 truncate">{cat.name}</span>
+                          <span className="font-bold text-slate-900 tabular-nums shrink-0">
+                            {formatNumber(cat.pct)}٪
+                          </span>
+                        </div>
+                        <div className="h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${barColors[(i + 2) % barColors.length]}`}
+                            style={{ width: `${Math.max(4, cat.pct)}%` }}
+                          />
+                        </div>
+                        <div className="text-[10px] text-slate-500 tabular-nums">
+                          {formatToman(cat.amount)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      }
 
       case 'sales_chart':
         return (

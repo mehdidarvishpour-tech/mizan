@@ -9,18 +9,28 @@ import type {
   CheckRecord,
   CheckStatus,
   Contact,
+  DocumentAttachment,
   FinancialAccount,
+  InventoryVoucher,
+  InventoryVoucherItem,
+  InventoryVoucherKind,
   Invoice,
+  InvoiceChangeLogEntry,
   InvoiceItem,
   InvoiceSettlementLine,
   InvoiceType,
   JournalVoucher,
   PaymentMethod,
   Product,
+  ProductionBom,
+  ProductionOrder,
+  ProductionOrderStatus,
   RestaurantOrderType,
   SalesScreenMode,
   StockMovement,
   StockMovementType,
+  StocktakingLine,
+  StocktakingSession,
   StoreSettings,
   StoreState,
   Transaction,
@@ -96,6 +106,20 @@ import {
   getSqlSyncMetaSnapshot,
 } from '../utils/sqlAutoSync';
 import type { SqlConnectionStatus } from '../../shared/sqlSchema';
+import {
+  buildInvoiceCreatedLog,
+  buildInvoiceDeletedLog,
+  buildInvoiceUpdatedLog,
+} from '../utils/invoiceAudit';
+import {
+  INVENTORY_VOUCHER_KIND_META,
+  computeProductUnitCostByMethod,
+} from '../utils/inventoryValuation';
+import {
+  renderCodingDescription,
+  resolveAccountingCodingSettings,
+  resolveRuleAccounts,
+} from '../utils/accountingCoding';
 
 const STORAGE_KEY = 'mizan_store_accounting_v1';
 
@@ -140,6 +164,7 @@ export interface CreateInvoiceInput {
   cashierId?: string;
   cashierName?: string;
   notes?: string;
+  attachments?: DocumentAttachment[];
 }
 
 export interface CreateTransactionInput {
@@ -232,7 +257,85 @@ interface StoreContextValue {
     invoice?: Invoice;
     voucher?: JournalVoucher;
   };
+  updateInvoice: (
+    id: string,
+    input: CreateInvoiceInput
+  ) => {
+    ok: boolean;
+    error?: string;
+    invoice?: Invoice;
+    changeLog?: InvoiceChangeLogEntry | null;
+  };
+  updateInvoiceAttachments: (id: string, attachments: DocumentAttachment[]) => void;
   deleteInvoice: (id: string) => void;
+
+  // Inventory Vouchers & Stocktaking
+  createInventoryVoucher: (input: {
+    kind: InventoryVoucherKind;
+    date: string;
+    warehouseId: string;
+    items: Array<{
+      productId: string;
+      quantity: number;
+      unitCost?: number;
+      serialNumbers?: string[];
+      size?: string;
+      color?: string;
+      note?: string;
+    }>;
+    reference?: string;
+    notes?: string;
+    attachments?: DocumentAttachment[];
+    createJournalEntry?: boolean;
+  }) => { ok: boolean; error?: string; voucher?: InventoryVoucher };
+  deleteInventoryVoucher: (id: string) => void;
+  createStocktakingSession: (input: {
+    title: string;
+    date: string;
+    warehouseId: string;
+    counterName?: string;
+    supervisorName?: string;
+    notes?: string;
+    productIds?: string[];
+  }) => { ok: boolean; error?: string; session?: StocktakingSession };
+  updateStocktakingSession: (
+    id: string,
+    patch: Partial<Omit<StocktakingSession, 'id' | 'sessionNumber' | 'createdAt'>>
+  ) => void;
+  reconcileStocktakingSession: (id: string) => {
+    ok: boolean;
+    error?: string;
+    surplusVoucherId?: string;
+    shortageVoucherId?: string;
+    journalVoucherNumber?: string;
+  };
+  deleteStocktakingSession: (id: string) => void;
+
+  // Manufacturing (BOM & Production Orders)
+  addProductionBom: (
+    input: Omit<ProductionBom, 'id' | 'createdAt'>
+  ) => { ok: boolean; error?: string; bom?: ProductionBom };
+  updateProductionBom: (
+    id: string,
+    patch: Partial<Omit<ProductionBom, 'id' | 'createdAt'>>
+  ) => void;
+  deleteProductionBom: (id: string) => void;
+  createProductionOrder: (input: {
+    date: string;
+    bomId: string;
+    plannedQty: number;
+    rawWarehouseId: string;
+    finishedWarehouseId: string;
+    batchNumber?: string;
+    operator?: string;
+    notes?: string;
+  }) => { ok: boolean; error?: string; order?: ProductionOrder };
+  updateProductionOrderStatus: (id: string, status: ProductionOrderStatus) => void;
+  completeProductionOrder: (
+    id: string,
+    input: { actualQty: number; wasteQty: number; laborCost?: number; overheadCost?: number }
+  ) => { ok: boolean; error?: string };
+  deleteProductionOrder: (id: string) => void;
 
   // Treasury
   addTransaction: (input: CreateTransactionInput) => Transaction | null;
@@ -479,6 +582,13 @@ function loadInitialState(): StoreState {
               ? parsed.users
               : createDefaultUsers(),
           cashierShifts: Array.isArray(parsed.cashierShifts) ? parsed.cashierShifts : [],
+          inventoryVouchers: Array.isArray(parsed.inventoryVouchers) ? parsed.inventoryVouchers : [],
+          stocktakingSessions: Array.isArray(parsed.stocktakingSessions)
+            ? parsed.stocktakingSessions
+            : [],
+          productionBoms: Array.isArray(parsed.productionBoms) ? parsed.productionBoms : [],
+          productionOrders: Array.isArray(parsed.productionOrders) ? parsed.productionOrders : [],
+          invoiceAuditLogs: Array.isArray(parsed.invoiceAuditLogs) ? parsed.invoiceAuditLogs : [],
           ...(() => {
             const finAccounts =
               Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
@@ -1392,8 +1502,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : {};
         })(),
         notes: input.notes?.trim() || undefined,
+        attachments: input.attachments && input.attachments.length > 0 ? input.attachments : undefined,
         createdAt: nowIso,
       };
+      const operatorName =
+        invoice.cashierName ||
+        (() => {
+          const sess = loadActiveSession();
+          return sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined;
+        })() ||
+        'کاربر سیستم';
+      const createdAudit = buildInvoiceCreatedLog(invoice, operatorName);
+      invoice.auditHistory = [createdAudit];
 
       const newMovements: StockMovement[] = invoiceItems.map((item) => {
         const variantSummary = formatInvoiceItemVariants(item);
@@ -1494,6 +1614,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           stockMovements: [...prev.stockMovements, ...newMovements],
           transactions: [...linkedTransactions, ...prev.transactions],
           journalVouchers: [voucher, ...prev.journalVouchers],
+          invoiceAuditLogs: [createdAudit, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500),
         };
       });
 
@@ -1514,10 +1635,279 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     ]
   );
 
+  const updateInvoice = useCallback(
+    (
+      id: string,
+      input: CreateInvoiceInput
+    ): {
+      ok: boolean;
+      error?: string;
+      invoice?: Invoice;
+      changeLog?: InvoiceChangeLogEntry | null;
+    } => {
+      const existing = state.invoices.find((inv) => inv.id === id);
+      if (!existing) return { ok: false, error: 'فاکتور مورد نظر یافت نشد.' };
+      const contact = state.contacts.find((c) => c.id === input.contactId);
+      if (!contact) return { ok: false, error: 'طرف‌حساب انتخاب‌شده یافت نشد.' };
+      if (input.items.length === 0) {
+        return { ok: false, error: 'حداقل یک قلم کالا در فاکتور لازم است.' };
+      }
+
+      const nowIso = new Date().toISOString();
+      const productMap = new Map(state.products.map((p) => [p.id, p]));
+      const invoiceItems: InvoiceItem[] = [];
+      let subtotal = 0;
+
+      for (const raw of input.items) {
+        const prod = productMap.get(raw.productId);
+        if (!prod) continue;
+        if (raw.quantity <= 0) return { ok: false, error: `تعداد کالای «${prod.name}» باید مثبت باشد.` };
+        const cleanDiscount = Math.max(0, Math.min(raw.lineDiscount, raw.unitPrice * raw.quantity));
+        const lineTotal = Math.round(raw.unitPrice * raw.quantity - cleanDiscount);
+        subtotal += lineTotal;
+        invoiceItems.push({
+          productId: prod.id,
+          productName: prod.name,
+          sku: prod.sku,
+          unit: prod.unit,
+          quantity: raw.quantity,
+          unitPrice: Math.round(raw.unitPrice),
+          unitCost: prod.purchasePrice,
+          lineDiscount: Math.round(cleanDiscount),
+          lineTotal,
+          serialNumbers: raw.serialNumbers?.length ? raw.serialNumbers : undefined,
+          size: normalizeVariantToken(raw.size) || undefined,
+          color: normalizeVariantToken(raw.color) || undefined,
+        });
+      }
+
+      if (invoiceItems.length === 0) return { ok: false, error: 'هیچ قلم کالای معتبری یافت نشد.' };
+
+      const discount = Math.max(0, Math.min(Math.round(input.discount), subtotal));
+      const taxableBase = Math.max(0, subtotal - discount);
+      const taxAmount = Math.round((taxableBase * Math.max(0, input.taxPercent)) / 100);
+      const serviceFee = Math.max(0, Math.round(input.serviceFee ?? 0));
+      const hourlyFee = Math.max(0, Math.round(input.hourlyFee ?? 0));
+      const packagingFee = Math.max(0, Math.round(input.packagingFee ?? 0));
+      const deliveryFee = Math.max(0, Math.round(input.deliveryFee ?? 0));
+      const totalAmount = taxableBase + taxAmount + serviceFee + hourlyFee + packagingFee + deliveryFee;
+
+      const normalizedSettlements: InvoiceSettlementLine[] = (input.settlementLines ?? [])
+        .filter((l) => l.amount > 0)
+        .map((l) => ({ ...l, amount: Math.round(l.amount) }));
+      const paidAmount =
+        normalizedSettlements.length > 0
+          ? Math.min(
+              totalAmount,
+              normalizedSettlements.reduce((s, l) => s + l.amount, 0)
+            )
+          : Math.min(totalAmount, Math.max(0, Math.round(input.paidAmount)));
+
+      const primarySettlement = normalizedSettlements[0];
+      const sess = loadActiveSession();
+      const operatorName =
+        (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
+        existing.cashierName ||
+        'کاربر سیستم';
+
+      const updated: Invoice = {
+        ...existing,
+        date: input.date,
+        contactId: contact.id,
+        contactName: contact.name,
+        items: invoiceItems,
+        subtotal,
+        discount,
+        taxPercent: input.taxPercent,
+        taxAmount,
+        serviceFee: serviceFee > 0 ? serviceFee : undefined,
+        hourlyFee: hourlyFee > 0 ? hourlyFee : undefined,
+        packagingFee: packagingFee > 0 ? packagingFee : undefined,
+        deliveryFee: deliveryFee > 0 ? deliveryFee : undefined,
+        totalAmount,
+        paidAmount,
+        paymentMethod: primarySettlement?.method ?? input.paymentMethod,
+        financialAccountId: primarySettlement?.financialAccountId ?? input.financialAccountId,
+        financialAccountName:
+          normalizedSettlements.length > 1
+            ? 'چندحسابی / ترکیبی'
+            : primarySettlement?.financialAccountName ?? input.financialAccountName,
+        settlementLines:
+          normalizedSettlements.length > 0 ? normalizedSettlements : existing.settlementLines,
+        notes: input.notes?.trim() || undefined,
+        attachments: input.attachments !== undefined ? input.attachments : existing.attachments,
+        updatedAt: nowIso,
+      };
+
+      const changeLog = buildInvoiceUpdatedLog(existing, updated, operatorName);
+      updated.auditHistory = changeLog
+        ? [changeLog, ...(existing.auditHistory ?? [])]
+        : existing.auditHistory ?? [];
+
+      const journalBuilt = buildInvoiceJournalLines({
+        invoiceType: updated.type,
+        invoiceNumber: updated.invoiceNumber,
+        contactName: contact.name,
+        subtotal,
+        discount,
+        taxAmount,
+        serviceFee,
+        hourlyFee,
+        packagingFee,
+        deliveryFee,
+        settlementLines: updated.settlementLines ?? [],
+        financialAccounts: state.financialAccounts,
+      });
+
+      setState((prev) => {
+        // Reverse previous invoice stock/variants, then apply updated invoice
+        const deltaMap = new Map<string, number>();
+        const oldByProd = new Map<string, InvoiceItem[]>();
+        const newByProd = new Map<string, InvoiceItem[]>();
+        for (const it of existing.items) {
+          const rev = existing.type === 'sale' ? it.quantity : -it.quantity;
+          deltaMap.set(it.productId, (deltaMap.get(it.productId) ?? 0) + rev);
+          const arr = oldByProd.get(it.productId) ?? [];
+          arr.push(it);
+          oldByProd.set(it.productId, arr);
+        }
+        for (const it of updated.items) {
+          const app = updated.type === 'sale' ? -it.quantity : it.quantity;
+          deltaMap.set(it.productId, (deltaMap.get(it.productId) ?? 0) + app);
+          const arr = newByProd.get(it.productId) ?? [];
+          arr.push(it);
+          newByProd.set(it.productId, arr);
+        }
+
+        const updatedProducts = prev.products.map((prod) => {
+          const delta = deltaMap.get(prod.id);
+          if (delta === undefined) return prod;
+          let patched = prod;
+          const oldItems = oldByProd.get(prod.id);
+          if (oldItems?.length) {
+            patched = {
+              ...patched,
+              ...reverseInvoiceItemsFromProductVariants(
+                patched,
+                existing.type,
+                existing.invoiceNumber,
+                oldItems
+              ),
+            };
+          }
+          const newItems = newByProd.get(prod.id);
+          if (newItems?.length) {
+            patched = {
+              ...patched,
+              ...applyInvoiceItemsToProductVariants(patched, updated.type, newItems, {
+                invoiceNumber: updated.invoiceNumber,
+                date: updated.date,
+                contactName: contact.name,
+              }),
+            };
+          }
+          return {
+            ...patched,
+            stock: Math.max(0, patched.stock + delta),
+          };
+        });
+
+        const nextMovements: StockMovement[] = updated.items.map((item) => {
+          const vSum = formatInvoiceItemVariants(item);
+          return {
+            id: generateId('sm'),
+            date: updated.date,
+            productId: item.productId,
+            productName: item.productName,
+            type: updated.type === 'sale' ? 'sale' : 'purchase',
+            quantityDelta: updated.type === 'sale' ? -item.quantity : item.quantity,
+            unitPrice: item.unitPrice,
+            referenceNumber: updated.invoiceNumber,
+            serialNumbers: item.serialNumbers,
+            size: item.size,
+            color: item.color,
+            note: `ویرایش ${updated.type === 'sale' ? 'فروش به' : 'خرید از'} ${contact.name}${vSum ? ` (${vSum})` : ''}`,
+            createdAt: nowIso,
+          };
+        });
+
+        const nextVouchers = prev.journalVouchers.map((jv) =>
+          jv.linkedInvoiceId === updated.id
+            ? {
+                ...jv,
+                date: updated.date,
+                contactId: contact.id,
+                contactName: contact.name,
+                lines: journalBuilt.lines,
+                totalDebit: journalBuilt.totalDebit,
+                totalCredit: journalBuilt.totalCredit,
+                isBalanced: journalBuilt.isBalanced,
+              }
+            : jv
+        );
+
+        return {
+          ...prev,
+          products: updatedProducts,
+          invoices: prev.invoices.map((inv) => (inv.id === id ? updated : inv)),
+          stockMovements: [
+            ...prev.stockMovements.filter((m) => m.referenceNumber !== existing.invoiceNumber),
+            ...nextMovements,
+          ],
+          journalVouchers: nextVouchers,
+          invoiceAuditLogs: changeLog
+            ? [changeLog, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500)
+            : prev.invoiceAuditLogs ?? [],
+        };
+      });
+
+      notify(
+        changeLog
+          ? `فاکتور ${updated.invoiceNumber} ویرایش و ${toPersianDigits(changeLog.diffs.length)} تغییر در لاگ ثبت شد.`
+          : `فاکتور ${updated.invoiceNumber} بدون تغییر جدید ذخیره شد.`
+      );
+      return { ok: true, invoice: updated, changeLog };
+    },
+    [state.invoices, state.contacts, state.products, state.financialAccounts, state.users, notify]
+  );
+
+  const updateInvoiceAttachments = useCallback(
+    (id: string, attachments: DocumentAttachment[]) => {
+      const existing = state.invoices.find((inv) => inv.id === id);
+      if (!existing) return;
+      const sess = loadActiveSession();
+      const operatorName =
+        (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
+        'کاربر سیستم';
+      const updated: Invoice = {
+        ...existing,
+        attachments: attachments.length > 0 ? attachments : undefined,
+        updatedAt: new Date().toISOString(),
+      };
+      const log = buildInvoiceUpdatedLog(existing, updated, operatorName);
+      if (log) updated.auditHistory = [log, ...(existing.auditHistory ?? [])];
+
+      setState((prev) => ({
+        ...prev,
+        invoices: prev.invoices.map((inv) => (inv.id === id ? updated : inv)),
+        invoiceAuditLogs: log
+          ? [log, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500)
+          : prev.invoiceAuditLogs ?? [],
+      }));
+      notify('پیوست‌های فاکتور به‌روزرسانی شد.');
+    },
+    [state.invoices, state.users, notify]
+  );
+
   const deleteInvoice = useCallback(
     (id: string) => {
       const target = state.invoices.find((inv) => inv.id === id);
       if (!target) return;
+      const sess = loadActiveSession();
+      const operatorName =
+        (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
+        'کاربر سیستم';
+      const deletedLog = buildInvoiceDeletedLog(target, operatorName);
 
       setState((prev) => {
         const reverseDelta = new Map<string, number>();
@@ -1556,12 +1946,730 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           ),
           transactions: prev.transactions.filter((tx) => tx.linkedInvoiceId !== id),
           journalVouchers: prev.journalVouchers.filter((jv) => jv.linkedInvoiceId !== id),
+          invoiceAuditLogs: [deletedLog, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500),
         };
       });
 
-      notify(`فاکتور ${target.invoiceNumber} و سند حسابداری مرتبط ابطال و موجودی اصلاح شد.`, 'info');
+      notify(`فاکتور ${target.invoiceNumber} و سند حسابداری مرتبط ابطال و در لاگ ثبت شد.`, 'info');
     },
-    [state.invoices, notify]
+    [state.invoices, state.users, notify]
+  );
+
+  // ==================== Inventory Vouchers & Stocktaking ====================
+
+  const createInventoryVoucher = useCallback(
+    (input: {
+      kind: InventoryVoucherKind;
+      date: string;
+      warehouseId: string;
+      items: Array<{
+        productId: string;
+        quantity: number;
+        unitCost?: number;
+        serialNumbers?: string[];
+        size?: string;
+        color?: string;
+        note?: string;
+      }>;
+      reference?: string;
+      notes?: string;
+      attachments?: DocumentAttachment[];
+      createJournalEntry?: boolean;
+    }): { ok: boolean; error?: string; voucher?: InventoryVoucher } => {
+      const wh = state.warehouses.find((w) => w.id === input.warehouseId);
+      if (!wh) return { ok: false, error: 'انبار انتخاب‌شده یافت نشد.' };
+      const validRaw = input.items.filter((it) => it.quantity > 0);
+      if (validRaw.length === 0) return { ok: false, error: 'حداقل یک قلم کالا با تعداد مثبت وارد کنید.' };
+
+      const valuationMethod = state.settings.inventoryConfig?.valuationMethod ?? 'weighted_avg';
+      const codingCfg = resolveAccountingCodingSettings(state.settings);
+      const kindMeta = INVENTORY_VOUCHER_KIND_META[input.kind];
+      const nowIso = new Date().toISOString();
+      const seq = (state.inventoryVouchers?.length ?? 0) + 1001;
+      const voucherNumber = `${kindMeta.direction === 'in' ? 'ر' : 'ح'}-${toPersianDigits(seq)}`;
+
+      const items: InventoryVoucherItem[] = [];
+      let totalValue = 0;
+      for (const raw of validRaw) {
+        const prod = state.products.find((p) => p.id === raw.productId);
+        if (!prod) continue;
+        const unitCost =
+          raw.unitCost !== undefined && raw.unitCost > 0
+            ? Math.round(raw.unitCost)
+            : computeProductUnitCostByMethod(prod, valuationMethod, state.invoices, state.stockMovements);
+        const lineValue = Math.round(unitCost * raw.quantity);
+        totalValue += lineValue;
+        items.push({
+          productId: prod.id,
+          productName: prod.name,
+          sku: prod.sku,
+          unit: prod.unit,
+          quantity: raw.quantity,
+          unitCost,
+          lineValue,
+          serialNumbers: raw.serialNumbers?.length ? raw.serialNumbers : undefined,
+          size: raw.size,
+          color: raw.color,
+          note: raw.note,
+        });
+      }
+
+      if (items.length === 0) return { ok: false, error: 'کالای معتبری در حواله یافت نشد.' };
+
+      const sess = loadActiveSession();
+      const operatorName =
+        (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
+        'کاربر سیستم';
+
+      const opKey =
+        input.kind === 'receipt' || input.kind === 'return_in'
+          ? 'inventory_in'
+          : input.kind === 'waste'
+            ? 'inventory_waste'
+            : input.kind === 'stocktake_surplus'
+              ? 'stocktake_surplus'
+              : input.kind === 'stocktake_shortage'
+                ? 'stocktake_shortage'
+                : input.kind === 'production_consume'
+                  ? 'production_consume'
+                  : input.kind === 'production_output'
+                    ? 'production_output'
+                    : 'inventory_out';
+
+      const { rule, debitCode, debitName, creditCode, creditName } = resolveRuleAccounts(
+        opKey,
+        state.settings,
+        state.accounts
+      );
+
+      const shouldPostJv =
+        (input.createJournalEntry ?? (codingCfg.autoPostInventory && rule.autoCreateVoucher)) &&
+        totalValue > 0;
+
+      let jv: JournalVoucher | undefined;
+      if (shouldPostJv) {
+        const desc = renderCodingDescription(rule.descriptionTemplate, {
+          ref: voucherNumber,
+          warehouse: wh.name,
+        });
+        jv = {
+          id: generateId('jv'),
+          voucherNumber: getNextJournalVoucherNumber(state.journalVouchers),
+          date: input.date,
+          source: 'stock_adjustment',
+          description: desc || `${kindMeta.label} ${voucherNumber}`,
+          lines: [
+            {
+              id: 'jel-1',
+              accountCode: debitCode,
+              accountName: debitName,
+              description: desc || kindMeta.label,
+              debit: totalValue,
+              credit: 0,
+            },
+            {
+              id: 'jel-2',
+              accountCode: creditCode,
+              accountName: creditName,
+              description: desc || kindMeta.label,
+              debit: 0,
+              credit: totalValue,
+            },
+          ],
+          totalDebit: totalValue,
+          totalCredit: totalValue,
+          isBalanced: true,
+          createdAt: nowIso,
+        };
+      }
+
+      const voucher: InventoryVoucher = {
+        id: generateId('iv'),
+        voucherNumber,
+        kind: input.kind,
+        date: input.date,
+        branchId: wh.branchId,
+        warehouseId: wh.id,
+        warehouseName: wh.name,
+        items,
+        totalValue,
+        valuationMethod,
+        reference: input.reference?.trim() || undefined,
+        journalVoucherId: jv?.id,
+        journalVoucherNumber: jv?.voucherNumber,
+        notes: input.notes?.trim() || undefined,
+        attachments: input.attachments?.length ? input.attachments : undefined,
+        createdBy: operatorName,
+        createdAt: nowIso,
+      };
+
+      const sign = kindMeta.direction === 'in' ? 1 : -1;
+      const moveType: StockMovementType =
+        input.kind === 'waste'
+          ? 'waste'
+          : input.kind === 'return_out'
+            ? 'supplier_return'
+            : sign > 0
+              ? 'adjustment_in'
+              : 'adjustment_out';
+
+      const newMoves: StockMovement[] = items.map((it) => ({
+        id: generateId('sm'),
+        date: input.date,
+        productId: it.productId,
+        productName: it.productName,
+        type: moveType,
+        quantityDelta: sign * it.quantity,
+        unitPrice: it.unitCost,
+        referenceNumber: voucherNumber,
+        journalVoucherId: jv?.id,
+        journalVoucherNumber: jv?.voucherNumber,
+        note: `${kindMeta.label} — ${wh.name}${input.notes ? ` (${input.notes})` : ''}`,
+        createdAt: nowIso,
+      }));
+
+      setState((prev) => {
+        const deltaByProd = new Map<string, number>();
+        for (const it of items) {
+          deltaByProd.set(it.productId, (deltaByProd.get(it.productId) ?? 0) + sign * it.quantity);
+        }
+        const locKey = makeLocationKey(wh.id);
+        return {
+          ...prev,
+          products: prev.products.map((p) => {
+            const d = deltaByProd.get(p.id);
+            if (d === undefined) return p;
+            const prevLoc = p.locationStock?.[locKey] ?? 0;
+            return {
+              ...p,
+              stock: Math.max(0, p.stock + d),
+              locationStock: { ...(p.locationStock ?? {}), [locKey]: Math.max(0, prevLoc + d) },
+            };
+          }),
+          inventoryVouchers: [voucher, ...(prev.inventoryVouchers ?? [])],
+          stockMovements: [...prev.stockMovements, ...newMoves],
+          journalVouchers: jv ? [jv, ...prev.journalVouchers] : prev.journalVouchers,
+        };
+      });
+
+      notify(
+        `${kindMeta.label} شماره ${voucherNumber}${jv ? ` همراه با سند ${jv.voucherNumber}` : ''} ثبت شد.`
+      );
+      return { ok: true, voucher };
+    },
+    [
+      state.warehouses,
+      state.products,
+      state.settings,
+      state.invoices,
+      state.stockMovements,
+      state.inventoryVouchers,
+      state.journalVouchers,
+      state.accounts,
+      state.users,
+      notify,
+    ]
+  );
+
+  const deleteInventoryVoucher = useCallback(
+    (id: string) => {
+      const target = (state.inventoryVouchers ?? []).find((v) => v.id === id);
+      if (!target) return;
+      const meta = INVENTORY_VOUCHER_KIND_META[target.kind];
+      const reverseSign = meta.direction === 'in' ? -1 : 1;
+      const locKey = makeLocationKey(target.warehouseId);
+
+      setState((prev) => {
+        const revMap = new Map<string, number>();
+        for (const it of target.items) {
+          revMap.set(it.productId, (revMap.get(it.productId) ?? 0) + reverseSign * it.quantity);
+        }
+        return {
+          ...prev,
+          products: prev.products.map((p) => {
+            const d = revMap.get(p.id);
+            if (d === undefined) return p;
+            const curLoc = p.locationStock?.[locKey] ?? 0;
+            return {
+              ...p,
+              stock: Math.max(0, p.stock + d),
+              locationStock: { ...(p.locationStock ?? {}), [locKey]: Math.max(0, curLoc + d) },
+            };
+          }),
+          inventoryVouchers: (prev.inventoryVouchers ?? []).filter((v) => v.id !== id),
+          stockMovements: prev.stockMovements.filter(
+            (m) => m.referenceNumber !== target.voucherNumber
+          ),
+          journalVouchers: target.journalVoucherId
+            ? prev.journalVouchers.filter((jv) => jv.id !== target.journalVoucherId)
+            : prev.journalVouchers,
+        };
+      });
+      notify(`حواله ${target.voucherNumber} حذف و موجودی انبار اصلاح شد.`, 'info');
+    },
+    [state.inventoryVouchers, notify]
+  );
+
+  const createStocktakingSession = useCallback(
+    (input: {
+      title: string;
+      date: string;
+      warehouseId: string;
+      counterName?: string;
+      supervisorName?: string;
+      notes?: string;
+      productIds?: string[];
+    }): { ok: boolean; error?: string; session?: StocktakingSession } => {
+      const wh = state.warehouses.find((w) => w.id === input.warehouseId);
+      if (!wh) return { ok: false, error: 'انبار انتخاب‌شده یافت نشد.' };
+      const branch = wh.branchId ? state.branches?.find((b) => b.id === wh.branchId) : undefined;
+      const valuationMethod = state.settings.inventoryConfig?.valuationMethod ?? 'weighted_avg';
+      const nowIso = new Date().toISOString();
+      const seq = (state.stocktakingSessions?.length ?? 0) + 101;
+      const sessionNumber = `اگ-${toPersianDigits(seq)}`;
+
+      const selectedProducts =
+        input.productIds && input.productIds.length > 0
+          ? state.products.filter((p) => input.productIds!.includes(p.id))
+          : state.products.filter((p) => {
+              const prodWh = resolveProductWarehouse(p, state.warehouses);
+              return !prodWh || prodWh.id === wh.id;
+            });
+      const finalProducts = selectedProducts.length > 0 ? selectedProducts : state.products;
+
+      const lines: StocktakingLine[] = finalProducts.map((p, idx) => {
+        const locKey = makeLocationKey(wh.id);
+        const sysQty =
+          p.locationStock && Object.prototype.hasOwnProperty.call(p.locationStock, locKey)
+            ? p.locationStock[locKey]
+            : p.stock;
+        const unitCost = computeProductUnitCostByMethod(
+          p,
+          valuationMethod,
+          state.invoices,
+          state.stockMovements
+        );
+        return {
+          productId: p.id,
+          productName: p.name,
+          sku: p.sku,
+          unit: p.unit,
+          tagNumber: `${seq}-${String(idx + 1).padStart(3, '0')}`,
+          aisle: p.aisleNumber,
+          shelf: p.shelfNumber,
+          systemQty: sysQty,
+          countedQty: null,
+          varianceQty: 0,
+          unitCost,
+          varianceValue: 0,
+        };
+      });
+
+      const sess = loadActiveSession();
+      const creator =
+        (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
+        'کاربر سیستم';
+
+      const session: StocktakingSession = {
+        id: generateId('stk'),
+        sessionNumber,
+        title: input.title.trim() || `انبارگردانی ${wh.name}`,
+        date: input.date,
+        branchId: branch?.id,
+        branchName: branch?.name,
+        warehouseId: wh.id,
+        warehouseName: wh.name,
+        valuationMethod,
+        status: 'counting',
+        lines,
+        surplusQtyTotal: 0,
+        shortageQtyTotal: 0,
+        surplusValueTotal: 0,
+        shortageValueTotal: 0,
+        counterName: input.counterName?.trim() || undefined,
+        supervisorName: input.supervisorName?.trim() || undefined,
+        notes: input.notes?.trim() || undefined,
+        createdBy: creator,
+        createdAt: nowIso,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        stocktakingSessions: [session, ...(prev.stocktakingSessions ?? [])],
+      }));
+      notify(`جلسه انبارگردانی ${sessionNumber} برای «${wh.name}» با ${toPersianDigits(lines.length)} تگ ایجاد شد.`);
+      return { ok: true, session };
+    },
+    [state.warehouses, state.branches, state.settings, state.products, state.invoices, state.stockMovements, state.stocktakingSessions, state.users, notify]
+  );
+
+  const updateStocktakingSession = useCallback(
+    (
+      id: string,
+      patch: Partial<Omit<StocktakingSession, 'id' | 'sessionNumber' | 'createdAt'>>
+    ) => {
+      setState((prev) => ({
+        ...prev,
+        stocktakingSessions: (prev.stocktakingSessions ?? []).map((s) => {
+          if (s.id !== id) return s;
+          const nextLines = (patch.lines ?? s.lines).map((ln) => {
+            if (ln.countedQty === null || ln.countedQty === undefined) {
+              return { ...ln, varianceQty: 0, varianceValue: 0 };
+            }
+            const diff = ln.countedQty - ln.systemQty;
+            return {
+              ...ln,
+              varianceQty: diff,
+              varianceValue: Math.round(diff * ln.unitCost),
+            };
+          });
+          let surplusQtyTotal = 0;
+          let shortageQtyTotal = 0;
+          let surplusValueTotal = 0;
+          let shortageValueTotal = 0;
+          for (const ln of nextLines) {
+            if (ln.varianceQty > 0) {
+              surplusQtyTotal += ln.varianceQty;
+              surplusValueTotal += ln.varianceValue;
+            } else if (ln.varianceQty < 0) {
+              shortageQtyTotal += Math.abs(ln.varianceQty);
+              shortageValueTotal += Math.abs(ln.varianceValue);
+            }
+          }
+          return {
+            ...s,
+            ...patch,
+            lines: nextLines,
+            surplusQtyTotal,
+            shortageQtyTotal,
+            surplusValueTotal,
+            shortageValueTotal,
+          };
+        }),
+      }));
+    },
+    []
+  );
+
+  const reconcileStocktakingSession = useCallback(
+    (
+      id: string
+    ): {
+      ok: boolean;
+      error?: string;
+      surplusVoucherId?: string;
+      shortageVoucherId?: string;
+      journalVoucherNumber?: string;
+    } => {
+      const session = (state.stocktakingSessions ?? []).find((s) => s.id === id);
+      if (!session) return { ok: false, error: 'جلسه انبارگردانی یافت نشد.' };
+      if (session.status === 'reconciled' || session.status === 'closed') {
+        return { ok: false, error: 'این جلسه قبلاً تسویه و تعدیل شده است.' };
+      }
+
+      const counted = session.lines.filter((ln) => ln.countedQty !== null);
+      if (counted.length === 0) {
+        return { ok: false, error: 'حداقل مقدار شمارش‌شده یک کالا را وارد کنید.' };
+      }
+
+      const surplusItems = counted
+        .filter((ln) => ln.varianceQty > 0)
+        .map((ln) => ({
+          productId: ln.productId,
+          quantity: ln.varianceQty,
+          unitCost: ln.unitCost,
+          note: `تگ ${ln.tagNumber} — اضافی انبارگردانی ${session.sessionNumber}`,
+        }));
+      const shortageItems = counted
+        .filter((ln) => ln.varianceQty < 0)
+        .map((ln) => ({
+          productId: ln.productId,
+          quantity: Math.abs(ln.varianceQty),
+          unitCost: ln.unitCost,
+          note: `تگ ${ln.tagNumber} — کسری انبارگردانی ${session.sessionNumber}`,
+        }));
+
+      let surplusVoucherId: string | undefined;
+      let shortageVoucherId: string | undefined;
+      let journalVoucherNumber: string | undefined;
+
+      if (surplusItems.length > 0) {
+        const res = createInventoryVoucher({
+          kind: 'stocktake_surplus',
+          date: session.date,
+          warehouseId: session.warehouseId,
+          items: surplusItems,
+          reference: session.sessionNumber,
+          notes: `تعدیل اضافی جلسه ${session.sessionNumber}`,
+        });
+        surplusVoucherId = res.voucher?.id;
+        journalVoucherNumber = res.voucher?.journalVoucherNumber;
+      }
+
+      if (shortageItems.length > 0) {
+        const res = createInventoryVoucher({
+          kind: 'stocktake_shortage',
+          date: session.date,
+          warehouseId: session.warehouseId,
+          items: shortageItems,
+          reference: session.sessionNumber,
+          notes: `تعدیل کسری جلسه ${session.sessionNumber}`,
+        });
+        shortageVoucherId = res.voucher?.id;
+        if (!journalVoucherNumber) journalVoucherNumber = res.voucher?.journalVoucherNumber;
+      }
+
+      updateStocktakingSession(id, {
+        status: 'reconciled',
+        surplusVoucherId,
+        shortageVoucherId,
+        journalVoucherNumber,
+        reconciledAt: new Date().toISOString(),
+      });
+
+      notify(`انبارگردانی ${session.sessionNumber} نهایی شد و حواله‌های تعدیل و اسناد حسابداری صادر گردید.`);
+      return { ok: true, surplusVoucherId, shortageVoucherId, journalVoucherNumber };
+    },
+    [state.stocktakingSessions, createInventoryVoucher, updateStocktakingSession, notify]
+  );
+
+  const deleteStocktakingSession = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        stocktakingSessions: (prev.stocktakingSessions ?? []).filter((s) => s.id !== id),
+      }));
+      notify('جلسه انبارگردانی حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  // ==================== Manufacturing (BOM & Production Orders) ====================
+
+  const addProductionBom = useCallback(
+    (input: Omit<ProductionBom, 'id' | 'createdAt'>) => {
+      if (!input.name.trim()) return { ok: false, error: 'نام فرمول تولید الزامی است.' };
+      if (!input.outputProductId) return { ok: false, error: 'محصول خروجی را انتخاب کنید.' };
+      if (input.materials.length === 0) return { ok: false, error: 'حداقل یک ماده اولیه لازم است.' };
+      const bom: ProductionBom = {
+        ...input,
+        id: generateId('bom'),
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({
+        ...prev,
+        productionBoms: [bom, ...(prev.productionBoms ?? [])],
+      }));
+      notify(`فرمول ساخت «${bom.name}» ثبت شد.`);
+      return { ok: true, bom };
+    },
+    [notify]
+  );
+
+  const updateProductionBom = useCallback(
+    (id: string, patch: Partial<Omit<ProductionBom, 'id' | 'createdAt'>>) => {
+      setState((prev) => ({
+        ...prev,
+        productionBoms: (prev.productionBoms ?? []).map((b) =>
+          b.id === id ? { ...b, ...patch } : b
+        ),
+      }));
+      notify('فرمول ساخت به‌روزرسانی شد.');
+    },
+    [notify]
+  );
+
+  const deleteProductionBom = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        productionBoms: (prev.productionBoms ?? []).filter((b) => b.id !== id),
+      }));
+      notify('فرمول ساخت حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  const createProductionOrder = useCallback(
+    (input: {
+      date: string;
+      bomId: string;
+      plannedQty: number;
+      rawWarehouseId: string;
+      finishedWarehouseId: string;
+      batchNumber?: string;
+      operator?: string;
+      notes?: string;
+    }) => {
+      const bom = (state.productionBoms ?? []).find((b) => b.id === input.bomId);
+      if (!bom) return { ok: false, error: 'فرمول ساخت انتخاب‌شده یافت نشد.' };
+      if (input.plannedQty <= 0) return { ok: false, error: 'تعداد برنامه‌ریزی تولید باید مثبت باشد.' };
+
+      const ratio = input.plannedQty / Math.max(1, bom.outputQty);
+      const valuationMethod = state.settings.inventoryConfig?.valuationMethod ?? 'weighted_avg';
+      let estMatCost = 0;
+      for (const m of bom.materials) {
+        const prod = state.products.find((p) => p.id === m.productId);
+        const unitCost = prod
+          ? computeProductUnitCostByMethod(prod, valuationMethod, state.invoices, state.stockMovements)
+          : 0;
+        const wasteFactor = 1 + (m.wastePercent ?? 0) / 100;
+        estMatCost += unitCost * m.quantity * ratio * wasteFactor;
+      }
+      const laborCost = Math.round(bom.laborCost * ratio);
+      const overheadCost = Math.round(bom.overheadCost * ratio);
+      const materialCost = Math.round(estMatCost);
+      const totalCost = materialCost + laborCost + overheadCost;
+      const unitCost = Math.round(totalCost / Math.max(1, input.plannedQty));
+      const seq = (state.productionOrders?.length ?? 0) + 501;
+
+      const order: ProductionOrder = {
+        id: generateId('po'),
+        orderNumber: `ت-${toPersianDigits(seq)}`,
+        date: input.date,
+        bomId: bom.id,
+        bomName: bom.name,
+        outputProductId: bom.outputProductId,
+        outputProductName: bom.outputProductName,
+        plannedQty: input.plannedQty,
+        actualQty: input.plannedQty,
+        wasteQty: 0,
+        rawWarehouseId: input.rawWarehouseId,
+        finishedWarehouseId: input.finishedWarehouseId,
+        status: 'planned',
+        materialCost,
+        laborCost,
+        overheadCost,
+        totalCost,
+        unitCost,
+        batchNumber: input.batchNumber?.trim() || undefined,
+        operator: input.operator?.trim() || undefined,
+        notes: input.notes?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+
+      setState((prev) => ({
+        ...prev,
+        productionOrders: [order, ...(prev.productionOrders ?? [])],
+      }));
+      notify(`دستور تولید ${order.orderNumber} ثبت شد.`);
+      return { ok: true, order };
+    },
+    [state.productionBoms, state.products, state.settings, state.invoices, state.stockMovements, state.productionOrders, notify]
+  );
+
+  const updateProductionOrderStatus = useCallback(
+    (id: string, status: ProductionOrderStatus) => {
+      setState((prev) => ({
+        ...prev,
+        productionOrders: (prev.productionOrders ?? []).map((o) =>
+          o.id === id ? { ...o, status } : o
+        ),
+      }));
+    },
+    []
+  );
+
+  const completeProductionOrder = useCallback(
+    (
+      id: string,
+      input: { actualQty: number; wasteQty: number; laborCost?: number; overheadCost?: number }
+    ) => {
+      const order = (state.productionOrders ?? []).find((o) => o.id === id);
+      if (!order) return { ok: false, error: 'دستور تولید یافت نشد.' };
+      if (order.status === 'completed') return { ok: false, error: 'این دستور قبلاً تکمیل شده است.' };
+      const bom = (state.productionBoms ?? []).find((b) => b.id === order.bomId);
+      if (!bom) return { ok: false, error: 'فرمول ساخت مرتبط یافت نشد.' };
+      if (input.actualQty <= 0) return { ok: false, error: 'مقدار تولید واقعی باید مثبت باشد.' };
+
+      const ratio = (input.actualQty + Math.max(0, input.wasteQty)) / Math.max(1, bom.outputQty);
+      const valuationMethod = state.settings.inventoryConfig?.valuationMethod ?? 'weighted_avg';
+      const consumeItems = bom.materials.map((m) => {
+        const prod = state.products.find((p) => p.id === m.productId);
+        const unitCost = prod
+          ? computeProductUnitCostByMethod(prod, valuationMethod, state.invoices, state.stockMovements)
+          : 0;
+        const wasteFactor = 1 + (m.wastePercent ?? 0) / 100;
+        return {
+          productId: m.productId,
+          quantity: Math.round(m.quantity * ratio * wasteFactor * 100) / 100,
+          unitCost,
+          note: `مصرف دستور تولید ${order.orderNumber}`,
+        };
+      });
+
+      const materialCost = Math.round(
+        consumeItems.reduce((s, it) => s + it.quantity * it.unitCost, 0)
+      );
+      const laborCost = Math.round(input.laborCost ?? order.laborCost);
+      const overheadCost = Math.round(input.overheadCost ?? order.overheadCost);
+      const totalCost = materialCost + laborCost + overheadCost;
+      const unitCost = Math.round(totalCost / Math.max(1, input.actualQty));
+
+      const consumeRes = createInventoryVoucher({
+        kind: 'production_consume',
+        date: order.date,
+        warehouseId: order.rawWarehouseId,
+        items: consumeItems,
+        reference: order.orderNumber,
+        notes: `مصرف مواد اولیه دستور ${order.orderNumber}`,
+      });
+
+      const outputRes = createInventoryVoucher({
+        kind: 'production_output',
+        date: order.date,
+        warehouseId: order.finishedWarehouseId,
+        items: [
+          {
+            productId: order.outputProductId,
+            quantity: input.actualQty,
+            unitCost,
+            note: `دریافت محصول ساخته شده دستور ${order.orderNumber}`,
+          },
+        ],
+        reference: order.orderNumber,
+        notes: `خروجی خط تولید دستور ${order.orderNumber}`,
+      });
+
+      setState((prev) => ({
+        ...prev,
+        productionOrders: (prev.productionOrders ?? []).map((o) =>
+          o.id === id
+            ? {
+                ...o,
+                status: 'completed',
+                actualQty: input.actualQty,
+                wasteQty: Math.max(0, input.wasteQty),
+                materialCost,
+                laborCost,
+                overheadCost,
+                totalCost,
+                unitCost,
+                consumeVoucherId: consumeRes.voucher?.id,
+                outputVoucherId: outputRes.voucher?.id,
+                journalVoucherId: outputRes.voucher?.journalVoucherId,
+                journalVoucherNumber: outputRes.voucher?.journalVoucherNumber,
+                completedAt: new Date().toISOString(),
+              }
+            : o
+        ),
+      }));
+
+      notify(`دستور تولید ${order.orderNumber} تکمیل شد و حواله‌های مصرف و دریافت محصول صادر گردید.`);
+      return { ok: true };
+    },
+    [state.productionOrders, state.productionBoms, state.products, state.settings, state.invoices, state.stockMovements, createInventoryVoucher, notify]
+  );
+
+  const deleteProductionOrder = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        productionOrders: (prev.productionOrders ?? []).filter((o) => o.id !== id),
+      }));
+      notify('دستور تولید حذف شد.', 'info');
+    },
+    [notify]
   );
 
   const addTransaction = useCallback(
@@ -4497,7 +5605,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         deleteProduct,
         adjustStock,
         createInvoice,
+        updateInvoice,
+        updateInvoiceAttachments,
         deleteInvoice,
+        createInventoryVoucher,
+        deleteInventoryVoucher,
+        createStocktakingSession,
+        updateStocktakingSession,
+        reconcileStocktakingSession,
+        deleteStocktakingSession,
+        addProductionBom,
+        updateProductionBom,
+        deleteProductionBom,
+        createProductionOrder,
+        updateProductionOrderStatus,
+        completeProductionOrder,
+        deleteProductionOrder,
         addTransaction,
         addSplitTransactions,
         importTransactionsBatch,

@@ -3,6 +3,9 @@ import {
   BookOpen,
   Check,
   Eye,
+  History,
+  Paperclip,
+  PencilLine,
   Plus,
   RotateCcw,
   ScanBarcode,
@@ -13,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type {
+  DocumentAttachment,
   Invoice,
   InvoiceSettlementLine,
   InvoiceType,
@@ -47,6 +51,7 @@ import {
 } from './InvoiceSettlementModal';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
 import { HypermarketSaleBuilder, RestaurantSaleBuilder } from './SalesModeBuilders';
+import { AttachmentManager } from './AttachmentManager';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -89,7 +94,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   onExternalCreateHandled,
   onQuickTransaction,
 }) => {
-  const { state, createInvoice, deleteInvoice, addContact } = useStore();
+  const { state, createInvoice, updateInvoice, deleteInvoice, addContact } = useStore();
   const isSale = invoiceType === 'sale';
 
   const [search, setSearch] = useState('');
@@ -117,6 +122,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [partialPaid, setPartialPaid] = useState('');
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pos');
   const [notes, setNotes] = useState('');
+  const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
+  const [draftAttachments, setDraftAttachments] = useState<DocumentAttachment[]>([]);
   const [builderError, setBuilderError] = useState('');
   const [serialDrafts, setSerialDrafts] = useState<Record<string, string>>({});
   const [expandedVariantUids, setExpandedVariantUids] = useState<Record<string, boolean>>({});
@@ -272,6 +279,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     setPartialPaid('');
     setPaymentMethod(isSale ? 'pos' : 'bank_transfer');
     setNotes('');
+    setEditingInvoiceId(null);
+    setDraftAttachments([]);
     setBuilderError('');
     setSerialDrafts({});
     setExpandedVariantUids({});
@@ -280,6 +289,50 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     setQuickContactPhone('');
     setQuickContactNationalId('');
     setQuickContactAddress('');
+    setCustomerSearch('');
+    setCustomerDropdownOpen(false);
+    setProductQuery('');
+    setProductDropdownOpen(false);
+    setScanFeedback(null);
+    setBuilderOpen(true);
+  };
+
+  const openEditInvoiceBuilder = (inv: Invoice) => {
+    setEditingInvoiceId(inv.id);
+    setActiveMode('simple');
+    setDate(inv.date);
+    setContactId(inv.contactId);
+    setLines(
+      inv.items.map((item, idx) => ({
+        uid: `ln-edit-${inv.id}-${idx}`,
+        productId: item.productId,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        lineDiscount: item.lineDiscount ?? 0,
+        size: item.size,
+        color: item.color,
+        serialNumbers: item.serialNumbers ? [...item.serialNumbers] : undefined,
+      }))
+    );
+    setDiscount(String(inv.discount ?? 0));
+    setTaxPercent(inv.taxPercent ?? 0);
+    if (inv.paidAmount <= 0) {
+      setSettlementMode('credit');
+      setPartialPaid('');
+    } else if (inv.paidAmount < inv.totalAmount) {
+      setSettlementMode('partial');
+      setPartialPaid(String(inv.paidAmount));
+    } else {
+      setSettlementMode('full');
+      setPartialPaid('');
+    }
+    setPaymentMethod(inv.paymentMethod ?? (isSale ? 'pos' : 'bank_transfer'));
+    setNotes(inv.notes ?? '');
+    setDraftAttachments(inv.attachments ? [...inv.attachments] : []);
+    setBuilderError('');
+    setSerialDrafts({});
+    setExpandedVariantUids({});
+    setQuickContactOpen(false);
     setCustomerSearch('');
     setCustomerDropdownOpen(false);
     setProductQuery('');
@@ -668,6 +721,41 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       }
     }
 
+    if (editingInvoiceId) {
+      const existing = state.invoices.find((i) => i.id === editingInvoiceId);
+      const res = updateInvoice(editingInvoiceId, {
+        type: invoiceType,
+        date,
+        contactId,
+        items: lines.map((l) => ({
+          productId: l.productId,
+          quantity: l.quantity,
+          unitPrice: l.unitPrice,
+          lineDiscount: l.lineDiscount,
+          size: l.size?.trim() || undefined,
+          color: l.color?.trim() || undefined,
+          serialNumbers: l.serialNumbers && l.serialNumbers.length > 0 ? l.serialNumbers : undefined,
+        })),
+        discount: calc.invDiscount,
+        taxPercent,
+        paidAmount: calc.paidAmount,
+        paymentMethod,
+        settlementLines: existing?.settlementLines,
+        notes,
+        attachments: draftAttachments,
+      });
+      if (!res.ok) {
+        setBuilderError(res.error ?? 'خطا در ثبت تغییرات فاکتور.');
+        return;
+      }
+      setEditingInvoiceId(null);
+      setBuilderOpen(false);
+      if (res.invoice) {
+        setPreviewInvoice(res.invoice);
+      }
+      return;
+    }
+
     const contact = state.contacts.find((c) => c.id === contactId);
     setPendingDraft({
       invoiceType,
@@ -712,6 +800,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       paymentMethod: payload.primaryPaymentMethod,
       settlementLines: payload.settlementLines,
       notes,
+      attachments: draftAttachments,
     });
 
     if (!result.ok) {
@@ -926,8 +1015,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         >
                           {inv.invoiceNumber}
                         </button>
-                        <div className="text-[11px] font-normal text-slate-400">
-                          {toPersianDigits(inv.items.length)} ردیف کالا
+                        <div className="text-[11px] font-normal text-slate-400 flex items-center gap-2 mt-0.5">
+                          <span>{toPersianDigits(inv.items.length)} ردیف کالا</span>
+                          {(inv.attachments?.length ?? 0) > 0 && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-teal-700"
+                              title="دارای پیوست تصویری/فایلی"
+                            >
+                              <Paperclip className="w-3 h-3" />
+                              {toPersianDigits(inv.attachments?.length ?? 0)}
+                            </span>
+                          )}
+                          {(inv.auditHistory?.length ?? 0) > 1 && (
+                            <span
+                              className="inline-flex items-center gap-0.5 text-amber-700"
+                              title="ویرایش‌شده (دارای لاگ تغییر قبل و بعد)"
+                            >
+                              <History className="w-3 h-3" />
+                              {toPersianDigits((inv.auditHistory?.length ?? 1) - 1)}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-slate-600 tabular-nums whitespace-nowrap">
@@ -978,6 +1085,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                           >
                             <Eye className="w-4 h-4" />
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => openEditInvoiceBuilder(inv)}
+                            className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
+                            title="ویرایش فاکتور (ثبت لاگ قبل و بعد)"
+                          >
+                            <PencilLine className="w-4 h-4" />
+                          </button>
                           {linkedVoucher && (
                             <button
                               type="button"
@@ -1012,22 +1127,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         open={builderOpen}
         onClose={() => setBuilderOpen(false)}
         title={
-          isSale
-            ? activeMode === 'restaurant'
-              ? 'ثبت سفارش و فاکتور فروش — مدل رستورانی'
-              : activeMode === 'hypermarket'
-                ? 'صندوق فروش سریع — مدل هایپرمارکتی'
-                : 'صدور فاکتور فروش — مدل ساده'
-            : 'ثبت فاکتور خرید از فروشنده'
+          editingInvoiceId
+            ? `ویرایش ${isSale ? 'فاکتور فروش' : 'فاکتور خرید'}`
+            : isSale
+              ? activeMode === 'restaurant'
+                ? 'ثبت سفارش و فاکتور فروش — مدل رستورانی'
+                : activeMode === 'hypermarket'
+                  ? 'صندوق فروش سریع — مدل هایپرمارکتی'
+                  : 'صدور فاکتور فروش — مدل ساده'
+              : 'ثبت فاکتور خرید از فروشنده'
         }
         subtitle={
-          isSale
-            ? 'مدل پیش‌فرض در «اطلاعات اولیه / تنظیمات نرم‌افزار / تنظیمات فروش» قابل تغییر است.'
-            : 'با ثبت فاکتور خرید، موجودی انبار افزایش یافته و آخرین قیمت خرید کالا بروزرسانی می‌شود.'
+          editingInvoiceId
+            ? 'تمام تغییرات این فاکتور با مقدار قبل و بعد به‌صورت خودکار در لاگ تغییرات ذخیره می‌شود.'
+            : isSale
+              ? 'مدل پیش‌فرض در «اطلاعات اولیه / تنظیمات نرم‌افزار / تنظیمات فروش» قابل تغییر است.'
+              : 'با ثبت فاکتور خرید، موجودی انبار افزایش یافته و آخرین قیمت خرید کالا بروزرسانی می‌شود.'
         }
-        size={isSale && (activeMode === 'restaurant' || activeMode === 'hypermarket') ? '2xl' : 'xl'}
+        size={isSale && !editingInvoiceId && (activeMode === 'restaurant' || activeMode === 'hypermarket') ? '2xl' : 'xl'}
       >
-        {isSale && (
+        {isSale && !editingInvoiceId && (
           <div className="mb-4 flex items-center justify-between gap-3 flex-wrap pb-3 border-b border-slate-200">
             <span className="text-xs font-medium text-slate-500">تغییر سریع نمای فروش:</span>
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
@@ -1986,6 +2105,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg"
                 />
               </div>
+
+              <AttachmentManager
+                attachments={draftAttachments}
+                onChange={setDraftAttachments}
+                compact
+                title="پیوست تصویری و فایلی فاکتور"
+              />
             </div>
 
             <div className="bg-slate-50 border border-slate-200 rounded-lg p-4 space-y-3 text-xs">
@@ -2059,7 +2185,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               type="submit"
               className="px-5 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
             >
-              {isSale ? 'ذخیره فاکتور و انتخاب حساب تسویه' : 'ثبت فاکتور خرید و انتخاب حساب تسویه'}
+              {editingInvoiceId
+                ? 'ثبت تغییرات و ذخیره لاگ قبل و بعد'
+                : isSale
+                  ? 'ذخیره فاکتور و انتخاب حساب تسویه'
+                  : 'ثبت فاکتور خرید و انتخاب حساب تسویه'}
             </button>
           </div>
         </form>
@@ -2080,6 +2210,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         invoice={previewInvoice}
         onClose={() => setPreviewInvoice(null)}
         onSettleRemaining={onQuickTransaction}
+        onEditInvoice={openEditInvoiceBuilder}
       />
 
       {/* Printable Journal Voucher Preview */}

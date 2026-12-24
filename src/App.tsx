@@ -1,12 +1,16 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowDown,
   ArrowLeftRight,
+  ArrowUp,
   BarChart3,
   BookOpen,
   BrainCircuit,
   Briefcase,
+  Check,
   ChevronDown,
+  ClipboardCheck,
   Cloud,
   CloudOff,
   CloudUpload,
@@ -14,12 +18,18 @@ import {
   FileCheck2,
   FolderTree,
   Gauge,
+  GitBranch,
+  Globe,
+  GripVertical,
   Landmark,
   Layers,
+  ListOrdered,
   Loader2,
+  Lock,
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageSquare,
   Monitor,
   Package,
   PackageCheck,
@@ -28,13 +38,17 @@ import {
   RotateCcw,
   Scale,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   ShoppingCart,
   Smartphone,
   Sparkles,
+  Store,
+  Tag,
   UserCheck,
   Users,
   Warehouse as WarehouseIcon,
+  Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -80,6 +94,23 @@ import { ServerSyncModal } from './components/ServerSyncModal';
 import { AppUpdateBannerAndModal } from './components/AppUpdateManager';
 import { CashierControlView } from './components/CashierControlView';
 import { SystemControlRoomView } from './components/SystemControlRoomView';
+import { StocktakingAndVouchersView } from './components/StocktakingAndVouchersView';
+import { LabelsAndTagsStudioView } from './components/LabelsAndTagsStudioView';
+import { IndustryModulesView } from './components/IndustryModulesView';
+import { VoucherCodingSettingsView } from './components/VoucherCodingSettingsView';
+import { WordPressStoreView } from './components/WordPressStoreView';
+import {
+  type AdminCommandEvent,
+  type NetworkControlClientState,
+  NetworkControlClient,
+  bufferOfflineNetworkEvent,
+  getClientStationName,
+} from './utils/networkControlClient';
+import {
+  type OpenWorkspaceTab,
+  WorkspaceTabsBar,
+  type WorkspaceTabMeta,
+} from './components/WorkspaceTabsBar';
 
 interface NavItem {
   id: ViewTab;
@@ -92,19 +123,68 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'sales', label: 'فاکتور فروش', icon: ReceiptText },
   { id: 'offline_pos', label: 'فروش آفلاین موبایل', icon: Smartphone },
   { id: 'purchases', label: 'فاکتور خرید', icon: ShoppingCart },
+  { id: 'industry_modules', label: 'ماژول‌های تخصصی اصناف', icon: Store },
+  { id: 'wordpress_store', label: 'فروشگاه اینترنتی وردپرس', icon: Globe },
 ];
 
 const MASTER_DATA_ITEMS: NavItem[] = [
   { id: 'master_overview', label: 'نمای جامع اطلاعات اولیه', icon: Layers },
+  { id: 'inventory', label: 'کالا و موجودی', icon: Package },
+  { id: 'warehouses', label: 'شعبه‌ها و انبارها', icon: WarehouseIcon },
+  { id: 'stocktaking', label: 'انبارگردانی و حواله‌ها', icon: ClipboardCheck },
+  { id: 'labels_studio', label: 'استودیو لیبل، تگ و اتیکت', icon: Tag },
+  { id: 'accounting_coding', label: 'کدینگ حسابداری', icon: FolderTree },
+  { id: 'voucher_coding', label: 'تنظیمات سند و کدینگ', icon: GitBranch },
+  { id: 'contacts', label: 'اشخاص', icon: Users },
+  { id: 'opening_balances', label: 'اطلاعات اول دوره', icon: Scale },
+  { id: 'users', label: 'کاربران و دسترسی‌ها', icon: ShieldCheck },
   { id: 'settings', label: 'تنظیمات نرم‌افزار', icon: Settings },
   { id: 'system_control', label: 'اتاق کنترل نرم‌افزار', icon: Activity },
-  { id: 'accounting_coding', label: 'کدینگ حسابداری', icon: FolderTree },
-  { id: 'contacts', label: 'اشخاص', icon: Users },
-  { id: 'inventory', label: 'کالا', icon: Package },
-  { id: 'warehouses', label: 'انبارها', icon: WarehouseIcon },
-  { id: 'users', label: 'کاربران و دسترسی‌ها', icon: ShieldCheck },
-  { id: 'opening_balances', label: 'اطلاعات اول دوره', icon: Scale },
 ];
+
+type SidebarSectionId = 'primary' | 'finance' | 'reports' | 'master';
+const DEFAULT_SIDEBAR_SECTIONS: SidebarSectionId[] = ['primary', 'finance', 'reports', 'master'];
+const SIDEBAR_ORDER_PREFIX = 'mizan_sidebar_order_v1_';
+
+interface SidebarOrderConfig {
+  sections: SidebarSectionId[];
+  primaryOrder: ViewTab[];
+  masterOrder: ViewTab[];
+}
+
+function loadSidebarOrder(userId: string): SidebarOrderConfig {
+  const defPrimary = PRIMARY_NAV_ITEMS.map((i) => i.id);
+  const defMaster = MASTER_DATA_ITEMS.map((i) => i.id);
+  try {
+    const raw = localStorage.getItem(`${SIDEBAR_ORDER_PREFIX}${userId}`);
+    if (!raw) return { sections: DEFAULT_SIDEBAR_SECTIONS, primaryOrder: defPrimary, masterOrder: defMaster };
+    const parsed = JSON.parse(raw) as Partial<SidebarOrderConfig>;
+    const mergeOrder = <T extends string>(saved: unknown, defaults: T[]): T[] => {
+      const defSet = new Set<string>(defaults);
+      const out: T[] = [];
+      const seen = new Set<string>();
+      if (Array.isArray(saved)) {
+        for (const item of saved) {
+          if (typeof item === 'string' && defSet.has(item) && !seen.has(item)) {
+            seen.add(item);
+            out.push(item as T);
+          }
+        }
+      }
+      for (const d of defaults) {
+        if (!seen.has(d)) out.push(d);
+      }
+      return out;
+    };
+    return {
+      sections: mergeOrder<SidebarSectionId>(parsed.sections, DEFAULT_SIDEBAR_SECTIONS),
+      primaryOrder: mergeOrder<ViewTab>(parsed.primaryOrder, defPrimary),
+      masterOrder: mergeOrder<ViewTab>(parsed.masterOrder, defMaster),
+    };
+  } catch {
+    return { sections: DEFAULT_SIDEBAR_SECTIONS, primaryOrder: defPrimary, masterOrder: defMaster };
+  }
+}
 
 const CHECK_SUB_ITEMS: { id: CheckTabFilter; label: string }[] = [
   { id: 'all', label: 'همه اسناد و چک‌ها' },
@@ -158,10 +238,100 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   checks: 'مدیریت چک‌های دریافتی، پرداختی و بین راهی',
   opening_balances: 'اطلاعات و تراز اول دوره',
   system_control: 'اتاق کنترل نرم‌افزار و تحلیل سلامت سیستم',
+  stocktaking: 'انبارگردانی، اسناد حواله کالا و روش‌های قیمت‌گذاری',
+  labels_studio: 'استودیو چاپ تگ انبارگردانی، لیبل محصول و اتیکت قیمت',
+  industry_modules: 'ماژول‌های تخصصی اصناف (فروشگاهی، هایپرمارکت، رستوران، تولیدی)',
+  voucher_coding: 'تنظیمات سند حسابداری و اتصال کدینگ به عملیات',
+  wordpress_store: 'فروشگاه اینترنتی وردپرس / ووکامرس (ارسال کالا و دریافت سفارش)',
 };
 
+const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
+  dashboard: { label: 'پیشخوان', icon: LayoutDashboard },
+  sales: { label: 'فاکتور فروش', icon: ReceiptText },
+  offline_pos: { label: 'فروش آفلاین', icon: Smartphone },
+  purchases: { label: 'فاکتور خرید', icon: ShoppingCart },
+  treasury: { label: 'دریافت و پرداخت', icon: ArrowLeftRight },
+  journal_vouchers: { label: 'اسناد حسابداری', icon: BookOpen },
+  cashier_control: { label: 'تحویل صندوق', icon: UserCheck },
+  reports: { label: 'گزارشات', icon: BarChart3 },
+  master_overview: { label: 'اطلاعات اولیه', icon: Layers },
+  settings: { label: 'تنظیمات', icon: Settings },
+  system_control: { label: 'کنترل داخلی', icon: Activity },
+  accounting_coding: { label: 'کدینگ حسابداری', icon: FolderTree },
+  contacts: { label: 'اشخاص', icon: Users },
+  inventory: { label: 'کالا و موجودی', icon: Package },
+  warehouses: { label: 'انبارها', icon: WarehouseIcon },
+  users: { label: 'کاربران', icon: ShieldCheck },
+  checks: { label: 'چک‌ها و اسناد', icon: FileCheck2 },
+  opening_balances: { label: 'اول دوره', icon: Scale },
+  stocktaking: { label: 'انبارگردانی', icon: ClipboardCheck },
+  labels_studio: { label: 'لیبل و تگ', icon: Tag },
+  industry_modules: { label: 'ماژول اصناف', icon: Store },
+  voucher_coding: { label: 'تنظیمات سند', icon: GitBranch },
+  wordpress_store: { label: 'فروشگاه وردپرس', icon: Globe },
+};
+
+const OPEN_TABS_STORAGE_PREFIX = 'mizan_open_tabs_v2_';
+const VALID_VIEW_TABS = new Set<ViewTab>(Object.keys(TAB_META) as ViewTab[]);
+
+function makeDefaultTab(view: ViewTab): OpenWorkspaceTab {
+  return {
+    key: view,
+    view,
+    label: TAB_META[view]?.label || view,
+  };
+}
+
+function loadSavedWorkspaceTabs(
+  userId: string
+): { openTabs: OpenWorkspaceTab[]; activeTabKey: string } | null {
+  try {
+    const raw = sessionStorage.getItem(`${OPEN_TABS_STORAGE_PREFIX}${userId}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { openTabs?: unknown; activeTabKey?: unknown };
+    if (!Array.isArray(parsed.openTabs)) return null;
+    const seen = new Set<string>();
+    const filtered: OpenWorkspaceTab[] = [];
+    for (const item of parsed.openTabs) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Partial<OpenWorkspaceTab>;
+      if (typeof obj.key !== 'string' || !obj.key || seen.has(obj.key)) continue;
+      if (typeof obj.view !== 'string' || !VALID_VIEW_TABS.has(obj.view as ViewTab)) continue;
+      seen.add(obj.key);
+      filtered.push({
+        key: obj.key,
+        view: obj.view as ViewTab,
+        label: typeof obj.label === 'string' && obj.label ? obj.label : TAB_META[obj.view as ViewTab].label,
+        reportCategory: obj.reportCategory,
+        reportId: typeof obj.reportId === 'string' ? obj.reportId : undefined,
+        checkTab: obj.checkTab,
+        settingsTab: obj.settingsTab,
+        settingsJumpKey: typeof obj.settingsJumpKey === 'number' ? obj.settingsJumpKey : undefined,
+      });
+    }
+    if (filtered.length === 0) return null;
+    const activeKey =
+      typeof parsed.activeTabKey === 'string' && filtered.some((t) => t.key === parsed.activeTabKey)
+        ? parsed.activeTabKey
+        : filtered[0].key;
+    return { openTabs: filtered, activeTabKey: activeKey };
+  } catch {
+    return null;
+  }
+}
+
 const StoreWorkspace: React.FC = () => {
-  const { state, toasts, dismissToast, resetSampleData, cloudSync, sqlSync } = useStore();
+  const {
+    state,
+    toasts,
+    dismissToast,
+    resetSampleData,
+    cloudSync,
+    sqlSync,
+    notify,
+    flushCloudOutboxNow,
+    flushSqlOutboxNow,
+  } = useStore();
   const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
     loadActiveSession()
   );
@@ -169,9 +339,17 @@ const StoreWorkspace: React.FC = () => {
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [serverSyncModalOpen, setServerSyncModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('sales');
+  const [settingsJumpKey, setSettingsJumpKey] = useState(0);
   const [layoutOverride, setLayoutOverride] = useState<'desktop' | 'mobile' | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ViewTab>('dashboard');
+  const [openTabs, setOpenTabs] = useState<OpenWorkspaceTab[]>(() => [makeDefaultTab('dashboard')]);
+  const [activeTabKey, setActiveTabKey] = useState<string>('dashboard');
+  const activeTabEntry = useMemo(
+    () => openTabs.find((t) => t.key === activeTabKey) ?? openTabs[0] ?? makeDefaultTab('dashboard'),
+    [openTabs, activeTabKey]
+  );
+  const activeTab: ViewTab = activeTabEntry.view;
+  const [hydratedTabsUserId, setHydratedTabsUserId] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [financeMenuOpen, setFinanceMenuOpen] = useState(true);
   const [notesMenuOpen, setNotesMenuOpen] = useState(true);
@@ -179,6 +357,12 @@ const StoreWorkspace: React.FC = () => {
   const [reportsMenuOpen, setReportsMenuOpen] = useState(true);
   const [activeReportCategory, setActiveReportCategory] = useState<ReportCategory>('sales');
   const [masterMenuOpen, setMasterMenuOpen] = useState(true);
+  const [sidebarEditMode, setSidebarEditMode] = useState(false);
+  const [sidebarOrder, setSidebarOrder] = useState<SidebarOrderConfig>(() =>
+    loadSidebarOrder('default')
+  );
+  const [draggingNavSection, setDraggingNavSection] = useState<SidebarSectionId | null>(null);
+  const [draggingNavItem, setDraggingNavItem] = useState<{ group: 'primary' | 'master'; id: ViewTab } | null>(null);
 
   // Cross-module quick trigger states
   const [triggerSaleCreate, setTriggerSaleCreate] = useState(false);
@@ -195,6 +379,26 @@ const StoreWorkspace: React.FC = () => {
   const [pendingOfflineCount, setPendingOfflineCount] = useState<number>(() =>
     getPendingOfflineCount()
   );
+  const [networkState, setNetworkState] = useState<NetworkControlClientState>({
+    connected: typeof navigator !== 'undefined' ? navigator.onLine : true,
+    transport: typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'http',
+    stationStatus: 'active',
+    latencyMs: null,
+    lastAckAt: null,
+    stations: [],
+    summary: {
+      totalStations: 0,
+      onlineStations: 0,
+      offlineStations: 0,
+      lockedStations: 0,
+      readonlyStations: 0,
+      totalPendingOps: 0,
+      disconnectedWithQueue: 0,
+      totalEvents: 0,
+    },
+  });
+  const [adminAlertModal, setAdminAlertModal] = useState<AdminCommandEvent | null>(null);
+  const networkClientRef = useRef<NetworkControlClient | null>(null);
 
   // Sync Firebase Google auth listener (clears in-memory Drive token on sign out)
   useEffect(() => {
@@ -249,11 +453,245 @@ const StoreWorkspace: React.FC = () => {
     [effectivePermissions]
   );
 
-  // Ensure activeTab and activeReportCategory remain inside allowed set when role changes
+  const openTabEntry = useCallback((entry: OpenWorkspaceTab) => {
+    setOpenTabs((prev) => (prev.some((t) => t.key === entry.key) ? prev : [...prev, entry]));
+    setActiveTabKey(entry.key);
+  }, []);
+
+  const navigateToTab = useCallback(
+    (tab: ViewTab) => {
+      if (tab === 'reports') {
+        const cat = activeReportCategory || 'sales';
+        const subLabel =
+          REPORT_SUB_ITEMS.find((s) => s.id === cat)?.label ?? TAB_META.reports.label;
+        openTabEntry({
+          key: `reports:${cat}`,
+          view: 'reports',
+          label: subLabel,
+          reportCategory: cat,
+        });
+        return;
+      }
+      if (tab === 'checks') {
+        const ct = activeCheckTab || 'all';
+        const subLabel =
+          CHECK_SUB_ITEMS.find((s) => s.id === ct)?.label ?? TAB_META.checks.label;
+        openTabEntry({
+          key: `checks:${ct}`,
+          view: 'checks',
+          label: subLabel,
+          checkTab: ct,
+        });
+        return;
+      }
+      openTabEntry(makeDefaultTab(tab));
+    },
+    [activeReportCategory, activeCheckTab, openTabEntry]
+  );
+
+  const openReportCategoryTab = useCallback(
+    (cat: ReportCategory) => {
+      setActiveReportCategory(cat);
+      const subLabel =
+        REPORT_SUB_ITEMS.find((s) => s.id === cat)?.label ?? TAB_META.reports.label;
+      openTabEntry({
+        key: `reports:${cat}`,
+        view: 'reports',
+        label: subLabel,
+        reportCategory: cat,
+      });
+    },
+    [openTabEntry]
+  );
+
+  const openSingleReportTab = useCallback(
+    (report: { id: string; title: string; category: ReportCategory }) => {
+      openTabEntry({
+        key: `reports:single:${report.id}`,
+        view: 'reports',
+        label: report.title,
+        reportCategory: report.category,
+        reportId: report.id,
+      });
+    },
+    [openTabEntry]
+  );
+
+  const openCheckSubTab = useCallback(
+    (checkTab: CheckTabFilter) => {
+      setActiveCheckTab(checkTab);
+      const subLabel =
+        CHECK_SUB_ITEMS.find((s) => s.id === checkTab)?.label ?? TAB_META.checks.label;
+      openTabEntry({
+        key: `checks:${checkTab}`,
+        view: 'checks',
+        label: subLabel,
+        checkTab,
+      });
+    },
+    [openTabEntry]
+  );
+
+  const handleCloseTab = useCallback(
+    (keyToClose: string) => {
+      if (openTabs.length <= 1) return;
+      const idx = openTabs.findIndex((t) => t.key === keyToClose);
+      if (idx === -1) return;
+      const next = openTabs.filter((t) => t.key !== keyToClose);
+      setOpenTabs(next);
+      if (activeTabKey === keyToClose) {
+        const fallback = next[Math.min(idx, next.length - 1)] ?? next[0];
+        if (fallback) setActiveTabKey(fallback.key);
+      }
+    },
+    [openTabs, activeTabKey]
+  );
+
+  const handleCloseOtherTabs = useCallback(() => {
+    setOpenTabs((prev) => {
+      const active = prev.find((t) => t.key === activeTabKey) ?? prev[0] ?? makeDefaultTab('dashboard');
+      return [active];
+    });
+  }, [activeTabKey]);
+
+  const handleReorderTabs = useCallback((fromKey: string, toKey: string) => {
+    setOpenTabs((prev) => {
+      const fromIdx = prev.findIndex((t) => t.key === fromKey);
+      const toIdx = prev.findIndex((t) => t.key === toKey);
+      if (fromIdx === -1 || toIdx === -1 || fromIdx === toIdx) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(fromIdx, 1);
+      next.splice(toIdx, 0, moved);
+      return next;
+    });
+  }, []);
+
+  // Restore saved open tabs once per signed-in user
+  useEffect(() => {
+    if (!effectiveUser || !effectivePermissions) {
+      setHydratedTabsUserId(null);
+      return;
+    }
+    if (hydratedTabsUserId === effectiveUser.id) return;
+    const saved = loadSavedWorkspaceTabs(effectiveUser.id);
+    if (saved) {
+      const allowed = saved.openTabs.filter((t) => canAccessTab(t.view, effectivePermissions));
+      if (allowed.length > 0) {
+        setOpenTabs(allowed);
+        setActiveTabKey(
+          allowed.some((t) => t.key === saved.activeTabKey) ? saved.activeTabKey : allowed[0].key
+        );
+      } else {
+        const first = getFirstAccessibleTab(effectivePermissions);
+        setOpenTabs([makeDefaultTab(first)]);
+        setActiveTabKey(first);
+      }
+    } else {
+      const first = getFirstAccessibleTab(effectivePermissions);
+      setOpenTabs([makeDefaultTab(first)]);
+      setActiveTabKey(first);
+    }
+    setHydratedTabsUserId(effectiveUser.id);
+    setSidebarOrder(loadSidebarOrder(effectiveUser.id));
+  }, [effectiveUser, effectivePermissions, hydratedTabsUserId]);
+
+  const persistSidebarOrder = useCallback(
+    (next: SidebarOrderConfig) => {
+      setSidebarOrder(next);
+      if (!effectiveUser) return;
+      try {
+        localStorage.setItem(`${SIDEBAR_ORDER_PREFIX}${effectiveUser.id}`, JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [effectiveUser]
+  );
+
+  const moveSidebarSection = useCallback(
+    (id: SidebarSectionId, dir: -1 | 1) => {
+      const arr = [...sidebarOrder.sections];
+      const idx = arr.indexOf(id);
+      const target = idx + dir;
+      if (idx < 0 || target < 0 || target >= arr.length) return;
+      const [moved] = arr.splice(idx, 1);
+      arr.splice(target, 0, moved);
+      persistSidebarOrder({ ...sidebarOrder, sections: arr });
+    },
+    [sidebarOrder, persistSidebarOrder]
+  );
+
+  const reorderSidebarSection = useCallback(
+    (fromId: SidebarSectionId, toId: SidebarSectionId) => {
+      if (fromId === toId) return;
+      const arr = [...sidebarOrder.sections];
+      const fromIdx = arr.indexOf(fromId);
+      const toIdx = arr.indexOf(toId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = arr.splice(fromIdx, 1);
+      arr.splice(toIdx, 0, moved);
+      persistSidebarOrder({ ...sidebarOrder, sections: arr });
+    },
+    [sidebarOrder, persistSidebarOrder]
+  );
+
+  const moveSidebarItem = useCallback(
+    (group: 'primary' | 'master', id: ViewTab, dir: -1 | 1) => {
+      const key = group === 'primary' ? 'primaryOrder' : 'masterOrder';
+      const arr = [...sidebarOrder[key]];
+      const idx = arr.indexOf(id);
+      const target = idx + dir;
+      if (idx < 0 || target < 0 || target >= arr.length) return;
+      const [moved] = arr.splice(idx, 1);
+      arr.splice(target, 0, moved);
+      persistSidebarOrder({ ...sidebarOrder, [key]: arr });
+    },
+    [sidebarOrder, persistSidebarOrder]
+  );
+
+  const reorderSidebarItem = useCallback(
+    (group: 'primary' | 'master', fromId: ViewTab, toId: ViewTab) => {
+      if (fromId === toId) return;
+      const key = group === 'primary' ? 'primaryOrder' : 'masterOrder';
+      const arr = [...sidebarOrder[key]];
+      const fromIdx = arr.indexOf(fromId);
+      const toIdx = arr.indexOf(toId);
+      if (fromIdx < 0 || toIdx < 0) return;
+      const [moved] = arr.splice(fromIdx, 1);
+      arr.splice(toIdx, 0, moved);
+      persistSidebarOrder({ ...sidebarOrder, [key]: arr });
+    },
+    [sidebarOrder, persistSidebarOrder]
+  );
+
+  // Persist open tabs for the current user inside the session
+  useEffect(() => {
+    if (!effectiveUser || hydratedTabsUserId !== effectiveUser.id) return;
+    try {
+      sessionStorage.setItem(
+        `${OPEN_TABS_STORAGE_PREFIX}${effectiveUser.id}`,
+        JSON.stringify({ openTabs, activeTabKey })
+      );
+    } catch {
+      // ignore sessionStorage quota errors
+    }
+  }, [effectiveUser, hydratedTabsUserId, openTabs, activeTabKey]);
+
+  // Ensure openTabs, activeTab and activeReportCategory remain inside allowed set when role changes
   useEffect(() => {
     if (!effectivePermissions) return;
-    if (!canAccessTab(activeTab, effectivePermissions)) {
-      setActiveTab(getFirstAccessibleTab(effectivePermissions));
+    const allowedOpen = openTabs.filter((t) => canAccessTab(t.view, effectivePermissions));
+    if (allowedOpen.length === 0) {
+      const first = getFirstAccessibleTab(effectivePermissions);
+      setOpenTabs([makeDefaultTab(first)]);
+      setActiveTabKey(first);
+    } else if (allowedOpen.length !== openTabs.length) {
+      setOpenTabs(allowedOpen);
+      if (!allowedOpen.some((t) => t.key === activeTabKey)) {
+        setActiveTabKey(allowedOpen[0].key);
+      }
+    } else if (!canAccessTab(activeTab, effectivePermissions)) {
+      navigateToTab(getFirstAccessibleTab(effectivePermissions));
     }
     if (
       activeTab === 'reports' &&
@@ -262,7 +700,15 @@ const StoreWorkspace: React.FC = () => {
     ) {
       setActiveReportCategory(allowedReportCategories[0]);
     }
-  }, [effectivePermissions, activeTab, allowedReportCategories, activeReportCategory]);
+  }, [
+    effectivePermissions,
+    openTabs,
+    activeTabKey,
+    activeTab,
+    allowedReportCategories,
+    activeReportCategory,
+    navigateToTab,
+  ]);
 
   // Keep sidebar/banner pending offline invoice badge synced
   useEffect(() => {
@@ -316,20 +762,19 @@ const StoreWorkspace: React.FC = () => {
     suggestedAmount?: number
   ) => {
     setPrefillTx({ contactId, type, amount: suggestedAmount });
-    setActiveTab('treasury');
+    navigateToTab('treasury');
   };
 
   const handleRestockProduct = (productId: string) => {
     setRestockProductId(productId);
     setTriggerPurchaseCreate(true);
-    setActiveTab('purchases');
+    navigateToTab('purchases');
   };
 
   const handlePrimaryHeaderAction = () => {
     switch (activeTab) {
-      case 'dashboard':
       case 'sales':
-        setActiveTab('sales');
+        navigateToTab('sales');
         setTriggerSaleCreate(true);
         break;
       case 'purchases':
@@ -363,7 +808,6 @@ const StoreWorkspace: React.FC = () => {
   };
 
   const primaryActionLabel: Partial<Record<ViewTab, string>> = {
-    dashboard: 'صدور فاکتور فروش',
     sales: 'صدور فاکتور فروش',
     purchases: 'ثبت فاکتور خرید',
     inventory: 'تعریف کالای جدید',
@@ -380,19 +824,172 @@ const StoreWorkspace: React.FC = () => {
     setAuthSession(session);
     setPreviewUserId(null);
     setLayoutOverride(null);
-    setActiveTab('dashboard');
+    setHydratedTabsUserId(null);
   };
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async () => {
     clearActiveSession();
     setAuthSession(null);
     setPreviewUserId(null);
+    setAdminAlertModal(null);
     try {
       await signOutGoogle();
     } catch {
       // Ignore if not signed into Google
     }
-  };
+  }, []);
+
+  const networkBridgeRef = useRef({
+    userId: signedInUser?.id ?? '',
+    userFullName: signedInUser?.fullName ?? '',
+    roleLabel: effectiveRoleLabel,
+    deviceMode: (layoutOverride ?? signedInUser?.deviceMode ?? 'desktop') as 'desktop' | 'mobile',
+    branchName:
+      state.warehouses.find((w) => w.isDefault)?.name ?? state.warehouses[0]?.name ?? 'انبار مرکزی',
+    activeTab,
+    pendingOfflineCount,
+    sqlPendingCount: sqlSync.pendingCount,
+    cloudPendingCount: cloudSync.pendingCount,
+    lastSyncAt: sqlSync.lastSyncAt ?? cloudSync.lastSyncAt ?? undefined,
+    flushSqlOutboxNow,
+    flushCloudOutboxNow,
+    notify,
+    handleLogout,
+  });
+
+  useEffect(() => {
+    networkBridgeRef.current = {
+      userId: signedInUser?.id ?? '',
+      userFullName: signedInUser?.fullName ?? '',
+      roleLabel: effectiveRoleLabel,
+      deviceMode: (layoutOverride ?? signedInUser?.deviceMode ?? 'desktop') as 'desktop' | 'mobile',
+      branchName:
+        state.warehouses.find((w) => w.isDefault)?.name ?? state.warehouses[0]?.name ?? 'انبار مرکزی',
+      activeTab,
+      pendingOfflineCount,
+      sqlPendingCount: sqlSync.pendingCount,
+      cloudPendingCount: cloudSync.pendingCount,
+      lastSyncAt: sqlSync.lastSyncAt ?? cloudSync.lastSyncAt ?? undefined,
+      flushSqlOutboxNow,
+      flushCloudOutboxNow,
+      notify,
+      handleLogout,
+    };
+  }, [
+    signedInUser,
+    effectiveRoleLabel,
+    layoutOverride,
+    state.warehouses,
+    activeTab,
+    pendingOfflineCount,
+    sqlSync.pendingCount,
+    sqlSync.lastSyncAt,
+    cloudSync.pendingCount,
+    cloudSync.lastSyncAt,
+    flushSqlOutboxNow,
+    flushCloudOutboxNow,
+    notify,
+    handleLogout,
+  ]);
+
+  // Mount real WebSocket multi-user control & offline reconnect sync engine
+  useEffect(() => {
+    if (!signedInUser?.id) return;
+
+    const flushAllQueues = async (reasonTitle: string) => {
+      const snap = networkBridgeRef.current;
+      let totalFlushed = 0;
+      try {
+        const sqlRes = await snap.flushSqlOutboxNow();
+        totalFlushed += sqlRes.flushed;
+      } catch {
+        // ignore
+      }
+      try {
+        const cloudRes = await snap.flushCloudOutboxNow();
+        totalFlushed += cloudRes.flushed;
+      } catch {
+        // ignore
+      }
+      if (totalFlushed > 0) {
+        bufferOfflineNetworkEvent({
+          userFullName: snap.userFullName,
+          kind: 'offline_queue_flushed',
+          severity: 'ok',
+          title: reasonTitle,
+          detail: `${totalFlushed} عملیات ذخیره‌شده در صف آفلاین با موفقیت به سرور ارسال شد.`,
+          pendingOps: 0,
+        });
+        snap.notify(`${toPersianDigits(totalFlushed)} عملیات صف آفلاین پس از اتصال ارسال شد.`, 'success');
+      }
+    };
+
+    const client = new NetworkControlClient({
+      getHeartbeat: () => {
+        const b = networkBridgeRef.current;
+        return {
+          userId: b.userId,
+          userFullName: b.userFullName,
+          roleLabel: b.roleLabel,
+          deviceMode: b.deviceMode,
+          branchName: b.branchName,
+          activeTab: b.activeTab,
+          pendingOfflineOps: b.pendingOfflineCount + b.sqlPendingCount + b.cloudPendingCount,
+          sqlPendingCount: b.sqlPendingCount,
+          offlineInvoicesCount: b.pendingOfflineCount,
+          cloudPendingCount: b.cloudPendingCount,
+          lastSyncAt: b.lastSyncAt,
+        };
+      },
+      onStatusChange: (next) => {
+        setNetworkState((prev) => ({ ...prev, ...next }));
+      },
+      onCommand: (cmd) => {
+        const b = networkBridgeRef.current;
+        if (cmd.command === 'force_sync') {
+          void flushAllQueues('همگام‌سازی اجباری با دستور مدیر');
+          b.notify('دستور همگام‌سازی اجباری از اتاق کنترل اجرا شد.', 'info');
+        } else if (cmd.command === 'force_logout') {
+          b.notify('جلسه کاربری شما توسط مدیر شبکه پایان یافت.', 'error');
+          void b.handleLogout();
+        } else if (cmd.command === 'message') {
+          setAdminAlertModal(cmd);
+        } else if (cmd.command === 'lock') {
+          setNetworkState((prev) => ({
+            ...prev,
+            stationStatus: 'locked',
+            lockReason: cmd.reason || 'این سیستم موقتاً توسط مدیر شبکه قفل شده است.',
+          }));
+        } else if (cmd.command === 'block') {
+          setNetworkState((prev) => ({
+            ...prev,
+            stationStatus: 'blocked',
+            lockReason: cmd.reason || 'دسترسی این کلاینت به شبکه مسدود شده است.',
+          }));
+        } else if (cmd.command === 'force_readonly') {
+          setNetworkState((prev) => ({
+            ...prev,
+            stationStatus: 'readonly',
+            lockReason: cmd.reason || 'حالت فقط‌خواندنی توسط مدیر فعال شد.',
+          }));
+          b.notify('حالت فقط‌خواندنی توسط مدیر شبکه فعال شد.', 'info');
+        } else if (cmd.command === 'unlock' || cmd.command === 'unblock' || cmd.command === 'allow_write') {
+          setNetworkState((prev) => ({ ...prev, stationStatus: 'active', lockReason: undefined }));
+          b.notify('محدودیت این سیستم توسط مدیر شبکه برداشته شد.', 'success');
+        }
+      },
+      onReconnect: () => {
+        void flushAllQueues('ارسال خودکار صف آفلاین پس از اتصال مجدد');
+      },
+    });
+
+    networkClientRef.current = client;
+    client.start();
+    return () => {
+      client.stop();
+      networkClientRef.current = null;
+    };
+  }, [signedInUser?.id]);
 
   const isMasterChildActive = MASTER_DATA_IDS.has(activeTab);
   const isFinanceChildActive = FINANCE_IDS.has(activeTab);
@@ -409,9 +1006,10 @@ const StoreWorkspace: React.FC = () => {
     );
   }
 
-  const visiblePrimaryItems = PRIMARY_NAV_ITEMS.filter((item) =>
-    canAccessTab(item.id, effectivePermissions)
-  );
+  const orderedPrimaryMap = new Map(PRIMARY_NAV_ITEMS.map((i) => [i.id, i]));
+  const visiblePrimaryItems = sidebarOrder.primaryOrder
+    .map((id) => orderedPrimaryMap.get(id))
+    .filter((item): item is NavItem => Boolean(item) && canAccessTab(item!.id, effectivePermissions));
   const canSeeTreasury = canAccessTab('treasury', effectivePermissions);
   const canSeeJournal = canAccessTab('journal_vouchers', effectivePermissions);
   const canSeeCashierControl = canAccessTab('cashier_control', effectivePermissions);
@@ -422,15 +1020,15 @@ const StoreWorkspace: React.FC = () => {
     allowedReportCategories.includes(sub.id)
   );
   const showReportsGroup = visibleReportItems.length > 0;
-  const visibleMasterItems = MASTER_DATA_ITEMS.filter((sub) =>
-    canAccessTab(sub.id, effectivePermissions)
-  );
+  const orderedMasterMap = new Map(MASTER_DATA_ITEMS.map((i) => [i.id, i]));
+  const visibleMasterItems = sidebarOrder.masterOrder
+    .map((id) => orderedMasterMap.get(id))
+    .filter((sub): sub is NavItem => Boolean(sub) && canAccessTab(sub!.id, effectivePermissions));
   const showMasterGroup = visibleMasterItems.length > 0;
   const canManageBackups = effectiveIsAdmin || effectivePermissions.settings_manage;
 
   const canRunPrimaryAction = (() => {
     switch (activeTab) {
-      case 'dashboard':
       case 'sales':
         return effectivePermissions.sales_create;
       case 'purchases':
@@ -454,413 +1052,583 @@ const StoreWorkspace: React.FC = () => {
     }
   })();
 
+  const sectionDragWrapper = (
+    secId: SidebarSectionId,
+    idx: number,
+    secLabel: string,
+    children: React.ReactNode
+  ) => (
+    <div
+      key={secId}
+      draggable={sidebarEditMode}
+      onDragStart={(e) => {
+        if (!sidebarEditMode || draggingNavItem) return;
+        e.stopPropagation();
+        setDraggingNavSection(secId);
+      }}
+      onDragOver={(e) => {
+        if (!sidebarEditMode || !draggingNavSection || draggingNavItem) return;
+        e.preventDefault();
+      }}
+      onDrop={(e) => {
+        if (!sidebarEditMode || !draggingNavSection || draggingNavItem) return;
+        e.preventDefault();
+        reorderSidebarSection(draggingNavSection, secId);
+        setDraggingNavSection(null);
+      }}
+      onDragEnd={() => setDraggingNavSection(null)}
+      className={`${idx > 0 ? 'pt-2 mt-2 border-t border-slate-100' : ''} ${
+        sidebarEditMode ? 'rounded-lg border border-dashed border-teal-300 bg-teal-50/20 p-1.5' : ''
+      }`}
+    >
+      {sidebarEditMode && (
+        <div className="flex items-center justify-between gap-1 px-2 py-1 mb-1 text-[10px] font-bold text-teal-800 bg-teal-50 rounded cursor-grab active:cursor-grabbing">
+          <span className="inline-flex items-center gap-1 truncate">
+            <GripVertical className="w-3 h-3 shrink-0" />
+            <span>{secLabel}</span>
+          </span>
+          <span className="inline-flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => moveSidebarSection(secId, -1)}
+              disabled={idx === 0}
+              className="p-0.5 hover:bg-teal-100 rounded disabled:opacity-30"
+              title="انتقال گروه به بالا"
+            >
+              <ArrowUp className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => moveSidebarSection(secId, 1)}
+              disabled={idx === sidebarOrder.sections.length - 1}
+              className="p-0.5 hover:bg-teal-100 rounded disabled:opacity-30"
+              title="انتقال گروه به پایین"
+            >
+              <ArrowDown className="w-3 h-3" />
+            </button>
+          </span>
+        </div>
+      )}
+      {children}
+    </div>
+  );
+
   const sidebarContent = (
     <div className="flex flex-col h-full bg-white border-l border-slate-200">
       {/* Brand Header */}
-      <div className="h-16 px-5 flex items-center justify-between border-b border-slate-200 shrink-0">
+      <div className="h-16 px-4 flex items-center justify-between border-b border-slate-200 shrink-0">
         <button
           type="button"
           onClick={() => {
-            setActiveTab('dashboard');
+            navigateToTab('dashboard');
             setMobileNavOpen(false);
           }}
           className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap"
         >
           میزان
         </button>
-        <button
-          type="button"
-          onClick={() => setMobileNavOpen(false)}
-          className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
-          aria-label="بستن منو"
-        >
-          <X className="w-5 h-5" />
-        </button>
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setSidebarEditMode((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+              sidebarEditMode
+                ? 'bg-teal-700 text-white'
+                : 'text-slate-500 hover:text-teal-800 hover:bg-slate-100'
+            }`}
+            title="تغییر چیدمان و ترتیب منوها"
+          >
+            {sidebarEditMode ? (
+              <>
+                <Check className="w-3 h-3" />
+                <span>اتمام</span>
+              </>
+            ) : (
+              <>
+                <ListOrdered className="w-3.5 h-3.5" />
+                <span>چیدمان</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(false)}
+            className="lg:hidden p-1.5 text-slate-500 hover:text-slate-900 rounded-lg"
+            aria-label="بستن منو"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
       </div>
 
-      {/* Navigation Links (Filtered by Role & Permissions) */}
+      {sidebarEditMode && (
+        <div className="px-3 py-2 bg-teal-50/70 border-b border-teal-100 flex items-center justify-between gap-2 text-[11px] text-teal-900 shrink-0">
+          <span>منوها را بکشید یا با فلش جابه‌جا کنید.</span>
+          <button
+            type="button"
+            onClick={() =>
+              persistSidebarOrder({
+                sections: DEFAULT_SIDEBAR_SECTIONS,
+                primaryOrder: PRIMARY_NAV_ITEMS.map((i) => i.id),
+                masterOrder: MASTER_DATA_ITEMS.map((i) => i.id),
+              })
+            }
+            className="font-bold underline shrink-0"
+          >
+            پیش‌فرض
+          </button>
+        </div>
+      )}
+
+      {/* Reorderable Navigation Links (Filtered by Role & Permissions) */}
       <nav className="flex-1 p-3 space-y-1 overflow-y-auto" aria-label="منوی اصلی نرم‌افزار">
-        {visiblePrimaryItems.map((item) => {
-          const Icon = item.icon;
-          const isActive = activeTab === item.id;
-          const showPendingBadge = item.id === 'offline_pos' && pendingOfflineCount > 0;
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => {
-                setActiveTab(item.id);
-                setMobileNavOpen(false);
-              }}
-              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                isActive
-                  ? 'bg-teal-50 text-teal-800 font-semibold'
-                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <span className="flex items-center gap-3 min-w-0">
-                <Icon
-                  className={`w-4 h-4 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`}
-                />
-                <span className="truncate">{item.label}</span>
-              </span>
-              {showPendingBadge && (
-                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 tabular-nums leading-none shrink-0">
-                  {toPersianDigits(pendingOfflineCount)}
-                </span>
-              )}
-            </button>
-          );
-        })}
-
-        {/* Collapsible Section: مالی و حسابداری */}
-        {showFinanceGroup && (
-          <div className="pt-2 mt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setFinanceMenuOpen((open) => !open)}
-              aria-expanded={financeMenuOpen}
-              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                isFinanceChildActive
-                  ? 'text-teal-800 bg-teal-50/60 font-semibold'
-                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <span className="flex items-center gap-3 min-w-0">
-                <Landmark
-                  className={`w-4 h-4 shrink-0 ${
-                    isFinanceChildActive ? 'text-teal-700' : 'text-slate-400'
-                  }`}
-                />
-                <span className="truncate">مالی و حسابداری</span>
-              </span>
-              <ChevronDown
-                className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
-                  financeMenuOpen ? 'rotate-180' : 'rotate-0'
-                }`}
-              />
-            </button>
-
-            {financeMenuOpen && (
-              <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
-                {canSeeTreasury && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('treasury');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                      activeTab === 'treasury'
-                        ? 'bg-teal-50 text-teal-800 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <ArrowLeftRight
-                      className={`w-4 h-4 shrink-0 ${
-                        activeTab === 'treasury' ? 'text-teal-700' : 'text-slate-400'
-                      }`}
-                    />
-                    <span className="truncate">دریافت و پرداخت</span>
-                  </button>
-                )}
-
-                {canSeeJournal && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('journal_vouchers');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                      activeTab === 'journal_vouchers'
-                        ? 'bg-teal-50 text-teal-800 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <BookOpen
-                      className={`w-4 h-4 shrink-0 ${
-                        activeTab === 'journal_vouchers' ? 'text-teal-700' : 'text-slate-400'
-                      }`}
-                    />
-                    <span className="truncate">اسناد حسابداری</span>
-                  </button>
-                )}
-
-                {canSeeCashierControl && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveTab('cashier_control');
-                      setMobileNavOpen(false);
-                    }}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                      activeTab === 'cashier_control'
-                        ? 'bg-teal-50 text-teal-800 font-semibold'
-                        : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
-                    }`}
-                  >
-                    <UserCheck
-                      className={`w-4 h-4 shrink-0 ${
-                        activeTab === 'cashier_control' ? 'text-teal-700' : 'text-slate-400'
-                      }`}
-                    />
-                    <span className="truncate">تحویل صندوق و صندوقدار</span>
-                  </button>
-                )}
-
-                {canSeeChecks && (
-                  <div className="pt-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setNotesMenuOpen((open) => !open)}
-                      aria-expanded={notesMenuOpen}
-                      className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                        activeTab === 'checks'
-                          ? 'text-teal-800 bg-teal-50/70 font-semibold'
-                          : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-                      }`}
+        {sidebarOrder.sections.map((secId, secIdx) => {
+          if (secId === 'primary') {
+            return sectionDragWrapper(
+              'primary',
+              secIdx,
+              'منوی عملیات اصلی',
+              <div className="space-y-0.5">
+                {visiblePrimaryItems.map((item, itemIdx) => {
+                  const Icon = item.icon;
+                  const isActive = activeTab === item.id;
+                  const showPendingBadge = item.id === 'offline_pos' && pendingOfflineCount > 0;
+                  return (
+                    <div
+                      key={item.id}
+                      draggable={sidebarEditMode}
+                      onDragStart={(e) => {
+                        if (!sidebarEditMode) return;
+                        e.stopPropagation();
+                        setDraggingNavItem({ group: 'primary', id: item.id });
+                      }}
+                      onDragOver={(e) => {
+                        if (!sidebarEditMode || !draggingNavItem || draggingNavItem.group !== 'primary') return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                      onDrop={(e) => {
+                        if (!sidebarEditMode || !draggingNavItem || draggingNavItem.group !== 'primary') return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        reorderSidebarItem('primary', draggingNavItem.id, item.id);
+                        setDraggingNavItem(null);
+                      }}
+                      onDragEnd={() => setDraggingNavItem(null)}
+                      className="flex items-center gap-1"
                     >
-                      <span className="flex items-center gap-2.5 min-w-0">
-                        <FileCheck2
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (sidebarEditMode) return;
+                          navigateToTab(item.id);
+                          setMobileNavOpen(false);
+                        }}
+                        className={`flex-1 min-w-0 flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          isActive
+                            ? 'bg-teal-50 text-teal-800 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          {sidebarEditMode ? (
+                            <GripVertical className="w-3.5 h-3.5 text-teal-600 shrink-0 cursor-grab" />
+                          ) : (
+                            <Icon
+                              className={`w-4 h-4 shrink-0 ${isActive ? 'text-teal-700' : 'text-slate-400'}`}
+                            />
+                          )}
+                          <span className="truncate">{item.label}</span>
+                        </span>
+                        {showPendingBadge && !sidebarEditMode && (
+                          <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 tabular-nums leading-none shrink-0">
+                            {toPersianDigits(pendingOfflineCount)}
+                          </span>
+                        )}
+                      </button>
+                      {sidebarEditMode && (
+                        <div className="flex items-center shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => moveSidebarItem('primary', item.id, -1)}
+                            disabled={itemIdx === 0}
+                            className="p-0.5 text-slate-400 hover:text-slate-800 disabled:opacity-25"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => moveSidebarItem('primary', item.id, 1)}
+                            disabled={itemIdx === visiblePrimaryItems.length - 1}
+                            className="p-0.5 text-slate-400 hover:text-slate-800 disabled:opacity-25"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          }
+
+          if (secId === 'finance' && showFinanceGroup) {
+            return sectionDragWrapper(
+              'finance',
+              secIdx,
+              'مالی و حسابداری',
+              <>
+                <button
+                  type="button"
+                  onClick={() => setFinanceMenuOpen((open) => !open)}
+                  aria-expanded={financeMenuOpen}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                    isFinanceChildActive
+                      ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Landmark
+                      className={`w-4 h-4 shrink-0 ${
+                        isFinanceChildActive ? 'text-teal-700' : 'text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate">مالی و حسابداری</span>
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                      financeMenuOpen ? 'rotate-180' : 'rotate-0'
+                    }`}
+                  />
+                </button>
+
+                {financeMenuOpen && (
+                  <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+                    {canSeeTreasury && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigateToTab('treasury');
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          activeTab === 'treasury'
+                            ? 'bg-teal-50 text-teal-800 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <ArrowLeftRight
                           className={`w-4 h-4 shrink-0 ${
-                            activeTab === 'checks' ? 'text-teal-700' : 'text-slate-400'
+                            activeTab === 'treasury' ? 'text-teal-700' : 'text-slate-400'
                           }`}
                         />
-                        <span className="truncate">اسناد دریافتنی و پرداختنی</span>
-                      </span>
-                      <ChevronDown
-                        className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform duration-200 ${
-                          notesMenuOpen ? 'rotate-180' : 'rotate-0'
-                        }`}
-                      />
-                    </button>
+                        <span className="truncate">دریافت و پرداخت</span>
+                      </button>
+                    )}
 
-                    {notesMenuOpen && (
-                      <div className="mt-0.5 mr-3 pr-2.5 border-r border-slate-200 space-y-0.5">
-                        {CHECK_SUB_ITEMS.map((sub) => {
-                          const isSubActive = activeTab === 'checks' && activeCheckTab === sub.id;
-                          return (
-                            <button
-                              key={sub.id}
-                              type="button"
-                              onClick={() => {
-                                setActiveCheckTab(sub.id);
-                                setActiveTab('checks');
-                                setMobileNavOpen(false);
-                              }}
-                              className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                                isSubActive
-                                  ? 'bg-teal-50 text-teal-800 font-semibold'
-                                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                    {canSeeJournal && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigateToTab('journal_vouchers');
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          activeTab === 'journal_vouchers'
+                            ? 'bg-teal-50 text-teal-800 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <BookOpen
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTab === 'journal_vouchers' ? 'text-teal-700' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate">اسناد حسابداری</span>
+                      </button>
+                    )}
+
+                    {canSeeCashierControl && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigateToTab('cashier_control');
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          activeTab === 'cashier_control'
+                            ? 'bg-teal-50 text-teal-800 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <UserCheck
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTab === 'cashier_control' ? 'text-teal-700' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate">تحویل صندوق و صندوقدار</span>
+                      </button>
+                    )}
+
+                    {canSeeChecks && (
+                      <div className="pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setNotesMenuOpen((open) => !open)}
+                          aria-expanded={notesMenuOpen}
+                          className={`w-full flex items-center justify-between gap-2 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                            activeTab === 'checks'
+                              ? 'text-teal-800 bg-teal-50/70 font-semibold'
+                              : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <FileCheck2
+                              className={`w-4 h-4 shrink-0 ${
+                                activeTab === 'checks' ? 'text-teal-700' : 'text-slate-400'
                               }`}
-                            >
-                              <span className="truncate">{sub.label}</span>
-                            </button>
-                          );
-                        })}
+                            />
+                            <span className="truncate">اسناد دریافتنی و پرداختنی</span>
+                          </span>
+                          <ChevronDown
+                            className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform duration-200 ${
+                              notesMenuOpen ? 'rotate-180' : 'rotate-0'
+                            }`}
+                          />
+                        </button>
+
+                        {notesMenuOpen && (
+                          <div className="mt-0.5 mr-3 pr-2.5 border-r border-slate-200 space-y-0.5">
+                            {CHECK_SUB_ITEMS.map((sub) => {
+                              const isSubActive =
+                                activeTabEntry.view === 'checks' &&
+                                (activeTabEntry.checkTab ?? activeCheckTab) === sub.id;
+                              return (
+                                <button
+                                  key={sub.id}
+                                  type="button"
+                                  onClick={() => {
+                                    openCheckSubTab(sub.id);
+                                    setMobileNavOpen(false);
+                                  }}
+                                  className={`w-full flex items-center gap-2 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                                    isSubActive
+                                      ? 'bg-teal-50 text-teal-800 font-semibold'
+                                      : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                                  }`}
+                                >
+                                  <span className="truncate">{sub.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 )}
-              </div>
-            )}
-          </div>
-        )}
+              </>
+            );
+          }
 
-        {/* Collapsible Section: گزارشات */}
-        {showReportsGroup && (
-          <div className="pt-2 mt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setReportsMenuOpen((open) => !open)}
-              aria-expanded={reportsMenuOpen}
-              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                activeTab === 'reports'
-                  ? 'text-teal-800 bg-teal-50/60 font-semibold'
-                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <span className="flex items-center gap-3 min-w-0">
-                <BarChart3
-                  className={`w-4 h-4 shrink-0 ${
-                    activeTab === 'reports' ? 'text-teal-700' : 'text-slate-400'
+          if (secId === 'reports' && showReportsGroup) {
+            return sectionDragWrapper(
+              'reports',
+              secIdx,
+              'گزارشات',
+              <>
+                <button
+                  type="button"
+                  onClick={() => setReportsMenuOpen((open) => !open)}
+                  aria-expanded={reportsMenuOpen}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                    activeTab === 'reports'
+                      ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                   }`}
-                />
-                <span className="truncate">گزارشات</span>
-              </span>
-              <ChevronDown
-                className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
-                  reportsMenuOpen ? 'rotate-180' : 'rotate-0'
-                }`}
-              />
-            </button>
-
-            {reportsMenuOpen && (
-              <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
-                {visibleReportItems.map((sub) => {
-                  const SubIcon = sub.icon;
-                  const isSubActive = activeTab === 'reports' && activeReportCategory === sub.id;
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveReportCategory(sub.id);
-                        setActiveTab('reports');
-                        setMobileNavOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                        isSubActive
-                          ? 'bg-teal-50 text-teal-800 font-semibold'
-                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <BarChart3
+                      className={`w-4 h-4 shrink-0 ${
+                        activeTab === 'reports' ? 'text-teal-700' : 'text-slate-400'
                       }`}
-                    >
-                      <SubIcon
-                        className={`w-4 h-4 shrink-0 ${
-                          isSubActive ? 'text-teal-700' : 'text-slate-400'
-                        }`}
-                      />
-                      <span className="truncate">{sub.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+                    />
+                    <span className="truncate">گزارشات</span>
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                      reportsMenuOpen ? 'rotate-180' : 'rotate-0'
+                    }`}
+                  />
+                </button>
 
-        {/* Collapsible Section: اطلاعات اولیه */}
-        {showMasterGroup && (
-          <div className="pt-2 mt-2 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setMasterMenuOpen((open) => !open)}
-              aria-expanded={masterMenuOpen}
-              className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
-                isMasterChildActive
-                  ? 'text-teal-800 bg-teal-50/60 font-semibold'
-                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-              }`}
-            >
-              <span className="flex items-center gap-3 min-w-0">
-                <Database
-                  className={`w-4 h-4 shrink-0 ${
-                    isMasterChildActive ? 'text-teal-700' : 'text-slate-400'
+                {reportsMenuOpen && (
+                  <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+                    {visibleReportItems.map((sub) => {
+                      const SubIcon = sub.icon;
+                      const isSubActive =
+                        activeTabEntry.view === 'reports' &&
+                        !activeTabEntry.reportId &&
+                        (activeTabEntry.reportCategory ?? activeReportCategory) === sub.id;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          onClick={() => {
+                            openReportCategoryTab(sub.id);
+                            setMobileNavOpen(false);
+                          }}
+                          className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                            isSubActive
+                              ? 'bg-teal-50 text-teal-800 font-semibold'
+                              : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                          }`}
+                        >
+                          <SubIcon
+                            className={`w-4 h-4 shrink-0 ${
+                              isSubActive ? 'text-teal-700' : 'text-slate-400'
+                            }`}
+                          />
+                          <span className="truncate">{sub.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            );
+          }
+
+          if (secId === 'master' && showMasterGroup) {
+            return sectionDragWrapper(
+              'master',
+              secIdx,
+              'اطلاعات اولیه و تعاریف',
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMasterMenuOpen((open) => !open)}
+                  aria-expanded={masterMenuOpen}
+                  className={`w-full flex items-center justify-between gap-2 px-3 py-2 text-sm font-medium rounded-lg transition-colors whitespace-nowrap ${
+                    isMasterChildActive
+                      ? 'text-teal-800 bg-teal-50/60 font-semibold'
+                      : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
                   }`}
-                />
-                <span className="truncate">اطلاعات اولیه</span>
-              </span>
-              <ChevronDown
-                className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
-                  masterMenuOpen ? 'rotate-180' : 'rotate-0'
-                }`}
-              />
-            </button>
-
-            {masterMenuOpen && (
-              <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
-                {visibleMasterItems.map((sub) => {
-                  const SubIcon = sub.icon;
-                  const isSubActive = activeTab === sub.id;
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTab(sub.id);
-                        setMobileNavOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-2.5 px-3 py-2 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
-                        isSubActive
-                          ? 'bg-teal-50 text-teal-800 font-semibold'
-                          : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Database
+                      className={`w-4 h-4 shrink-0 ${
+                        isMasterChildActive ? 'text-teal-700' : 'text-slate-400'
                       }`}
-                    >
-                      <SubIcon
-                        className={`w-4 h-4 shrink-0 ${
-                          isSubActive ? 'text-teal-700' : 'text-slate-400'
-                        }`}
-                      />
-                      <span className="truncate">{sub.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
+                    />
+                    <span className="truncate">اطلاعات اولیه</span>
+                  </span>
+                  <ChevronDown
+                    className={`w-4 h-4 shrink-0 text-slate-400 transition-transform duration-200 ${
+                      masterMenuOpen ? 'rotate-180' : 'rotate-0'
+                    }`}
+                  />
+                </button>
+
+                {masterMenuOpen && (
+                  <div className="mt-1 mr-4 pr-3 border-r border-slate-200 space-y-0.5">
+                    {visibleMasterItems.map((sub, subIdx) => {
+                      const SubIcon = sub.icon;
+                      const isSubActive = activeTab === sub.id;
+                      return (
+                        <div
+                          key={sub.id}
+                          draggable={sidebarEditMode}
+                          onDragStart={(e) => {
+                            if (!sidebarEditMode) return;
+                            e.stopPropagation();
+                            setDraggingNavItem({ group: 'master', id: sub.id });
+                          }}
+                          onDragOver={(e) => {
+                            if (!sidebarEditMode || !draggingNavItem || draggingNavItem.group !== 'master') return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }}
+                          onDrop={(e) => {
+                            if (!sidebarEditMode || !draggingNavItem || draggingNavItem.group !== 'master') return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            reorderSidebarItem('master', draggingNavItem.id, sub.id);
+                            setDraggingNavItem(null);
+                          }}
+                          onDragEnd={() => setDraggingNavItem(null)}
+                          className="flex items-center gap-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (sidebarEditMode) return;
+                              navigateToTab(sub.id);
+                              setMobileNavOpen(false);
+                            }}
+                            className={`flex-1 min-w-0 flex items-center gap-2 px-2.5 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                              isSubActive
+                                ? 'bg-teal-50 text-teal-800 font-semibold'
+                                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                            }`}
+                          >
+                            {sidebarEditMode ? (
+                              <GripVertical className="w-3.5 h-3.5 text-teal-600 shrink-0 cursor-grab" />
+                            ) : (
+                              <SubIcon
+                                className={`w-4 h-4 shrink-0 ${
+                                  isSubActive ? 'text-teal-700' : 'text-slate-400'
+                                }`}
+                              />
+                            )}
+                            <span className="truncate">{sub.label}</span>
+                          </button>
+                          {sidebarEditMode && (
+                            <div className="flex items-center shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => moveSidebarItem('master', sub.id, -1)}
+                                disabled={subIdx === 0}
+                                className="p-0.5 text-slate-400 hover:text-slate-800 disabled:opacity-25"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveSidebarItem('master', sub.id, 1)}
+                                disabled={subIdx === visibleMasterItems.length - 1}
+                                className="p-0.5 text-slate-400 hover:text-slate-800 disabled:opacity-25"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            );
+          }
+
+          return null;
+        })}
       </nav>
 
-      {/* User Info, Role Preview, Backup Hub & Logout */}
-      <div className="p-3.5 border-t border-slate-200 space-y-2.5 shrink-0">
+      {/* Clean Minimal Sidebar Footer (system/user/sync/backup moved to bottom status bar) */}
+      <div className="p-3 border-t border-slate-200 space-y-2 shrink-0">
         <PWAInstallButton variant="sidebar" />
-
-        {/* Active User Summary */}
-        <div className="text-xs bg-slate-50 border border-slate-200/80 rounded-lg p-2.5 space-y-1.5">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <div className="font-bold text-slate-900 truncate">{effectiveUser.fullName}</div>
-              <div className="text-[11px] text-slate-500 mt-0.5 truncate">
-                {effectiveRoleLabel} · {formatJalaliDate(todayISODate())}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="p-1 text-slate-400 hover:text-red-600 hover:bg-white rounded transition-colors shrink-0"
-              title="خروج از حساب کاربری"
-              aria-label="خروج از حساب کاربری"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          </div>
-
-          {realIsAdmin && state.users.filter((u) => u.isActive).length > 1 && (
-            <select
-              value={previewUserId ?? ''}
-              onChange={(e) => setPreviewUserId(e.target.value || null)}
-              className="w-full px-2 py-1 text-[11px] bg-white border border-slate-200 rounded-md text-slate-700"
-              aria-label="پیش‌نمایش دسترسی کاربر"
-              title="مشاهده پیشخوان و منوها با سطح دسترسی کاربر دیگر"
-            >
-              <option value="">نمای مدیر (حساب خودم)</option>
-              {state.users
-                .filter((u) => u.isActive && u.id !== signedInUser.id)
-                .map((u) => (
-                  <option key={u.id} value={u.id}>
-                    پیش‌نمایش: {u.fullName}
-                  </option>
-                ))}
-            </select>
-          )}
-        </div>
-
-        {/* Backup & Reset Controls */}
-        <div className="flex items-center gap-1.5">
-          {canManageBackups && (
-            <button
-              type="button"
-              onClick={() => setBackupModalOpen(true)}
-              className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-2.5 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors whitespace-nowrap"
-              title="پشتیبان‌گیری روی سیستم، فلش، گوگل درایو و دراپ‌باکس"
-            >
-              <CloudUpload className="w-3.5 h-3.5" />
-              <span>پشتیبان‌گیری ابری و محلی</span>
-            </button>
-          )}
-          {effectiveIsAdmin && (
-            <button
-              type="button"
-              onClick={resetSampleData}
-              className="p-2 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors shrink-0"
-              title="بازنشانی به داده‌های نمونه"
-              aria-label="بازنشانی به داده‌های نمونه"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-          )}
-        </div>
+        <button
+          type="button"
+          onClick={handleLogout}
+          className="w-full flex items-center justify-center gap-2 py-2 px-3 text-xs font-semibold text-slate-600 hover:text-red-700 bg-slate-50 hover:bg-red-50 border border-slate-200 hover:border-red-200 rounded-lg transition-colors"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          <span>خروج از حساب کاربری</span>
+        </button>
       </div>
     </div>
   );
@@ -952,10 +1720,13 @@ const StoreWorkspace: React.FC = () => {
               <span className="text-slate-300 hidden sm:inline">/</span>
               <h1 className="font-bold text-slate-900 truncate">
                 {activeTab === 'checks'
-                  ? CHECK_SUB_ITEMS.find((i) => i.id === activeCheckTab)?.label ?? PAGE_TITLES.checks
+                  ? activeTabEntry.label || PAGE_TITLES.checks
                   : activeTab === 'reports'
-                    ? REPORT_SUB_ITEMS.find((i) => i.id === activeReportCategory)?.label ??
-                      PAGE_TITLES.reports
+                    ? activeTabEntry.reportId
+                      ? activeTabEntry.label
+                      : REPORT_SUB_ITEMS.find(
+                          (i) => i.id === (activeTabEntry.reportCategory ?? activeReportCategory)
+                        )?.label ?? PAGE_TITLES.reports
                     : PAGE_TITLES[activeTab]}
               </h1>
             </div>
@@ -983,7 +1754,8 @@ const StoreWorkspace: React.FC = () => {
               onClick={() => {
                 if (sqlSync.connected && canAccessTab('settings', effectivePermissions)) {
                   setSettingsInitialTab('sql_database');
-                  setActiveTab('settings');
+                  setSettingsJumpKey((k) => k + 1);
+                  navigateToTab('settings');
                 } else {
                   setServerSyncModalOpen(true);
                 }
@@ -1074,11 +1846,12 @@ const StoreWorkspace: React.FC = () => {
         <OfflineIndicator
           pendingCount={pendingOfflineCount}
           serverPendingCount={sqlSync.connected ? sqlSync.pendingCount : cloudSync.pendingCount}
-          onOpenOfflineView={() => setActiveTab('offline_pos')}
+          onOpenOfflineView={() => navigateToTab('offline_pos')}
           onOpenServerSync={() => {
             if (sqlSync.connected && canAccessTab('settings', effectivePermissions)) {
               setSettingsInitialTab('sql_database');
-              setActiveTab('settings');
+              setSettingsJumpKey((k) => k + 1);
+              navigateToTab('settings');
             } else {
               setServerSyncModalOpen(true);
             }
@@ -1087,134 +1860,315 @@ const StoreWorkspace: React.FC = () => {
 
         <AppUpdateBannerAndModal />
 
-        {/* Active Module Viewport */}
+        {networkState.stationStatus === 'readonly' && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900 no-print">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+              <span className="truncate font-semibold">
+                حالت فقط‌خواندنی توسط مدیر شبکه فعال شده است: {networkState.lockReason || 'امکان بررسی و گزارش‌گیری برقرار است.'}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => networkClientRef.current?.sendHeartbeatNow()}
+              className="px-2.5 py-1 bg-white border border-amber-300 rounded-md font-semibold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              بررسی مجدد
+            </button>
+          </div>
+        )}
+
+        <WorkspaceTabsBar
+          openTabs={openTabs}
+          activeTabKey={activeTabEntry.key}
+          tabMeta={TAB_META}
+          onSelect={(key) => setActiveTabKey(key)}
+          onClose={handleCloseTab}
+          onCloseOthers={handleCloseOtherTabs}
+          onReorder={handleReorderTabs}
+          isMobileLayout={isMobileUserLayout}
+        />
+
+        {/* Keep-Alive Open Tab Viewports (each report & subpage runs in its own isolated tab) */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
-          {activeTab === 'dashboard' && (
-            <DashboardView
-              currentUser={effectiveUser}
-              roleLabel={effectiveRoleLabel}
-              isAdmin={effectiveIsAdmin}
-              permissions={effectivePermissions}
-              onNavigate={setActiveTab}
-              onRestockProduct={handleRestockProduct}
-              onQuickTransaction={handleQuickTransaction}
-              onOpenBackup={canManageBackups ? () => setBackupModalOpen(true) : undefined}
-            />
-          )}
-
-          {activeTab === 'sales' && (
-            <InvoicesView
-              invoiceType="sale"
-              externalOpenCreate={triggerSaleCreate}
-              onExternalCreateHandled={() => setTriggerSaleCreate(false)}
-              onQuickTransaction={handleQuickTransaction}
-            />
-          )}
-
-          {activeTab === 'offline_pos' && <OfflineSalesView />}
-
-          {activeTab === 'purchases' && (
-            <InvoicesView
-              invoiceType="purchase"
-              externalOpenCreate={triggerPurchaseCreate}
-              preselectedProductId={restockProductId}
-              onExternalCreateHandled={() => {
-                setTriggerPurchaseCreate(false);
-                setRestockProductId(null);
-              }}
-              onQuickTransaction={handleQuickTransaction}
-            />
-          )}
-
-          {activeTab === 'inventory' && (
-            <InventoryView
-              onRestockProduct={handleRestockProduct}
-              externalOpenCreate={triggerProductCreate}
-              onExternalCreateHandled={() => setTriggerProductCreate(false)}
-            />
-          )}
-
-          {activeTab === 'treasury' && (
-            <TreasuryView
-              prefillRequest={prefillTx}
-              onPrefillHandled={() => setPrefillTx(null)}
-            />
-          )}
-
-          {activeTab === 'journal_vouchers' && <JournalVouchersView />}
-
-          {activeTab === 'cashier_control' && (
-            <CashierControlView
-              currentUser={effectiveUser}
-              isAdmin={effectiveIsAdmin}
-              permissions={effectivePermissions}
-            />
-          )}
-
-          {activeTab === 'reports' && (
-            <ReportsView
-              activeCategory={activeReportCategory}
-              onCategoryChange={setActiveReportCategory}
-              allowedCategories={allowedReportCategories}
-            />
-          )}
-
-          {activeTab === 'contacts' && (
-            <ContactsView
-              onQuickTransaction={handleQuickTransaction}
-              externalOpenCreate={triggerContactCreate}
-              onExternalCreateHandled={() => setTriggerContactCreate(false)}
-            />
-          )}
-
-          {activeTab === 'master_overview' && (
-            <MasterDataOverviewView onNavigate={setActiveTab} />
-          )}
-
-          {activeTab === 'settings' && (
-            <SettingsView key={settingsInitialTab} initialTab={settingsInitialTab} />
-          )}
-
-          {activeTab === 'accounting_coding' && (
-            <AccountingCodingView
-              externalOpenCreate={triggerAccountCreate}
-              onExternalCreateHandled={() => setTriggerAccountCreate(false)}
-            />
-          )}
-
-          {activeTab === 'warehouses' && (
-            <WarehousesView
-              externalOpenCreate={triggerWarehouseCreate}
-              onExternalCreateHandled={() => setTriggerWarehouseCreate(false)}
-            />
-          )}
-
-          {activeTab === 'users' && (
-            <UsersView
-              externalOpenCreate={triggerUserCreate}
-              onExternalCreateHandled={() => setTriggerUserCreate(false)}
-            />
-          )}
-
-          {activeTab === 'checks' && (
-            <ChecksView
-              initialTab={activeCheckTab}
-              onTabChange={setActiveCheckTab}
-              externalOpenCreate={triggerCheckCreate}
-              onExternalCreateHandled={() => setTriggerCheckCreate(false)}
-            />
-          )}
-
-          {activeTab === 'opening_balances' && <OpeningBalancesView />}
-
-          {activeTab === 'system_control' && (
-            <SystemControlRoomView
-              onNavigate={setActiveTab}
-              onOpenBackup={() => setBackupModalOpen(true)}
-              onOpenServerSync={() => setServerSyncModalOpen(true)}
-            />
-          )}
+          {openTabs.map((tabItem) => {
+            const isTabVisible = activeTabEntry.key === tabItem.key;
+            let content: React.ReactNode = null;
+            switch (tabItem.view) {
+              case 'dashboard':
+                content = (
+                  <DashboardView
+                    currentUser={effectiveUser}
+                    roleLabel={effectiveRoleLabel}
+                    isAdmin={effectiveIsAdmin}
+                    permissions={effectivePermissions}
+                    onNavigate={navigateToTab}
+                    onRestockProduct={handleRestockProduct}
+                    onQuickTransaction={handleQuickTransaction}
+                    onOpenBackup={canManageBackups ? () => setBackupModalOpen(true) : undefined}
+                  />
+                );
+                break;
+              case 'sales':
+                content = (
+                  <InvoicesView
+                    invoiceType="sale"
+                    externalOpenCreate={triggerSaleCreate}
+                    onExternalCreateHandled={() => setTriggerSaleCreate(false)}
+                    onQuickTransaction={handleQuickTransaction}
+                  />
+                );
+                break;
+              case 'offline_pos':
+                content = <OfflineSalesView />;
+                break;
+              case 'purchases':
+                content = (
+                  <InvoicesView
+                    invoiceType="purchase"
+                    externalOpenCreate={triggerPurchaseCreate}
+                    preselectedProductId={restockProductId}
+                    onExternalCreateHandled={() => {
+                      setTriggerPurchaseCreate(false);
+                      setRestockProductId(null);
+                    }}
+                    onQuickTransaction={handleQuickTransaction}
+                  />
+                );
+                break;
+              case 'inventory':
+                content = (
+                  <InventoryView
+                    onRestockProduct={handleRestockProduct}
+                    externalOpenCreate={triggerProductCreate}
+                    onExternalCreateHandled={() => setTriggerProductCreate(false)}
+                  />
+                );
+                break;
+              case 'treasury':
+                content = (
+                  <TreasuryView
+                    prefillRequest={prefillTx}
+                    onPrefillHandled={() => setPrefillTx(null)}
+                  />
+                );
+                break;
+              case 'journal_vouchers':
+                content = <JournalVouchersView />;
+                break;
+              case 'cashier_control':
+                content = (
+                  <CashierControlView
+                    currentUser={effectiveUser}
+                    isAdmin={effectiveIsAdmin}
+                    permissions={effectivePermissions}
+                  />
+                );
+                break;
+              case 'reports':
+                content = (
+                  <ReportsView
+                    activeCategory={tabItem.reportCategory ?? activeReportCategory}
+                    onCategoryChange={(cat) => openReportCategoryTab(cat)}
+                    allowedCategories={allowedReportCategories}
+                    lockedReportId={tabItem.reportId}
+                    onOpenReportInNewTab={openSingleReportTab}
+                  />
+                );
+                break;
+              case 'contacts':
+                content = (
+                  <ContactsView
+                    onQuickTransaction={handleQuickTransaction}
+                    externalOpenCreate={triggerContactCreate}
+                    onExternalCreateHandled={() => setTriggerContactCreate(false)}
+                  />
+                );
+                break;
+              case 'master_overview':
+                content = <MasterDataOverviewView onNavigate={navigateToTab} />;
+                break;
+              case 'settings':
+                content = (
+                  <SettingsView
+                    key={`${settingsInitialTab}-${settingsJumpKey}`}
+                    initialTab={settingsInitialTab}
+                  />
+                );
+                break;
+              case 'accounting_coding':
+                content = (
+                  <AccountingCodingView
+                    externalOpenCreate={triggerAccountCreate}
+                    onExternalCreateHandled={() => setTriggerAccountCreate(false)}
+                  />
+                );
+                break;
+              case 'warehouses':
+                content = (
+                  <WarehousesView
+                    externalOpenCreate={triggerWarehouseCreate}
+                    onExternalCreateHandled={() => setTriggerWarehouseCreate(false)}
+                  />
+                );
+                break;
+              case 'users':
+                content = (
+                  <UsersView
+                    externalOpenCreate={triggerUserCreate}
+                    onExternalCreateHandled={() => setTriggerUserCreate(false)}
+                  />
+                );
+                break;
+              case 'checks':
+                content = (
+                  <ChecksView
+                    initialTab={tabItem.checkTab ?? activeCheckTab}
+                    onTabChange={(nextCheck) => {
+                      setActiveCheckTab(nextCheck);
+                      setOpenTabs((prev) =>
+                        prev.map((t) =>
+                          t.key === tabItem.key
+                            ? {
+                                ...t,
+                                checkTab: nextCheck,
+                                label:
+                                  CHECK_SUB_ITEMS.find((s) => s.id === nextCheck)?.label ?? t.label,
+                              }
+                            : t
+                        )
+                      );
+                    }}
+                    externalOpenCreate={triggerCheckCreate}
+                    onExternalCreateHandled={() => setTriggerCheckCreate(false)}
+                  />
+                );
+                break;
+              case 'opening_balances':
+                content = <OpeningBalancesView />;
+                break;
+              case 'system_control':
+                content = (
+                  <SystemControlRoomView
+                    onNavigate={navigateToTab}
+                    onOpenBackup={() => setBackupModalOpen(true)}
+                    onOpenServerSync={() => setServerSyncModalOpen(true)}
+                  />
+                );
+                break;
+              case 'stocktaking':
+                content = <StocktakingAndVouchersView onNavigate={navigateToTab} />;
+                break;
+              case 'labels_studio':
+                content = <LabelsAndTagsStudioView />;
+                break;
+              case 'industry_modules':
+                content = <IndustryModulesView onNavigate={navigateToTab} />;
+                break;
+              case 'voucher_coding':
+                content = <VoucherCodingSettingsView />;
+                break;
+              case 'wordpress_store':
+                content = <WordPressStoreView />;
+                break;
+              default:
+                break;
+            }
+            return (
+              <div
+                key={tabItem.key}
+                role="tabpanel"
+                aria-hidden={!isTabVisible}
+                className={isTabVisible ? 'block' : 'hidden'}
+              >
+                {content}
+              </div>
+            );
+          })}
         </main>
+
+        {/* Quiet Bottom Status Bar (Desktop) — user, role preview, branch, date, sync & backup */}
+        {!isMobileUserLayout && (
+          <footer className="sticky bottom-0 z-10 h-11 bg-white border-t border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4 text-xs text-slate-600 no-print shrink-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="font-bold text-slate-800 truncate">{effectiveUser.fullName}</span>
+              <span className="text-slate-300">|</span>
+              <span className="truncate hidden sm:inline">{effectiveRoleLabel}</span>
+              {realIsAdmin && state.users.filter((u) => u.isActive).length > 1 && (
+                <select
+                  value={previewUserId ?? ''}
+                  onChange={(e) => setPreviewUserId(e.target.value || null)}
+                  className="hidden md:block px-2 py-0.5 text-[11px] bg-slate-50 border border-slate-200 rounded text-slate-700"
+                  aria-label="پیش‌نمایش دسترسی کاربر"
+                >
+                  <option value="">نمای مدیر</option>
+                  {state.users
+                    .filter((u) => u.isActive && u.id !== signedInUser.id)
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        پیش‌نمایش: {u.fullName}
+                      </option>
+                    ))}
+                </select>
+              )}
+              <span className="text-slate-300 hidden lg:inline">|</span>
+              <span className="text-slate-500 hidden lg:inline truncate tabular-nums">
+                شعبه/انبار فعال: {state.warehouses.find((w) => w.isDefault)?.name ?? state.warehouses[0]?.name ?? 'انبار مرکزی'}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0 tabular-nums">
+              <span
+                className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold ${
+                  networkState.connected && networkState.transport !== 'offline'
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-amber-50 text-amber-900 border-amber-200'
+                }`}
+                title={`نام سیستم: ${getClientStationName()}`}
+              >
+                {networkState.connected && networkState.transport !== 'offline' ? (
+                  <>
+                    <Wifi className="w-3 h-3" />
+                    <span>
+                      شبکه متصل
+                      {networkState.latencyMs !== null ? ` · ${toPersianDigits(networkState.latencyMs)} ms` : ''}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <WifiOff className="w-3 h-3" />
+                    <span>آفلاین (ذخیره محلی)</span>
+                  </>
+                )}
+              </span>
+              <span className="text-slate-500 hidden sm:inline">
+                {formatJalaliDate(todayISODate())}
+              </span>
+              {canManageBackups && (
+                <button
+                  type="button"
+                  onClick={() => setBackupModalOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md transition-colors whitespace-nowrap"
+                  title="پشتیبان‌گیری ابری، محلی و SQL"
+                >
+                  <CloudUpload className="w-3.5 h-3.5" />
+                  <span>پشتیبان‌گیری</span>
+                </button>
+              )}
+              {effectiveIsAdmin && (
+                <button
+                  type="button"
+                  onClick={resetSampleData}
+                  className="p-1 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors"
+                  title="بازنشانی به داده‌های نمونه"
+                  aria-label="بازنشانی به داده‌های نمونه"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </footer>
+        )}
 
         {/* Bottom Navigation Bar when in Mobile User Mode */}
         {isMobileUserLayout && (
@@ -1230,7 +2184,7 @@ const StoreWorkspace: React.FC = () => {
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => navigateToTab(item.id)}
                   className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
                     active ? 'text-teal-800 bg-teal-50/60' : 'text-slate-500 hover:text-slate-900'
                   }`}
@@ -1303,7 +2257,8 @@ const StoreWorkspace: React.FC = () => {
             ? () => {
                 setBackupModalOpen(false);
                 setSettingsInitialTab('backup');
-                setActiveTab('settings');
+                setSettingsJumpKey((k) => k + 1);
+                navigateToTab('settings');
               }
             : undefined
         }
@@ -1314,6 +2269,98 @@ const StoreWorkspace: React.FC = () => {
         open={serverSyncModalOpen}
         onClose={() => setServerSyncModalOpen(false)}
       />
+
+      {/* Instant Admin Broadcast / Station Message Modal */}
+      {adminAlertModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xl max-w-md w-full overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-slate-900 font-bold text-sm">
+                <MessageSquare className="w-4 h-4 text-teal-700" />
+                <span>پیام فوری از مدیریت شبکه</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminAlertModal(null)}
+                className="p-1 text-slate-400 hover:text-slate-800 rounded"
+                aria-label="بستن پیام"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3 text-xs text-slate-700">
+              <p className="leading-6 whitespace-pre-wrap text-slate-900 font-medium">
+                {adminAlertModal.message || adminAlertModal.reason || 'پیام سیستمی دریافت شد.'}
+              </p>
+              <div className="text-[11px] text-slate-500 tabular-nums">
+                فرستنده: {adminAlertModal.issuedBy || 'مدیر سیستم'}
+              </div>
+            </div>
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-200 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setAdminAlertModal(null)}
+                className="px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+              >
+                متوجه شدم
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fullscreen Station Lock / Block Overlay */}
+      {(networkState.stationStatus === 'locked' || networkState.stationStatus === 'blocked') && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/85 backdrop-blur-xs flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl max-w-md w-full p-6 text-center space-y-4">
+            <div className="w-12 h-12 rounded-full bg-rose-50 border border-rose-200 flex items-center justify-center mx-auto">
+              {networkState.stationStatus === 'blocked' ? (
+                <ShieldAlert className="w-6 h-6 text-rose-700" />
+              ) : (
+                <Lock className="w-6 h-6 text-rose-700" />
+              )}
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="text-base font-extrabold text-slate-900">
+                {networkState.stationStatus === 'blocked'
+                  ? 'دسترسی این سیستم مسدود شده است'
+                  : 'این سیستم موقتاً قفل شده است'}
+              </h2>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {networkState.lockReason ||
+                  'برای ادامه کار با مدیر شبکه یا اتاق کنترل داخلی تماس بگیرید.'}
+              </p>
+              <div className="text-[11px] text-slate-400 pt-1 tabular-nums">
+                ایستگاه: {getClientStationName()}
+              </div>
+            </div>
+            <div className="flex items-center justify-center gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => networkClientRef.current?.sendHeartbeatNow()}
+                className="px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+              >
+                بررسی مجدد وضعیت
+              </button>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
+              >
+                خروج از حساب
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

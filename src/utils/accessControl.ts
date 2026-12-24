@@ -28,6 +28,20 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
       return perms.purchases_view || perms.purchases_create;
     case 'inventory':
       return perms.inventory_view;
+    case 'stocktaking':
+      return perms.inventory_view || perms.inventory_adjust_stock || perms.warehouses_manage;
+    case 'labels_studio':
+      return perms.inventory_view || perms.inventory_edit_product || perms.warehouses_manage;
+    case 'industry_modules':
+      return (
+        perms.sales_view ||
+        perms.sales_create ||
+        perms.inventory_view ||
+        perms.warehouses_manage ||
+        perms.reports_profit
+      );
+    case 'voucher_coding':
+      return perms.accounting_coding || perms.settings_manage || perms.reports_profit;
     case 'treasury':
       return perms.treasury_view || perms.treasury_receipt || perms.treasury_payment;
     case 'journal_vouchers':
@@ -65,6 +79,8 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
       return perms.users_manage;
     case 'opening_balances':
       return perms.opening_balances;
+    case 'wordpress_store':
+      return perms.settings_manage || perms.sales_view || perms.sales_create || perms.inventory_view;
     case 'system_control':
       return perms.settings_manage || perms.users_manage || perms.reports_profit || perms.accounting_coding;
   }
