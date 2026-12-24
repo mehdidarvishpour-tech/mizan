@@ -20,6 +20,7 @@ import {
   todayISODate,
   toPersianDigits,
 } from '../utils/format';
+import { getInStockSerialCount } from '../utils/productVariants';
 import { Modal } from './Modal';
 import { ExcelImportModal } from './ExcelImportModal';
 import { ProductEditorModal } from './ProductEditorModal';
@@ -111,7 +112,11 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         (p.barcode ?? '').toLowerCase().includes(q) ||
         (p.alternateBarcodes ?? []).some((b) => b.toLowerCase().includes(q)) ||
         p.category.toLowerCase().includes(q) ||
-        (p.subCategory ?? '').toLowerCase().includes(q)
+        (p.subCategory ?? '').toLowerCase().includes(q) ||
+        (p.sizes ?? []).some((s) => s.toLowerCase().includes(q)) ||
+        (p.colors ?? []).some((c) => c.toLowerCase().includes(q)) ||
+        (p.serialNumbers ?? []).some((rec) => rec.serial.toLowerCase().includes(q)) ||
+        (p.variantStocks ?? []).some((vs) => (vs.barcode ?? '').toLowerCase().includes(q))
       );
     });
   }, [state.products, search, stockFilter, categoryFilter]);
@@ -347,6 +352,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                               ? `هر ${product.majorUnit} = ${toPersianDigits(product.unitConversionRatio ?? 1)} ${product.unit}`
                               : null,
                             product.isWeighted ? 'کالای وزنی' : null,
+                            product.trackSerial || (product.serialNumbers && product.serialNumbers.length > 0)
+                              ? `سریال‌دار (${toPersianDigits(getInStockSerialCount(product))} موجود)`
+                              : null,
+                            product.sizes && product.sizes.length > 0
+                              ? `سایز: ${product.sizes.slice(0, 4).join('، ')}${product.sizes.length > 4 ? '…' : ''}`
+                              : null,
+                            product.colors && product.colors.length > 0
+                              ? `رنگ: ${product.colors.slice(0, 4).join('، ')}${product.colors.length > 4 ? '…' : ''}`
+                              : null,
                             locationParts.length > 0 ? locationParts.join(' / ') : null,
                           ]
                             .filter(Boolean)

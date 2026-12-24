@@ -14,6 +14,7 @@ import {
   getPaymentMethodLabel,
   toPersianDigits,
 } from '../utils/format';
+import { formatInvoiceItemVariants } from '../utils/productVariants';
 
 interface PrintableInvoiceSheetProps {
   invoice: Invoice;
@@ -145,9 +146,16 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                 className="pb-1.5 border-b border-dotted border-slate-200 last:border-b-0 last:pb-0"
               >
                 <div className="flex items-start justify-between gap-2">
-                  <span className="font-semibold text-slate-900 text-[11px] leading-4">
-                    {toPersianDigits(idx + 1)}. {item.productName}
-                  </span>
+                  <div className="min-w-0">
+                    <span className="font-semibold text-slate-900 text-[11px] leading-4 block">
+                      {toPersianDigits(idx + 1)}. {item.productName}
+                    </span>
+                    {formatInvoiceItemVariants(item) && (
+                      <span className="block text-[9px] text-slate-600 leading-3.5 mt-0.5 tabular-nums">
+                        {formatInvoiceItemVariants(item)}
+                      </span>
+                    )}
+                  </div>
                   <span className="font-bold tabular-nums text-[11px] shrink-0">
                     {formatToman(item.lineTotal).replace(' تومان', '')}
                   </span>
@@ -374,7 +382,14 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                   {printSettings.showSkuColumn && (
                     <td className="py-1.5 px-2 text-slate-500 tabular-nums">{item.sku}</td>
                   )}
-                  <td className="py-1.5 px-2 font-medium text-slate-900">{item.productName}</td>
+                  <td className="py-1.5 px-2 font-medium text-slate-900">
+                    <div>{item.productName}</div>
+                    {formatInvoiceItemVariants(item) && (
+                      <div className="text-[9px] font-normal text-slate-500 mt-0.5 tabular-nums">
+                        {formatInvoiceItemVariants(item)}
+                      </div>
+                    )}
+                  </td>
                   <td className="py-1.5 px-2 text-center tabular-nums">
                     {toPersianDigits(item.quantity)} {item.unit}
                   </td>
@@ -645,7 +660,14 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                 {printSettings.showSkuColumn && (
                   <td className="py-2.5 px-3 text-slate-500 tabular-nums">{item.sku}</td>
                 )}
-                <td className="py-2.5 px-3 font-medium text-slate-900">{item.productName}</td>
+                <td className="py-2.5 px-3 font-medium text-slate-900">
+                  <div>{item.productName}</div>
+                  {formatInvoiceItemVariants(item) && (
+                    <div className="text-[10px] font-normal text-slate-500 mt-0.5 tabular-nums">
+                      {formatInvoiceItemVariants(item)}
+                    </div>
+                  )}
+                </td>
                 <td className="py-2.5 px-3 text-center tabular-nums">
                   {toPersianDigits(item.quantity)} {item.unit}
                 </td>

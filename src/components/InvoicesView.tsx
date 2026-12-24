@@ -30,6 +30,14 @@ import {
   todayISODate,
   toPersianDigits,
 } from '../utils/format';
+import {
+  findProductBySerialOrVariantBarcode,
+  getAvailableSerialsForProduct,
+  getVariantStockEntry,
+  hasVariantAttributes,
+  normalizeVariantToken,
+  parseSerialList,
+} from '../utils/productVariants';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
@@ -48,6 +56,9 @@ interface DraftLine {
   quantity: number;
   unitPrice: number;
   lineDiscount: number;
+  size?: string;
+  color?: string;
+  serialNumbers?: string[];
 }
 
 interface InvoicesViewProps {
@@ -107,6 +118,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pos');
   const [notes, setNotes] = useState('');
   const [builderError, setBuilderError] = useState('');
+  const [serialDrafts, setSerialDrafts] = useState<Record<string, string>>({});
+  const [expandedVariantUids, setExpandedVariantUids] = useState<Record<string, boolean>>({});
 
   // Inline quick contact creator inside invoice builder
   const [quickContactOpen, setQuickContactOpen] = useState(false);
@@ -183,11 +196,19 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         const altMatch = (p.alternateBarcodes ?? []).some((b) =>
           normalizeCompact(b).includes(qCompact)
         );
+        const variantMatch =
+          (p.sizes ?? []).some((s) => normalizeSearchDigits(s).includes(q)) ||
+          (p.colors ?? []).some((c) => normalizeSearchDigits(c).includes(q)) ||
+          (p.serialNumbers ?? []).some((s) => normalizeCompact(s.serial).includes(qCompact)) ||
+          (p.variantStocks ?? []).some(
+            (v) => v.barcode && normalizeCompact(v.barcode).includes(qCompact)
+          );
         return (
           name.includes(q) ||
           (qCompact.length > 0 &&
             (sku.includes(qCompact) || barcode.includes(qCompact) || plu.includes(qCompact))) ||
           altMatch ||
+          variantMatch ||
           category.includes(q) ||
           subCategory.includes(q)
         );
@@ -252,6 +273,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     setPaymentMethod(isSale ? 'pos' : 'bank_transfer');
     setNotes('');
     setBuilderError('');
+    setSerialDrafts({});
+    setExpandedVariantUids({});
     setQuickContactOpen(false);
     setQuickContactName('');
     setQuickContactPhone('');
@@ -328,6 +351,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           return (
             normalizeSearchDigits(item.productName).includes(q) ||
             normalizeCompact(item.sku).includes(qCompact) ||
+            normalizeSearchDigits(item.size).includes(q) ||
+            normalizeSearchDigits(item.color).includes(q) ||
+            (item.serialNumbers ?? []).some((s) => normalizeCompact(s).includes(qCompact)) ||
             (qCompact.length > 0 && normalizeCompact(prod?.barcode).includes(qCompact))
           );
         })
@@ -392,10 +418,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               ...l,
               productId: newProductId,
               unitPrice: prod ? (isSale ? prod.salePrice : prod.purchasePrice) : l.unitPrice,
+              size: undefined,
+              color: undefined,
+              serialNumbers: undefined,
             }
           : l
       )
     );
+    setSerialDrafts((prev) => ({ ...prev, [uid]: '' }));
   };
 
   const addOrIncrementProduct = (prod: Product) => {
@@ -463,6 +493,116 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         );
       });
 
+    const variantHit = findProductBySerialOrVariantBarcode(state.products, raw);
+    if (variantHit?.matchedSerial) {
+      const { product: prod, matchedSerial } = variantHit;
+      if (isSale && matchedSerial.status === 'sold') {
+        setScanFeedback({
+          tone: 'error',
+          text: `سریال «${matchedSerial.serial}» (${prod.name}) قبلاً فروخته شده است.`,
+        });
+        return;
+      }
+      if (!isSale && matchedSerial.status === 'in_stock') {
+        setScanFeedback({
+          tone: 'error',
+          text: `سریال «${matchedSerial.serial}» (${prod.name}) هم‌اکنون در انبار موجود است.`,
+        });
+        return;
+      }
+      const serNorm = normalizeVariantToken(matchedSerial.serial);
+      const alreadySelected = lines.some(
+        (l) =>
+          l.productId === prod.id &&
+          (l.serialNumbers ?? []).some((s) => normalizeVariantToken(s) === serNorm)
+      );
+      if (alreadySelected) {
+        setScanFeedback({
+          tone: 'error',
+          text: `سریال «${matchedSerial.serial}» قبلاً در این فاکتور انتخاب شده است.`,
+        });
+        return;
+      }
+      const targetLine = lines.find(
+        (l) =>
+          l.productId === prod.id &&
+          normalizeVariantToken(l.size) === normalizeVariantToken(matchedSerial.size) &&
+          normalizeVariantToken(l.color) === normalizeVariantToken(matchedSerial.color)
+      );
+      if (targetLine) {
+        const nextSerials = [...(targetLine.serialNumbers ?? []), matchedSerial.serial];
+        setLines((prev) =>
+          prev.map((l) =>
+            l.uid === targetLine.uid
+              ? { ...l, serialNumbers: nextSerials, quantity: nextSerials.length }
+              : l
+          )
+        );
+      } else {
+        setLines((prev) => [
+          ...prev,
+          {
+            uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            productId: prod.id,
+            quantity: 1,
+            unitPrice: isSale ? prod.salePrice : prod.purchasePrice,
+            lineDiscount: 0,
+            size: matchedSerial.size,
+            color: matchedSerial.color,
+            serialNumbers: [matchedSerial.serial],
+          },
+        ]);
+      }
+      setScanFeedback({
+        tone: 'success',
+        text: `سریال «${matchedSerial.serial}» از «${prod.name}» به فاکتور اضافه شد.`,
+      });
+      setProductQuery('');
+      setProductDropdownOpen(false);
+      barcodeInputRef.current?.focus();
+      return;
+    }
+
+    if (variantHit?.matchedVariant) {
+      const { product: prod, matchedVariant } = variantHit;
+      const existing = lines.find(
+        (l) =>
+          l.productId === prod.id &&
+          normalizeVariantToken(l.size) === normalizeVariantToken(matchedVariant.size) &&
+          normalizeVariantToken(l.color) === normalizeVariantToken(matchedVariant.color) &&
+          !(l.serialNumbers && l.serialNumbers.length > 0)
+      );
+      if (existing) {
+        setLines((prev) =>
+          prev.map((l) => (l.uid === existing.uid ? { ...l, quantity: l.quantity + 1 } : l))
+        );
+      } else {
+        setLines((prev) => [
+          ...prev,
+          {
+            uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            productId: prod.id,
+            quantity: 1,
+            unitPrice: isSale
+              ? matchedVariant.priceOverride ?? prod.salePrice
+              : prod.purchasePrice,
+            lineDiscount: 0,
+            size: matchedVariant.size,
+            color: matchedVariant.color,
+          },
+        ]);
+      }
+      const label = [matchedVariant.size, matchedVariant.color].filter(Boolean).join(' / ');
+      setScanFeedback({
+        tone: 'success',
+        text: `«${prod.name}»${label ? ` (${label})` : ''} به فاکتور اضافه شد.`,
+      });
+      setProductQuery('');
+      setProductDropdownOpen(false);
+      barcodeInputRef.current?.focus();
+      return;
+    }
+
     if (exactMatch) {
       addOrIncrementProduct(exactMatch);
       return;
@@ -518,6 +658,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       return;
     }
 
+    for (const l of lines) {
+      const prod = state.products.find((p) => p.id === l.productId);
+      if (l.serialNumbers && l.serialNumbers.length > 0 && l.serialNumbers.length !== l.quantity) {
+        setBuilderError(
+          `تعداد سریال‌های «${prod?.name ?? 'کالا'}» (${toPersianDigits(l.serialNumbers.length)}) باید با تعداد فاکتور (${toPersianDigits(l.quantity)}) برابر باشد.`
+        );
+        return;
+      }
+    }
+
     const contact = state.contacts.find((c) => c.id === contactId);
     setPendingDraft({
       invoiceType,
@@ -552,6 +702,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         quantity: l.quantity,
         unitPrice: l.unitPrice,
         lineDiscount: l.lineDiscount,
+        size: l.size?.trim() || undefined,
+        color: l.color?.trim() || undefined,
+        serialNumbers: l.serialNumbers && l.serialNumbers.length > 0 ? l.serialNumbers : undefined,
       })),
       discount: calc.invDiscount,
       taxPercent,
@@ -1290,9 +1443,91 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     const netTotal = Math.max(0, rawTotal - Math.max(0, line.lineDiscount));
                     const stockExceeded =
                       isSale && selectedProd ? line.quantity > selectedProd.stock : false;
+                    const showVariantControls =
+                      hasVariantAttributes(selectedProd) ||
+                      Boolean(expandedVariantUids[line.uid]) ||
+                      Boolean(line.size) ||
+                      Boolean(line.color) ||
+                      Boolean(line.serialNumbers && line.serialNumbers.length > 0);
+                    const variantEntry = selectedProd
+                      ? getVariantStockEntry(selectedProd, line.size, line.color)
+                      : undefined;
+                    const otherSelectedSerials = new Set(
+                      lines
+                        .filter((other) => other.uid !== line.uid && other.productId === line.productId)
+                        .flatMap((other) => other.serialNumbers ?? [])
+                        .map((s) => normalizeVariantToken(s))
+                    );
+                    const currentSerialSet = new Set(
+                      (line.serialNumbers ?? []).map((s) => normalizeVariantToken(s))
+                    );
+                    const availableSerials =
+                      selectedProd && isSale
+                        ? getAvailableSerialsForProduct(selectedProd, line.size, line.color).filter(
+                            (rec) => !otherSelectedSerials.has(normalizeVariantToken(rec.serial))
+                          )
+                        : [];
+
+                    const addSerialsToLine = (raw: string) => {
+                      if (!selectedProd) return;
+                      const parsed = parseSerialList(raw);
+                      if (parsed.length === 0) return;
+                      const nextSerials = [...(line.serialNumbers ?? [])];
+                      const nextSet = new Set(nextSerials.map((s) => normalizeVariantToken(s)));
+                      for (const ser of parsed) {
+                        const norm = normalizeVariantToken(ser);
+                        if (nextSet.has(norm) || otherSelectedSerials.has(norm)) continue;
+                        const rec = (selectedProd.serialNumbers ?? []).find(
+                          (r) => normalizeVariantToken(r.serial) === norm
+                        );
+                        if (isSale && rec?.status === 'sold') {
+                          setBuilderError(`سریال «${ser}» قبلاً فروخته شده است.`);
+                          continue;
+                        }
+                        if (!isSale && rec?.status === 'in_stock') {
+                          setBuilderError(`سریال «${ser}» هم‌اکنون در انبار موجود است.`);
+                          continue;
+                        }
+                        nextSet.add(norm);
+                        nextSerials.push(ser);
+                      }
+                      setLines((prev) =>
+                        prev.map((item) =>
+                          item.uid === line.uid
+                            ? {
+                                ...item,
+                                serialNumbers: nextSerials.length > 0 ? nextSerials : undefined,
+                                quantity:
+                                  nextSerials.length > 0 ? nextSerials.length : item.quantity,
+                              }
+                            : item
+                        )
+                      );
+                      setSerialDrafts((prev) => ({ ...prev, [line.uid]: '' }));
+                    };
+
+                    const toggleSaleSerial = (serial: string) => {
+                      const norm = normalizeVariantToken(serial);
+                      const prevSerials = line.serialNumbers ?? [];
+                      const exists = prevSerials.some((s) => normalizeVariantToken(s) === norm);
+                      const nextSerials = exists
+                        ? prevSerials.filter((s) => normalizeVariantToken(s) !== norm)
+                        : [...prevSerials, serial];
+                      setLines((prev) =>
+                        prev.map((item) =>
+                          item.uid === line.uid
+                            ? {
+                                ...item,
+                                serialNumbers: nextSerials.length > 0 ? nextSerials : undefined,
+                                quantity: nextSerials.length > 0 ? nextSerials.length : 1,
+                              }
+                            : item
+                        )
+                      );
+                    };
 
                     return (
-                      <tr key={line.uid}>
+                      <tr key={line.uid} className="align-top">
                         <td className="py-2 px-3">
                           <select
                             value={line.productId}
@@ -1305,6 +1540,243 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               </option>
                             ))}
                           </select>
+
+                          {!showVariantControls && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedVariantUids((prev) => ({ ...prev, [line.uid]: true }))
+                              }
+                              className="mt-1 text-[11px] font-medium text-teal-700 hover:text-teal-900"
+                            >
+                              + افزودن سریال / سایز / رنگ
+                            </button>
+                          )}
+
+                          {showVariantControls && selectedProd && (
+                            <div className="mt-2 p-2 bg-slate-50 border border-slate-200 rounded-md space-y-2">
+                              <div className="grid grid-cols-2 gap-1.5">
+                                <div>
+                                  <label className="block text-[10px] text-slate-500 mb-0.5">
+                                    سایز
+                                  </label>
+                                  {selectedProd.sizes && selectedProd.sizes.length > 0 ? (
+                                    <select
+                                      value={line.size ?? ''}
+                                      onChange={(e) => {
+                                        const nextSize = e.target.value || undefined;
+                                        const ve = getVariantStockEntry(
+                                          selectedProd,
+                                          nextSize,
+                                          line.color
+                                        );
+                                        setLines((prev) =>
+                                          prev.map((item) =>
+                                            item.uid === line.uid
+                                              ? {
+                                                  ...item,
+                                                  size: nextSize,
+                                                  unitPrice:
+                                                    isSale && ve?.priceOverride
+                                                      ? ve.priceOverride
+                                                      : item.unitPrice,
+                                                }
+                                              : item
+                                          )
+                                        );
+                                      }}
+                                      className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                                    >
+                                      <option value="">انتخاب سایز</option>
+                                      {selectedProd.sizes.map((s) => (
+                                        <option key={s} value={s}>
+                                          {s}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <input
+                                      type="text"
+                                      value={line.size ?? ''}
+                                      placeholder="مثلاً: L"
+                                      onChange={(e) =>
+                                        setLines((prev) =>
+                                          prev.map((item) =>
+                                            item.uid === line.uid
+                                              ? { ...item, size: e.target.value || undefined }
+                                              : item
+                                          )
+                                        )
+                                      }
+                                      className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                                    />
+                                  )}
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-slate-500 mb-0.5">
+                                    رنگ
+                                  </label>
+                                  {selectedProd.colors && selectedProd.colors.length > 0 ? (
+                                    <select
+                                      value={line.color ?? ''}
+                                      onChange={(e) => {
+                                        const nextColor = e.target.value || undefined;
+                                        const ve = getVariantStockEntry(
+                                          selectedProd,
+                                          line.size,
+                                          nextColor
+                                        );
+                                        setLines((prev) =>
+                                          prev.map((item) =>
+                                            item.uid === line.uid
+                                              ? {
+                                                  ...item,
+                                                  color: nextColor,
+                                                  unitPrice:
+                                                    isSale && ve?.priceOverride
+                                                      ? ve.priceOverride
+                                                      : item.unitPrice,
+                                                }
+                                              : item
+                                          )
+                                        );
+                                      }}
+                                      className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                                    >
+                                      <option value="">انتخاب رنگ</option>
+                                      {selectedProd.colors.map((c) => (
+                                        <option key={c} value={c}>
+                                          {c}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : (
+                                    <input
+                                      type="text"
+                                      value={line.color ?? ''}
+                                      placeholder="مثلاً: مشکی"
+                                      onChange={(e) =>
+                                        setLines((prev) =>
+                                          prev.map((item) =>
+                                            item.uid === line.uid
+                                              ? { ...item, color: e.target.value || undefined }
+                                              : item
+                                          )
+                                        )
+                                      }
+                                      className="w-full px-1.5 py-1 text-[11px] bg-white border border-slate-300 rounded"
+                                    />
+                                  )}
+                                </div>
+                              </div>
+
+                              {variantEntry && (
+                                <div className="text-[10px] text-teal-800 tabular-nums">
+                                  موجودی ترکیب انتخابی: {toPersianDigits(variantEntry.stock)}{' '}
+                                  {selectedProd.unit}
+                                </div>
+                              )}
+
+                              <div className="space-y-1.5">
+                                <div className="flex gap-1">
+                                  <input
+                                    type="text"
+                                    dir="ltr"
+                                    value={serialDrafts[line.uid] ?? ''}
+                                    onChange={(e) =>
+                                      setSerialDrafts((prev) => ({
+                                        ...prev,
+                                        [line.uid]: e.target.value,
+                                      }))
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === 'Enter') {
+                                        e.preventDefault();
+                                        addSerialsToLine(serialDrafts[line.uid] ?? '');
+                                      }
+                                    }}
+                                    placeholder={
+                                      isSale
+                                        ? 'اسکن یا ورود سریال برای فروش...'
+                                        : 'ورود سریال / IMEI (جدا با کاما)...'
+                                    }
+                                    className="flex-1 min-w-0 px-2 py-1 text-[11px] font-mono text-left bg-white border border-slate-300 rounded"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => addSerialsToLine(serialDrafts[line.uid] ?? '')}
+                                    className="px-2 py-1 text-[10px] font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded whitespace-nowrap"
+                                  >
+                                    ثبت
+                                  </button>
+                                </div>
+
+                                {isSale && availableSerials.length > 0 && (
+                                  <div className="flex flex-wrap gap-1 max-h-20 overflow-y-auto">
+                                    {availableSerials.map((rec) => {
+                                      const selected = currentSerialSet.has(
+                                        normalizeVariantToken(rec.serial)
+                                      );
+                                      return (
+                                        <button
+                                          key={rec.serial}
+                                          type="button"
+                                          onClick={() => toggleSaleSerial(rec.serial)}
+                                          className={`px-1.5 py-0.5 text-[10px] font-mono rounded border tabular-nums ${
+                                            selected
+                                              ? 'bg-teal-700 text-white border-teal-700 font-semibold'
+                                              : 'bg-white text-slate-700 border-slate-300 hover:border-teal-600'
+                                          }`}
+                                          dir="ltr"
+                                        >
+                                          {rec.serial}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+
+                                {line.serialNumbers && line.serialNumbers.length > 0 && (
+                                  <div className="flex flex-wrap gap-1">
+                                    {line.serialNumbers.map((ser) => (
+                                      <span
+                                        key={ser}
+                                        className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono bg-teal-50 text-teal-900 border border-teal-200 rounded"
+                                        dir="ltr"
+                                      >
+                                        <span>{ser}</span>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            const next = (line.serialNumbers ?? []).filter(
+                                              (x) => x !== ser
+                                            );
+                                            setLines((prev) =>
+                                              prev.map((item) =>
+                                                item.uid === line.uid
+                                                  ? {
+                                                      ...item,
+                                                      serialNumbers:
+                                                        next.length > 0 ? next : undefined,
+                                                      quantity: next.length > 0 ? next.length : 1,
+                                                    }
+                                                  : item
+                                              )
+                                            );
+                                          }}
+                                          className="text-teal-700 hover:text-red-700"
+                                          aria-label="حذف سریال"
+                                        >
+                                          <X className="w-2.5 h-2.5" />
+                                        </button>
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
                           {stockExceeded && selectedProd && (
                             <div className="text-[11px] text-red-600 mt-1">
                               بیشتر از موجودی انبار ({toPersianDigits(selectedProd.stock)}{' '}

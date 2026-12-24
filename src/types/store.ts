@@ -30,6 +30,32 @@ export interface ProductPriceRule {
   note?: string;
 }
 
+export type ProductSerialStatus = 'in_stock' | 'sold';
+
+export interface ProductSerialRecord {
+  serial: string;
+  size?: string;
+  color?: string;
+  status: ProductSerialStatus;
+  purchasePrice?: number;
+  purchaseInvoiceNumber?: string;
+  purchaseDate?: string;
+  salePrice?: number;
+  saleInvoiceNumber?: string;
+  saleDate?: string;
+  customerName?: string;
+  note?: string;
+}
+
+export interface ProductVariantStock {
+  id: string;
+  size?: string;
+  color?: string;
+  stock: number;
+  barcode?: string;
+  priceOverride?: number;
+}
+
 export interface Product {
   id: string;
   sku: string;
@@ -48,6 +74,13 @@ export interface Product {
   salePrice: number;
   stock: number;
   minStock: number;
+  // کنترل سریال، سایز و رنگ
+  trackSerial?: boolean;
+  trackSizeColor?: boolean;
+  sizes?: string[];
+  colors?: string[];
+  serialNumbers?: ProductSerialRecord[];
+  variantStocks?: ProductVariantStock[];
   // اطلاعات مالیاتی
   isTaxable?: boolean;
   taxRate?: number;
@@ -78,6 +111,10 @@ export interface InvoiceItem {
   unitCost: number;
   lineDiscount: number;
   lineTotal: number;
+  /** سریال‌ها، سایز و رنگ ثبت‌شده در سطر فاکتور */
+  serialNumbers?: string[];
+  size?: string;
+  color?: string;
 }
 
 export type SalesScreenMode = 'simple' | 'restaurant' | 'hypermarket';
@@ -194,6 +231,9 @@ export interface StockMovement {
   referenceNumber?: string;
   journalVoucherId?: string;
   journalVoucherNumber?: string;
+  serialNumbers?: string[];
+  size?: string;
+  color?: string;
   note: string;
   createdAt: string;
 }

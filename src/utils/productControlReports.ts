@@ -34,8 +34,118 @@ export function buildProductControlReports(state: StoreState): BuiltInReportDef[
   const branches = state.branches ?? [];
   const branchMap = new Map(branches.map((b) => [b.id, b]));
   const salesInvoices = state.invoices.filter((i) => i.type === 'sale');
+  const purchaseInvoices = state.invoices.filter((i) => i.type === 'purchase');
   const productById = new Map(state.products.map((p) => [p.id, p]));
   const transfers = state.warehouseTransfers ?? [];
+
+  // Serial / IMEI tracking rows
+  const serialRows: ReportRow[] = [];
+  for (const prod of state.products) {
+    for (const rec of prod.serialNumbers ?? []) {
+      const purchasePrice = rec.purchasePrice ?? prod.purchasePrice ?? 0;
+      const salePrice = rec.status === 'sold' ? rec.salePrice ?? 0 : 0;
+      const profit = rec.status === 'sold' ? salePrice - purchasePrice : 0;
+      serialRows.push({
+        __id: `${prod.id}::${rec.serial}`,
+        serial: rec.serial,
+        sku: prod.sku,
+        productName: prod.name,
+        category: prod.category || 'بدون دسته‌بندی',
+        size: rec.size || '—',
+        color: rec.color || '—',
+        status: rec.status === 'in_stock' ? 'موجود در انبار' : 'فروخته‌شده',
+        purchaseInvoiceNumber: rec.purchaseInvoiceNumber || '—',
+        purchaseDate: rec.purchaseDate || '',
+        purchasePrice,
+        saleInvoiceNumber: rec.saleInvoiceNumber || '—',
+        saleDate: rec.saleDate || '',
+        customerName: rec.customerName || '—',
+        salePrice,
+        profit,
+      });
+    }
+  }
+
+  // Size & color aggregation rows
+  const variantAgg = new Map<
+    string,
+    {
+      productId: string;
+      sku: string;
+      productName: string;
+      category: string;
+      size: string;
+      color: string;
+      currentStock: number;
+      purchasedQty: number;
+      soldQty: number;
+      revenue: number;
+      cost: number;
+    }
+  >();
+  const ensureVariantRow = (
+    productId: string,
+    rawSize?: string,
+    rawColor?: string
+  ) => {
+    const prod = productById.get(productId);
+    const size = (rawSize ?? '').trim() || '—';
+    const color = (rawColor ?? '').trim() || '—';
+    const key = `${productId}::${size}::${color}`;
+    let cur = variantAgg.get(key);
+    if (!cur) {
+      cur = {
+        productId,
+        sku: prod?.sku || '—',
+        productName: prod?.name || 'کالای حذف‌شده',
+        category: prod?.category || 'بدون دسته‌بندی',
+        size,
+        color,
+        currentStock: 0,
+        purchasedQty: 0,
+        soldQty: 0,
+        revenue: 0,
+        cost: 0,
+      };
+      variantAgg.set(key, cur);
+    }
+    return cur;
+  };
+  for (const prod of state.products) {
+    for (const vs of prod.variantStocks ?? []) {
+      const row = ensureVariantRow(prod.id, vs.size, vs.color);
+      row.currentStock += vs.stock;
+    }
+  }
+  for (const inv of purchaseInvoices) {
+    for (const it of inv.items) {
+      if (!it.size?.trim() && !it.color?.trim()) continue;
+      const row = ensureVariantRow(it.productId, it.size, it.color);
+      row.purchasedQty += it.quantity;
+    }
+  }
+  for (const inv of salesInvoices) {
+    for (const it of inv.items) {
+      if (!it.size?.trim() && !it.color?.trim()) continue;
+      const row = ensureVariantRow(it.productId, it.size, it.color);
+      row.soldQty += it.quantity;
+      row.revenue += it.lineTotal;
+      row.cost += it.unitCost * it.quantity;
+    }
+  }
+  const sizeColorRows: ReportRow[] = Array.from(variantAgg.entries()).map(([id, r]) => ({
+    __id: id,
+    sku: r.sku,
+    productName: r.productName,
+    category: r.category,
+    size: r.size,
+    color: r.color,
+    currentStock: r.currentStock,
+    purchasedQty: r.purchasedQty,
+    soldQty: r.soldQty,
+    revenue: r.revenue,
+    profit: r.revenue - r.cost,
+  }));
 
   // Aggregate sales per product
   const salesAgg = new Map<
@@ -747,6 +857,115 @@ export function buildProductControlReports(state: StoreState): BuiltInReportDef[
         { label: 'ارزش کل جابه‌جایی', columnKey: 'totalValue', agg: 'sum', format: 'currency', tone: 'teal' },
       ],
       rows: transferRows,
+    },
+    {
+      id: 'products_serial_tracking',
+      category: 'products',
+      title: 'ردیابی سریال و IMEI کالاها',
+      description: 'رهگیری کامل وضعیت هر شماره سریال از فاکتور خرید تا فروش به مشتری همراه با سود هر دستگاه',
+      dateColumnKey: 'saleDate',
+      columns: [
+        { key: 'serial', label: 'شماره سریال / IMEI', type: 'text' },
+        { key: 'sku', label: 'کد کالا', type: 'text', defaultVisible: false },
+        { key: 'productName', label: 'نام کالا', type: 'text' },
+        { key: 'category', label: 'دسته‌بندی', type: 'text' },
+        { key: 'size', label: 'سایز', type: 'text' },
+        { key: 'color', label: 'رنگ', type: 'text' },
+        {
+          key: 'status',
+          label: 'وضعیت',
+          type: 'status',
+          statusTones: {
+            'موجود در انبار': 'emerald',
+            'فروخته‌شده': 'slate',
+          },
+        },
+        { key: 'purchaseInvoiceNumber', label: 'فاکتور خرید', type: 'text' },
+        { key: 'purchaseDate', label: 'تاریخ خرید', type: 'date', defaultVisible: false },
+        { key: 'purchasePrice', label: 'قیمت خرید', type: 'currency', summable: true },
+        { key: 'saleInvoiceNumber', label: 'فاکتور فروش', type: 'text' },
+        { key: 'saleDate', label: 'تاریخ فروش', type: 'date' },
+        { key: 'customerName', label: 'مشتری', type: 'text' },
+        { key: 'salePrice', label: 'قیمت فروش', type: 'currency', summable: true },
+        { key: 'profit', label: 'سود', type: 'currency', summable: true },
+      ],
+      quickFilters: [
+        {
+          key: 'status',
+          label: 'وضعیت سریال',
+          columnKey: 'status',
+          options: [
+            { value: 'موجود در انبار', label: 'موجود در انبار' },
+            { value: 'فروخته‌شده', label: 'فروخته‌شده' },
+          ],
+        },
+        {
+          key: 'category',
+          label: 'دسته‌بندی',
+          columnKey: 'category',
+          options: uniqueOpts(serialRows.map((r) => String(r.category))),
+        },
+      ],
+      defaultSort: [{ columnKey: 'status', direction: 'asc' }],
+      kpis: [
+        { label: 'کل سریال‌های ثبت‌شده', agg: 'count', format: 'number' },
+        {
+          label: 'مجموع قیمت خرید',
+          columnKey: 'purchasePrice',
+          agg: 'sum',
+          format: 'currency',
+        },
+        { label: 'مجموع فروش سریال‌ها', columnKey: 'salePrice', agg: 'sum', format: 'currency', tone: 'teal' },
+        { label: 'سود کل سریال‌ها', columnKey: 'profit', agg: 'sum', format: 'currency', tone: 'emerald' },
+      ],
+      rows: serialRows,
+    },
+    {
+      id: 'products_size_color',
+      category: 'products',
+      title: 'موجودی، خرید و فروش بر اساس سایز و رنگ',
+      description: 'تحلیل عملکرد، گردش خرید و فروش و موجودی فعلی هر ترکیب سایز و رنگ کالاها',
+      columns: [
+        { key: 'sku', label: 'کد کالا', type: 'text' },
+        { key: 'productName', label: 'نام کالا', type: 'text' },
+        { key: 'category', label: 'دسته‌بندی', type: 'text' },
+        { key: 'size', label: 'سایز', type: 'text' },
+        { key: 'color', label: 'رنگ', type: 'text' },
+        { key: 'currentStock', label: 'موجودی فعلی', type: 'number', summable: true },
+        { key: 'purchasedQty', label: 'تعداد خرید', type: 'number', summable: true },
+        { key: 'soldQty', label: 'تعداد فروش', type: 'number', summable: true },
+        { key: 'revenue', label: 'درآمد فروش', type: 'currency', summable: true },
+        { key: 'profit', label: 'سود ناخالص', type: 'currency', summable: true },
+      ],
+      quickFilters: [
+        {
+          key: 'category',
+          label: 'دسته‌بندی',
+          columnKey: 'category',
+          options: uniqueOpts(sizeColorRows.map((r) => String(r.category))),
+        },
+        {
+          key: 'size',
+          label: 'سایز',
+          columnKey: 'size',
+          options: uniqueOpts(sizeColorRows.map((r) => (r.size === '—' ? '' : String(r.size)))),
+        },
+        {
+          key: 'color',
+          label: 'رنگ',
+          columnKey: 'color',
+          options: uniqueOpts(sizeColorRows.map((r) => (r.color === '—' ? '' : String(r.color)))),
+        },
+      ],
+      defaultSort: [{ columnKey: 'revenue', direction: 'desc' }],
+      kpis: [
+        { label: 'تعداد ترکیبات سایز/رنگ', agg: 'count', format: 'number' },
+        { label: 'جمع موجودی فعلی', columnKey: 'currentStock', agg: 'sum', format: 'number' },
+        { label: 'جمع تعداد فروش', columnKey: 'soldQty', agg: 'sum', format: 'number' },
+        { label: 'درآمد کل فروش', columnKey: 'revenue', agg: 'sum', format: 'currency', tone: 'teal' },
+        { label: 'سود ناخالص', columnKey: 'profit', agg: 'sum', format: 'currency', tone: 'emerald' },
+      ],
+      rows: sizeColorRows,
     },
   ];
 }

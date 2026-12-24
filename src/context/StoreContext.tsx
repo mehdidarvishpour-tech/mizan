@@ -80,6 +80,12 @@ import {
   resolveProductWarehouse,
   WAREHOUSE_TRANSFER_REASON_LABELS,
 } from '../utils/warehouse';
+import {
+  applyInvoiceItemsToProductVariants,
+  formatInvoiceItemVariants,
+  normalizeVariantToken,
+  reverseInvoiceItemsFromProductVariants,
+} from '../utils/productVariants';
 
 const STORAGE_KEY = 'mizan_store_accounting_v1';
 
@@ -98,6 +104,9 @@ export interface CreateInvoiceInput {
     quantity: number;
     unitPrice: number;
     lineDiscount: number;
+    serialNumbers?: string[];
+    size?: string;
+    color?: string;
   }[];
   discount: number;
   taxPercent: number;
@@ -986,11 +995,60 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const invoiceItems: InvoiceItem[] = [];
       let subtotal = 0;
+      const seenSerialsInInvoice = new Set<string>();
 
       for (const row of input.items) {
         const prod = state.products.find((p) => p.id === row.productId);
         if (!prod) return { ok: false, error: 'کالای انتخابی یافت نشد.' };
         if (row.quantity <= 0) return { ok: false, error: 'تعداد کالا باید بزرگتر از صفر باشد.' };
+
+        const cleanedSerials = Array.from(
+          new Map(
+            (row.serialNumbers ?? [])
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .map((s) => [normalizeVariantToken(s), s])
+          ).values()
+        );
+        const cleanedSize = row.size?.trim() || undefined;
+        const cleanedColor = row.color?.trim() || undefined;
+
+        if (cleanedSerials.length > 0) {
+          if (cleanedSerials.length !== row.quantity) {
+            return {
+              ok: false,
+              error: `تعداد شماره سریال‌های «${prod.name}» (${toPersianDigits(cleanedSerials.length)}) باید با تعداد کالا (${toPersianDigits(row.quantity)}) برابر باشد.`,
+            };
+          }
+          for (const ser of cleanedSerials) {
+            const norm = normalizeVariantToken(ser);
+            const invoiceSerKey = `${prod.id}::${norm}`;
+            if (seenSerialsInInvoice.has(invoiceSerKey)) {
+              return {
+                ok: false,
+                error: `شماره سریال «${ser}» برای کالای «${prod.name}» تکراری در این فاکتور وارد شده است.`,
+              };
+            }
+            seenSerialsInInvoice.add(invoiceSerKey);
+
+            const existingRec = (prod.serialNumbers ?? []).find(
+              (r) => normalizeVariantToken(r.serial) === norm
+            );
+            if (input.type === 'sale' && existingRec?.status === 'sold') {
+              return {
+                ok: false,
+                error: `شماره سریال «${ser}» برای کالای «${prod.name}» قبلاً فروخته شده است.`,
+              };
+            }
+            if (input.type === 'purchase' && existingRec?.status === 'in_stock') {
+              return {
+                ok: false,
+                error: `شماره سریال «${ser}» برای کالای «${prod.name}» هم‌اکنون در انبار موجود است.`,
+              };
+            }
+          }
+        }
+
         const rawLine = row.quantity * row.unitPrice;
         const lineDiscount = Math.min(Math.max(0, row.lineDiscount), rawLine);
         const lineTotal = rawLine - lineDiscount;
@@ -1006,6 +1064,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           unitCost: input.type === 'sale' ? prod.purchasePrice : row.unitPrice,
           lineDiscount,
           lineTotal,
+          serialNumbers: cleanedSerials.length > 0 ? cleanedSerials : undefined,
+          size: cleanedSize,
+          color: cleanedColor,
         });
       }
 
@@ -1158,21 +1219,28 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         createdAt: nowIso,
       };
 
-      const newMovements: StockMovement[] = invoiceItems.map((item) => ({
-        id: generateId('sm'),
-        date: input.date,
-        productId: item.productId,
-        productName: item.productName,
-        type: input.type === 'sale' ? 'sale' : 'purchase',
-        quantityDelta: input.type === 'sale' ? -item.quantity : item.quantity,
-        unitPrice: item.unitPrice,
-        referenceNumber: invoiceNumber,
-        note:
+      const newMovements: StockMovement[] = invoiceItems.map((item) => {
+        const variantSummary = formatInvoiceItemVariants(item);
+        const baseNote =
           input.type === 'sale'
             ? `فروش به ${contact.name}`
-            : `خرید از ${contact.name}`,
-        createdAt: nowIso,
-      }));
+            : `خرید از ${contact.name}`;
+        return {
+          id: generateId('sm'),
+          date: input.date,
+          productId: item.productId,
+          productName: item.productName,
+          type: input.type === 'sale' ? 'sale' : 'purchase',
+          quantityDelta: input.type === 'sale' ? -item.quantity : item.quantity,
+          unitPrice: item.unitPrice,
+          referenceNumber: invoiceNumber,
+          serialNumbers: item.serialNumbers,
+          size: item.size,
+          color: item.color,
+          note: variantSummary ? `${baseNote} (${variantSummary})` : baseNote,
+          createdAt: nowIso,
+        };
+      });
 
       // Create one treasury transaction per paid settlement line
       const txType: TransactionType = input.type === 'sale' ? 'receipt' : 'payment';
@@ -1209,21 +1277,37 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setState((prev) => {
         const qtyDeltaByProduct = new Map<string, number>();
         const latestPurchasePrice = new Map<string, number>();
+        const itemsByProduct = new Map<string, InvoiceItem[]>();
         for (const item of invoiceItems) {
           const delta = input.type === 'sale' ? -item.quantity : item.quantity;
           qtyDeltaByProduct.set(item.productId, (qtyDeltaByProduct.get(item.productId) ?? 0) + delta);
           if (input.type === 'purchase') {
             latestPurchasePrice.set(item.productId, item.unitPrice);
           }
+          const arr = itemsByProduct.get(item.productId) ?? [];
+          arr.push(item);
+          itemsByProduct.set(item.productId, arr);
         }
 
         const updatedProducts = prev.products.map((prod) => {
           const delta = qtyDeltaByProduct.get(prod.id);
           if (delta === undefined) return prod;
+          const itemsForProd = itemsByProduct.get(prod.id) ?? [];
+          const variantPatch = applyInvoiceItemsToProductVariants(
+            prod,
+            input.type,
+            itemsForProd,
+            {
+              invoiceNumber,
+              date: input.date,
+              contactName: contact.name,
+            }
+          );
           return {
             ...prod,
             stock: Math.max(0, prod.stock + delta),
             purchasePrice: latestPurchasePrice.get(prod.id) ?? prod.purchasePrice,
+            ...variantPatch,
           };
         });
 
@@ -1261,17 +1345,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       setState((prev) => {
         const reverseDelta = new Map<string, number>();
+        const itemsByProduct = new Map<string, InvoiceItem[]>();
         for (const item of target.items) {
           const delta = target.type === 'sale' ? item.quantity : -item.quantity;
           reverseDelta.set(item.productId, (reverseDelta.get(item.productId) ?? 0) + delta);
+          const arr = itemsByProduct.get(item.productId) ?? [];
+          arr.push(item);
+          itemsByProduct.set(item.productId, arr);
         }
 
         const updatedProducts = prev.products.map((prod) => {
           const delta = reverseDelta.get(prod.id);
           if (delta === undefined) return prod;
+          const itemsForProd = itemsByProduct.get(prod.id) ?? [];
+          const variantPatch = reverseInvoiceItemsFromProductVariants(
+            prod,
+            target.type,
+            target.invoiceNumber,
+            itemsForProd
+          );
           return {
             ...prod,
             stock: Math.max(0, prod.stock + delta),
+            ...variantPatch,
           };
         });
 

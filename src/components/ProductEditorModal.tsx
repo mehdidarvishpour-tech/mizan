@@ -1,18 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { ImagePlus, Plus, Trash2, X } from 'lucide-react';
+import { Barcode, Layers, ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import type {
   CustomerTier,
   PriceRuleBasis,
   Product,
   ProductPriceRule,
+  ProductSerialRecord,
   ProductUnit,
+  ProductVariantStock,
 } from '../types/store';
-import { formatToman, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
+import {
+  makeVariantId,
+  normalizeVariantToken,
+  parseSerialList,
+  PRESET_COLORS,
+  PRESET_SIZES,
+} from '../utils/productVariants';
 import { compressImageToDataUrl } from '../utils/restaurant';
 import { Modal } from './Modal';
 import { useStore } from '../context/StoreContext';
 
-type EditorTab = 'general' | 'units_location' | 'barcodes' | 'pricing' | 'tax';
+type EditorTab = 'general' | 'units_location' | 'variants' | 'barcodes' | 'pricing' | 'tax';
 
 const ALL_UNITS: ProductUnit[] = [
   'عدد',
@@ -112,6 +121,20 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
   const [aisleNumber, setAisleNumber] = useState('');
   const [shelfNumber, setShelfNumber] = useState('');
 
+  // Serial, Size & Color variants
+  const [trackSerial, setTrackSerial] = useState(false);
+  const [trackSizeColor, setTrackSizeColor] = useState(false);
+  const [sizes, setSizes] = useState<string[]>([]);
+  const [colors, setColors] = useState<string[]>([]);
+  const [variantStocks, setVariantStocks] = useState<ProductVariantStock[]>([]);
+  const [serialNumbers, setSerialNumbers] = useState<ProductSerialRecord[]>([]);
+  const [newSizeInput, setNewSizeInput] = useState('');
+  const [newColorInput, setNewColorInput] = useState('');
+  const [bulkSerialInput, setBulkSerialInput] = useState('');
+  const [serialDefaultSize, setSerialDefaultSize] = useState('');
+  const [serialDefaultColor, setSerialDefaultColor] = useState('');
+  const [serialFilter, setSerialFilter] = useState<'all' | 'in_stock' | 'sold'>('all');
+
   // Alternate Barcodes
   const [alternateBarcodes, setAlternateBarcodes] = useState<string[]>([]);
   const [newBarcodeInput, setNewBarcodeInput] = useState('');
@@ -138,6 +161,12 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
     setTab('general');
     setError('');
     setNewBarcodeInput('');
+    setNewSizeInput('');
+    setNewColorInput('');
+    setBulkSerialInput('');
+    setSerialDefaultSize('');
+    setSerialDefaultColor('');
+    setSerialFilter('all');
     setRulePrice('');
     setRuleNote('');
 
@@ -166,6 +195,13 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
       setPurchasePrice(String(editingProduct.purchasePrice));
       setSalePrice(String(editingProduct.salePrice));
       setPriceRules(editingProduct.priceRules ?? []);
+
+      setTrackSerial(Boolean(editingProduct.trackSerial));
+      setTrackSizeColor(Boolean(editingProduct.trackSizeColor));
+      setSizes(editingProduct.sizes ?? []);
+      setColors(editingProduct.colors ?? []);
+      setVariantStocks(editingProduct.variantStocks ?? []);
+      setSerialNumbers(editingProduct.serialNumbers ?? []);
 
       setIsTaxable(editingProduct.isTaxable !== false);
       setTaxRate(editingProduct.taxRate ?? 10);
@@ -200,6 +236,13 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
       setSalePrice('');
       setPriceRules([]);
 
+      setTrackSerial(false);
+      setTrackSizeColor(false);
+      setSizes([]);
+      setColors([]);
+      setVariantStocks([]);
+      setSerialNumbers([]);
+
       setIsTaxable(true);
       setTaxRate(10);
       setTaxProductId('');
@@ -215,6 +258,90 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
     }
     setAlternateBarcodes((prev) => [...prev, cleaned]);
     setNewBarcodeInput('');
+  };
+
+  const addSizeToken = (raw: string) => {
+    const val = raw.trim();
+    if (!val) return;
+    const norm = normalizeVariantToken(val);
+    if (sizes.some((s) => normalizeVariantToken(s) === norm)) return;
+    setSizes((prev) => [...prev, val]);
+    setTrackSizeColor(true);
+    setNewSizeInput('');
+  };
+
+  const removeSizeToken = (val: string) => {
+    setSizes((prev) => prev.filter((s) => s !== val));
+    if (serialDefaultSize === val) setSerialDefaultSize('');
+  };
+
+  const addColorToken = (raw: string) => {
+    const val = raw.trim();
+    if (!val) return;
+    const norm = normalizeVariantToken(val);
+    if (colors.some((c) => normalizeVariantToken(c) === norm)) return;
+    setColors((prev) => [...prev, val]);
+    setTrackSizeColor(true);
+    setNewColorInput('');
+  };
+
+  const removeColorToken = (val: string) => {
+    setColors((prev) => prev.filter((c) => c !== val));
+    if (serialDefaultColor === val) setSerialDefaultColor('');
+  };
+
+  const generateVariantMatrix = () => {
+    const sList = sizes.length > 0 ? sizes : [''];
+    const cList = colors.length > 0 ? colors : [''];
+    if (sizes.length === 0 && colors.length === 0) return;
+    setVariantStocks((prev) => {
+      const next = [...prev];
+      for (const s of sList) {
+        for (const c of cList) {
+          const ns = normalizeVariantToken(s);
+          const nc = normalizeVariantToken(c);
+          const exists = next.some(
+            (v) =>
+              normalizeVariantToken(v.size) === ns &&
+              normalizeVariantToken(v.color) === nc
+          );
+          if (!exists) {
+            next.push({
+              id: makeVariantId(s || undefined, c || undefined),
+              size: s || undefined,
+              color: c || undefined,
+              stock: 0,
+            });
+          }
+        }
+      }
+      return next;
+    });
+    setTrackSizeColor(true);
+  };
+
+  const addSerialsFromInput = () => {
+    const parsed = parseSerialList(bulkSerialInput);
+    if (parsed.length === 0) return;
+    setSerialNumbers((prev) => {
+      const existingSet = new Set(prev.map((r) => normalizeVariantToken(r.serial)));
+      const additions: ProductSerialRecord[] = [];
+      for (const ser of parsed) {
+        const norm = normalizeVariantToken(ser);
+        if (existingSet.has(norm)) continue;
+        existingSet.add(norm);
+        additions.push({
+          serial: ser,
+          size: serialDefaultSize.trim() || undefined,
+          color: serialDefaultColor.trim() || undefined,
+          status: 'in_stock',
+          purchasePrice: Math.max(0, Math.round(Number(purchasePrice) || 0)) || undefined,
+        });
+      }
+      return [...additions, ...prev];
+    });
+    setTrackSerial(true);
+    setBulkSerialInput('');
   };
 
   const addPriceRule = () => {
@@ -287,15 +414,34 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
         shelfNumber: shelfNumber.trim() || undefined,
         imageUrl: imageUrl.trim() || undefined,
         notes: notes.trim() || undefined,
+        trackSerial,
+        trackSizeColor,
+        sizes: sizes.length > 0 ? sizes : undefined,
+        colors: colors.length > 0 ? colors : undefined,
+        variantStocks: variantStocks.length > 0 ? variantStocks : undefined,
+        serialNumbers: serialNumbers.length > 0 ? serialNumbers : undefined,
       },
       editingProduct?.id ?? null
     );
     onClose();
   };
 
+  const inStockSerialCount = serialNumbers.filter((s) => s.status === 'in_stock').length;
+  const filteredSerials = serialNumbers.filter((s) =>
+    serialFilter === 'all' ? true : s.status === serialFilter
+  );
+
   const tabs: { id: EditorTab; label: string }[] = [
     { id: 'general', label: 'مشخصات اصلی' },
     { id: 'units_location', label: 'واحدها و محل انبار' },
+    {
+      id: 'variants',
+      label: `سریال، سایز و رنگ${
+        inStockSerialCount || variantStocks.length
+          ? ` (${toPersianDigits(inStockSerialCount || variantStocks.length)})`
+          : ''
+      }`,
+    },
     {
       id: 'barcodes',
       label: `بارکدهای مشابه${alternateBarcodes.length ? ` (${toPersianDigits(alternateBarcodes.length)})` : ''}`,
@@ -670,7 +816,472 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
             </div>
           )}
 
-          {/* 3. بارکدهای مشابه */}
+          {/* 3. سریال، سایز و رنگ */}
+          {tab === 'variants' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <SwitchRow
+                  title="ردیابی با شماره سریال / IMEI"
+                  description="هر عدد کالا دارای سریال یکتا در خرید و فروش، گارانتی و گزارشات ردیابی می‌شود."
+                  checked={trackSerial}
+                  onChange={setTrackSerial}
+                />
+                <SwitchRow
+                  title="کنترل بر اساس سایز و رنگ"
+                  description="امکان ثبت موجودی، بارکد و قیمت مجزا برای ترکیبات سایز و رنگ کالا در فاکتورها."
+                  checked={trackSizeColor}
+                  onChange={setTrackSizeColor}
+                />
+              </div>
+
+              {/* Size & Color definitions */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                  <div className="text-xs font-bold text-slate-900 flex items-center justify-between">
+                    <span>سایزهای مجاز کالا</span>
+                    <span className="text-[11px] font-normal text-slate-500 tabular-nums">
+                      {toPersianDigits(sizes.length)} سایز
+                    </span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newSizeInput}
+                      onChange={(e) => setNewSizeInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addSizeToken(newSizeInput);
+                        }
+                      }}
+                      placeholder="مثلاً: L یا ۴۲"
+                      className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addSizeToken(newSizeInput)}
+                      className="px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap"
+                    >
+                      افزودن
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {PRESET_SIZES.map((s) => {
+                      const active = sizes.some(
+                        (x) => normalizeVariantToken(x) === normalizeVariantToken(s)
+                      );
+                      return (
+                        <button
+                          key={s}
+                          type="button"
+                          onClick={() => (active ? removeSizeToken(s) : addSizeToken(s))}
+                          className={`px-2 py-1 text-[11px] rounded border transition-colors tabular-nums ${
+                            active
+                              ? 'bg-teal-700 text-white border-teal-700 font-semibold'
+                              : 'bg-white text-slate-600 border-slate-200 hover:border-teal-500'
+                          }`}
+                        >
+                          {s}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {sizes.length > 0 && (
+                    <div className="pt-2 border-t border-slate-200 flex flex-wrap gap-1.5">
+                      {sizes.map((s) => (
+                        <span
+                          key={s}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium bg-white border border-slate-300 rounded text-slate-800"
+                        >
+                          <span>{s}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeSizeToken(s)}
+                            className="text-slate-400 hover:text-red-700"
+                            aria-label="حذف سایز"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                  <div className="text-xs font-bold text-slate-900 flex items-center justify-between">
+                    <span>رنگ‌های مجاز کالا</span>
+                    <span className="text-[11px] font-normal text-slate-500 tabular-nums">
+                      {toPersianDigits(colors.length)} رنگ
+                    </span>
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={newColorInput}
+                      onChange={(e) => setNewColorInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addColorToken(newColorInput);
+                        }
+                      }}
+                      placeholder="مثلاً: سرمه‌ای یا زیتونی"
+                      className="flex-1 px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => addColorToken(newColorInput)}
+                      className="px-3 py-2 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg whitespace-nowrap"
+                    >
+                      افزودن
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {PRESET_COLORS.map((c) => {
+                      const active = colors.some(
+                        (x) => normalizeVariantToken(x) === normalizeVariantToken(c)
+                      );
+                      return (
+                        <button
+                          key={c}
+                          type="button"
+                          onClick={() => (active ? removeColorToken(c) : addColorToken(c))}
+                          className={`px-2 py-1 text-[11px] rounded border transition-colors ${
+                            active
+                              ? 'bg-teal-700 text-white border-teal-700 font-semibold'
+                              : 'bg-white text-slate-600 border-slate-200 hover:border-teal-500'
+                          }`}
+                        >
+                          {c}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {colors.length > 0 && (
+                    <div className="pt-2 border-t border-slate-200 flex flex-wrap gap-1.5">
+                      {colors.map((c) => (
+                        <span
+                          key={c}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium bg-white border border-slate-300 rounded text-slate-800"
+                        >
+                          <span>{c}</span>
+                          <button
+                            type="button"
+                            onClick={() => removeColorToken(c)}
+                            className="text-slate-400 hover:text-red-700"
+                            aria-label="حذف رنگ"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Variant Stock Matrix */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                    <Layers className="w-4 h-4 text-teal-700" />
+                    <span>موجودی، بارکد و قیمت اختصاصی سایز × رنگ</span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={sizes.length === 0 && colors.length === 0}
+                    onClick={generateVariantMatrix}
+                    className="px-3 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg disabled:opacity-40"
+                  >
+                    ایجاد خودکار ترکیبات سایز × رنگ
+                  </button>
+                </div>
+                {variantStocks.length === 0 ? (
+                  <div className="py-6 text-center text-xs text-slate-400">
+                    پس از افزودن سایز یا رنگ، روی «ایجاد خودکار ترکیبات» بزنید یا با ثبت فاکتور خرید/فروش به‌طور خودکار ایجاد می‌شوند.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs text-right">
+                      <thead>
+                        <tr className="bg-slate-50/70 border-b border-slate-200 text-slate-600 font-semibold">
+                          <th className="py-2 px-3">سایز</th>
+                          <th className="py-2 px-3">رنگ</th>
+                          <th className="py-2 px-3 w-28 text-center">موجودی</th>
+                          <th className="py-2 px-3">بارکد اختصاصی</th>
+                          <th className="py-2 px-3 w-36">قیمت فروش جایگزین</th>
+                          <th className="py-2 px-2 w-10"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {variantStocks.map((vs) => (
+                          <tr key={vs.id} className="hover:bg-slate-50">
+                            <td className="py-2 px-3 font-medium text-slate-900">
+                              {vs.size || '—'}
+                            </td>
+                            <td className="py-2 px-3 font-medium text-slate-900">
+                              {vs.color || '—'}
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="number"
+                                min={0}
+                                value={vs.stock}
+                                onChange={(e) => {
+                                  const nextStock = Math.max(0, Math.floor(Number(e.target.value) || 0));
+                                  setVariantStocks((prev) =>
+                                    prev.map((row) =>
+                                      row.id === vs.id ? { ...row, stock: nextStock } : row
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2 py-1 text-center border border-slate-300 rounded tabular-nums"
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="text"
+                                dir="ltr"
+                                value={vs.barcode ?? ''}
+                                placeholder="اختیاری"
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  setVariantStocks((prev) =>
+                                    prev.map((row) =>
+                                      row.id === vs.id
+                                        ? { ...row, barcode: val || undefined }
+                                        : row
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2 py-1 text-left border border-slate-300 rounded tabular-nums"
+                              />
+                            </td>
+                            <td className="py-2 px-3">
+                              <input
+                                type="number"
+                                min={0}
+                                value={vs.priceOverride ?? ''}
+                                placeholder="قیمت پایه"
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  setVariantStocks((prev) =>
+                                    prev.map((row) =>
+                                      row.id === vs.id
+                                        ? {
+                                            ...row,
+                                            priceOverride: raw
+                                              ? Math.max(0, Math.round(Number(raw) || 0))
+                                              : undefined,
+                                          }
+                                        : row
+                                    )
+                                  );
+                                }}
+                                className="w-full px-2 py-1 border border-slate-300 rounded tabular-nums"
+                              />
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVariantStocks((prev) => prev.filter((row) => row.id !== vs.id))
+                                }
+                                className="p-1 text-slate-400 hover:text-red-700"
+                                aria-label="حذف ترکیب"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* Serial Numbers Manager */}
+              <div className="border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-900">
+                    <Barcode className="w-4 h-4 text-teal-700" />
+                    <span>مدیریت شماره سریال / IMEI کالا</span>
+                  </div>
+                  <div className="flex items-center gap-2 text-[11px] tabular-nums">
+                    <span className="text-emerald-700 font-semibold">
+                      {toPersianDigits(inStockSerialCount)} موجود
+                    </span>
+                    <span className="text-slate-300">|</span>
+                    <span className="text-slate-600">
+                      {toPersianDigits(serialNumbers.length - inStockSerialCount)} فروخته‌شده
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-4 border-b border-slate-200 bg-white space-y-3">
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end">
+                    <div className="md:col-span-6">
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        افزودن تکی یا گروهی سریال (جدا شده با Enter، کاما یا خط جدید)
+                      </label>
+                      <textarea
+                        rows={2}
+                        dir="ltr"
+                        value={bulkSerialInput}
+                        onChange={(e) => setBulkSerialInput(e.target.value)}
+                        placeholder="SN-10001, SN-10002, 356938035643809"
+                        className="w-full px-3 py-2 text-xs font-mono text-left border border-slate-300 rounded-lg focus:outline-none focus:border-teal-700"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        سایز پیش‌فرض
+                      </label>
+                      <select
+                        value={serialDefaultSize}
+                        onChange={(e) => setSerialDefaultSize(e.target.value)}
+                        className="w-full px-2 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                      >
+                        <option value="">بدون سایز</option>
+                        {sizes.map((s) => (
+                          <option key={s} value={s}>
+                            {s}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                        رنگ پیش‌فرض
+                      </label>
+                      <select
+                        value={serialDefaultColor}
+                        onChange={(e) => setSerialDefaultColor(e.target.value)}
+                        className="w-full px-2 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                      >
+                        <option value="">بدون رنگ</option>
+                        {colors.map((c) => (
+                          <option key={c} value={c}>
+                            {c}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="md:col-span-2">
+                      <button
+                        type="button"
+                        onClick={addSerialsFromInput}
+                        className="w-full inline-flex items-center justify-center gap-1 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>ثبت سریال</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'all', label: `همه (${toPersianDigits(serialNumbers.length)})` },
+                        { id: 'in_stock', label: `موجود (${toPersianDigits(inStockSerialCount)})` },
+                        {
+                          id: 'sold',
+                          label: `فروخته‌شده (${toPersianDigits(serialNumbers.length - inStockSerialCount)})`,
+                        },
+                      ] as const
+                    ).map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setSerialFilter(f.id)}
+                        className={`px-3 py-1 text-[11px] rounded-md border transition-colors ${
+                          serialFilter === f.id
+                            ? 'bg-slate-900 text-white border-slate-900 font-semibold'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:text-slate-900'
+                        }`}
+                      >
+                        {f.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {filteredSerials.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-slate-400">
+                    هیچ شماره سریالی در این وضعیت ثبت نشده است.
+                  </div>
+                ) : (
+                  <div className="max-h-60 overflow-auto">
+                    <table className="w-full text-xs text-right">
+                      <thead>
+                        <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0">
+                          <th className="py-2 px-3">شماره سریال / IMEI</th>
+                          <th className="py-2 px-3">سایز / رنگ</th>
+                          <th className="py-2 px-3">وضعیت</th>
+                          <th className="py-2 px-3">فاکتور خرید</th>
+                          <th className="py-2 px-3">فاکتور فروش / مشتری</th>
+                          <th className="py-2 px-2 w-10"></th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredSerials.map((rec) => (
+                          <tr key={rec.serial} className="hover:bg-slate-50">
+                            <td className="py-2 px-3 font-mono font-semibold text-slate-900 tabular-nums" dir="ltr">
+                              {rec.serial}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600">
+                              {[rec.size, rec.color].filter(Boolean).join(' · ') || '—'}
+                            </td>
+                            <td className="py-2 px-3">
+                              <span
+                                className={`font-semibold ${
+                                  rec.status === 'in_stock'
+                                    ? 'text-emerald-700'
+                                    : 'text-slate-500'
+                                }`}
+                              >
+                                {rec.status === 'in_stock' ? 'موجود در انبار' : 'فروخته‌شده'}
+                              </span>
+                            </td>
+                            <td className="py-2 px-3 text-slate-600 tabular-nums">
+                              {rec.purchaseInvoiceNumber
+                                ? `${rec.purchaseInvoiceNumber}${rec.purchaseDate ? ` (${formatJalaliDate(rec.purchaseDate)})` : ''}`
+                                : '—'}
+                            </td>
+                            <td className="py-2 px-3 text-slate-600 tabular-nums">
+                              {rec.saleInvoiceNumber
+                                ? `${rec.saleInvoiceNumber}${rec.customerName ? ` — ${rec.customerName}` : ''}`
+                                : '—'}
+                            </td>
+                            <td className="py-2 px-2 text-center">
+                              {rec.status === 'in_stock' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSerialNumbers((prev) =>
+                                      prev.filter((r) => r.serial !== rec.serial)
+                                    )
+                                  }
+                                  className="p-1 text-slate-400 hover:text-red-700"
+                                  title="حذف سریال موجود"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* 4. بارکدهای مشابه */}
           {tab === 'barcodes' && (
             <div className="space-y-5">
               <div className="text-xs text-slate-600 leading-6">
