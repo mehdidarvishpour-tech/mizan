@@ -19,7 +19,16 @@ export function toPersianDigits(value: string | number): string {
 
 export function formatNumber(amount: number): string {
   const safe = Number.isFinite(amount) ? Math.round(amount) : 0;
-  const formatted = new Intl.NumberFormat('fa-IR').format(Math.abs(safe));
+  const formatted = new Intl.NumberFormat('fa-IR', { useGrouping: true }).format(Math.abs(safe));
+  return safe < 0 ? `${formatted}-` : formatted;
+}
+
+export function formatDecimal(amount: number, maxFractionDigits = 2): string {
+  const safe = Number.isFinite(amount) ? amount : 0;
+  const formatted = new Intl.NumberFormat('fa-IR', {
+    useGrouping: true,
+    maximumFractionDigits: maxFractionDigits,
+  }).format(Math.abs(safe));
   return safe < 0 ? `${formatted}-` : formatted;
 }
 

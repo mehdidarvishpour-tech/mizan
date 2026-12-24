@@ -24,17 +24,21 @@ import {
   Wrench,
   Zap,
 } from 'lucide-react';
+import { SQL_COLLECTION_TABLES } from '../../shared/sqlSchema';
 import { useStore } from '../context/StoreContext';
 import type { ViewTab } from '../types/store';
-import { formatJalaliDate, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatNumber, toPersianDigits } from '../utils/format';
 import {
   type BenchmarkResult,
   type DiagnosticCategory,
   type DiagnosticIssue,
   type DiagnosticSeverity,
+  type SaveDestination,
   clearDiagnosticLogs,
+  clearTableSaveLogs,
   exportDiagnosticsJson,
   formatBytesFa,
+  getTableSaveLogsSnapshot,
   runDiagnosticsBenchmark,
   runSystemDiagnostics,
   subscribeDiagnostics,
@@ -47,7 +51,7 @@ interface SystemControlRoomViewProps {
   onOpenServerSync?: () => void;
 }
 
-type ControlTab = 'overview' | 'storage' | 'integrity' | 'logs';
+type ControlTab = 'overview' | 'tables' | 'storage' | 'integrity' | 'logs';
 
 const CATEGORY_LABELS: Record<DiagnosticCategory, string> = {
   storage: 'ذخیره‌سازی و عدم ذخیره',
@@ -166,9 +170,11 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
   onOpenBackup,
   onOpenServerSync,
 }) => {
-  const { state, syncMissingJournalVouchers, notify, cloudSync, flushCloudOutboxNow } = useStore();
+  const { state, syncMissingJournalVouchers, notify, cloudSync, sqlSync, flushCloudOutboxNow } = useStore();
   const [activeTab, setActiveTab] = useState<ControlTab>('overview');
   const [severityFilter, setSeverityFilter] = useState<'all' | DiagnosticSeverity>('all');
+  const [tableFilter, setTableFilter] = useState<string>('all');
+  const [destFilter, setDestFilter] = useState<'all' | SaveDestination>('all');
   const [scanTick, setScanTick] = useState(0);
   const [benchmark, setBenchmark] = useState<BenchmarkResult | null>(null);
   const [clearModalOpen, setClearModalOpen] = useState(false);
@@ -183,6 +189,40 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
     void scanTick;
     return runSystemDiagnostics(state);
   }, [state, scanTick]);
+
+  const tableAudit = useMemo(() => {
+    void scanTick;
+    return getTableSaveLogsSnapshot();
+  }, [scanTick]);
+
+  const tableSummaryRows = useMemo(() => {
+    const raw = state as unknown as Record<string, unknown>;
+    return SQL_COLLECTION_TABLES.map((def) => {
+      const val = raw[def.collectionKey];
+      const recordCount = Array.isArray(val) ? val.length : val ? 1 : 0;
+      let bytes = 0;
+      try {
+        bytes = JSON.stringify(val ?? '').length * 2;
+      } catch {
+        bytes = 0;
+      }
+      const meta = tableAudit.lastSavedByTable[def.collectionKey];
+      return {
+        ...def,
+        recordCount,
+        bytes,
+        meta,
+      };
+    });
+  }, [state, tableAudit.lastSavedByTable]);
+
+  const filteredTableLogs = useMemo(() => {
+    return tableAudit.logs.filter((entry) => {
+      if (tableFilter !== 'all' && entry.collectionKey !== tableFilter) return false;
+      if (destFilter !== 'all' && entry.destination !== destFilter) return false;
+      return true;
+    });
+  }, [tableAudit.logs, tableFilter, destFilter]);
 
   const filteredIssues = useMemo(() => {
     if (severityFilter === 'all') return report.issues;
@@ -519,7 +559,7 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
           </div>
           <div className="mt-2 text-[11px] text-slate-500 tabular-nums">
             میانگین: {toPersianDigits(report.performance.avgSaveDurationMs)} ms —{' '}
-            {toPersianDigits(report.performance.totalRecords)} رکورد فعال
+            {formatNumber(report.performance.totalRecords)} رکورد فعال
           </div>
         </div>
 
@@ -533,11 +573,11 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
               errorLogsCount > 0 ? 'text-rose-700' : 'text-emerald-700'
             }`}
           >
-            {toPersianDigits(errorLogsCount)}{' '}
+            {formatNumber(errorLogsCount)}{' '}
             <span className="text-xs font-normal text-slate-500">خطا</span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500 tabular-nums">
-            کل رویدادهای ثبت‌شده: {toPersianDigits(report.logs.length)}
+            کل رویدادهای ثبت‌شده: {formatNumber(report.logs.length)}
           </div>
         </div>
 
@@ -551,11 +591,11 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
               report.integrity.totalIssues > 0 ? 'text-amber-700' : 'text-emerald-700'
             }`}
           >
-            {toPersianDigits(report.integrity.totalIssues)}{' '}
+            {formatNumber(report.integrity.totalIssues)}{' '}
             <span className="text-xs font-normal text-slate-500">مورد</span>
           </div>
           <div className="mt-2 text-[11px] text-slate-500 tabular-nums">
-            اسناد مخفی: {toPersianDigits(report.integrity.hiddenVouchers)} | آخرین پشتیبان:{' '}
+            اسناد مخفی: {formatNumber(report.integrity.hiddenVouchers)} | آخرین پشتیبان:{' '}
             {report.backup.daysSinceBackup === null
               ? 'ندارد'
               : report.backup.daysSinceBackup === 0
@@ -571,6 +611,7 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
           {(
             [
               ['overview', 'علت خطاها و تحلیل مشکلات', Activity],
+              ['tables', 'جداول ذخیره‌سازی و ساعت ثبت', Database],
               ['storage', 'ذخیره‌سازی و عملکرد', HardDrive],
               ['integrity', 'سلامت و یکپارچگی داده‌ها', ShieldCheck],
               ['logs', 'گزارش خطاها و راهنما', Wrench],
@@ -590,12 +631,17 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
               <span>{label}</span>
               {id === 'overview' && criticalCount + warningCount > 0 && (
                 <span className="text-[11px] tabular-nums text-amber-800 font-bold">
-                  ({toPersianDigits(criticalCount + warningCount)})
+                  ({formatNumber(criticalCount + warningCount)})
+                </span>
+              )}
+              {id === 'tables' && tableAudit.logs.length > 0 && (
+                <span className="text-[11px] tabular-nums text-teal-700 font-bold">
+                  ({formatNumber(tableAudit.logs.length)})
                 </span>
               )}
               {id === 'logs' && errorLogsCount > 0 && (
                 <span className="text-[11px] tabular-nums text-rose-700 font-bold">
-                  ({toPersianDigits(errorLogsCount)})
+                  ({formatNumber(errorLogsCount)})
                 </span>
               )}
             </button>
@@ -761,7 +807,208 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
           </div>
         )}
 
-        {/* TAB 2: STORAGE & PERFORMANCE */}
+        {/* TAB 2: PER-TABLE STORAGE MAP & EXACT SAVE TIMESTAMPS */}
+        {activeTab === 'tables' && (
+          <div className="p-4 sm:p-5 space-y-5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  نقشه کامل جداول سیستم و آخرین ساعت ذخیره‌سازی
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  مشاهده دقیق اینکه هر بخش از اطلاعات در کدام جدول، چه تعداد رکورد و در چه ساعتی در حافظه محلی یا دیتابیس SQL ذخیره شده است.
+                </p>
+              </div>
+              <div className="text-[11px] text-slate-600 tabular-nums">
+                {sqlSync.connected
+                  ? `متصل به SQL (${sqlSync.databaseName || ''})`
+                  : 'حالت ذخیره فعلی: حافظه محلی مرورگر'}
+              </div>
+            </div>
+
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-right border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                    <tr>
+                      <th className="py-2.5 px-4 whitespace-nowrap">نام فارسی بخش</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">نام جدول دیتابیس</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap text-left">تعداد رکورد</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap text-left">حجم</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">آخرین ذخیره محلی</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">آخرین ذخیره SQL</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap text-left">دفعات ذخیره</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {tableSummaryRows.map((row) => (
+                      <tr key={row.collectionKey} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-4 font-semibold text-slate-900 whitespace-nowrap">
+                          {row.labelFa}
+                        </td>
+                        <td
+                          dir="ltr"
+                          className="py-2.5 px-4 font-mono text-[11px] text-teal-800 whitespace-nowrap text-right"
+                        >
+                          {row.tableName}
+                        </td>
+                        <td className="py-2.5 px-4 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                          {formatNumber(row.recordCount)}
+                        </td>
+                        <td className="py-2.5 px-4 text-left text-slate-600 tabular-nums whitespace-nowrap">
+                          {formatBytesFa(row.bytes)}
+                        </td>
+                        <td className="py-2.5 px-4 text-slate-700 tabular-nums whitespace-nowrap">
+                          {formatDateTimeFa(row.meta?.lastLocalAt ?? null)}
+                        </td>
+                        <td className="py-2.5 px-4 tabular-nums whitespace-nowrap">
+                          {row.meta?.lastSqlAt ? (
+                            <span className="text-emerald-700 font-medium">
+                              {formatDateTimeFa(row.meta.lastSqlAt)}
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">ثبت نشده</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-4 text-left text-slate-700 tabular-nums whitespace-nowrap">
+                          {formatNumber(row.meta?.totalSaves ?? 0)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Live Timeline of Every Save Event */}
+            <div className="border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-bold text-slate-900">
+                    تاریخچه لحظه‌ای ذخیره‌سازی (به تفکیک جدول و ساعت)
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                    نمایش {formatNumber(filteredTableLogs.length)} از {formatNumber(tableAudit.logs.length)} رویداد ثبت‌شده
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={tableFilter}
+                    onChange={(e) => setTableFilter(e.target.value)}
+                    className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-700"
+                    aria-label="فیلتر بر اساس جدول"
+                  >
+                    <option value="all">همه جداول</option>
+                    {SQL_COLLECTION_TABLES.map((t) => (
+                      <option key={t.collectionKey} value={t.collectionKey}>
+                        {t.labelFa} ({t.tableName})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={destFilter}
+                    onChange={(e) => setDestFilter(e.target.value as 'all' | SaveDestination)}
+                    className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg text-slate-700"
+                    aria-label="فیلتر بر اساس مقصد ذخیره"
+                  >
+                    <option value="all">همه مقصدها</option>
+                    <option value="localStorage">حافظه محلی مرورگر</option>
+                    <option value="sql">دیتابیس SQL</option>
+                    <option value="firestore">سرور ابری</option>
+                  </select>
+                  {tableAudit.logs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearTableSaveLogs();
+                        setScanTick((t) => t + 1);
+                        notify('تاریخچه زمانی جداول پاک‌سازی شد.', 'info');
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded-lg"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>پاک‌سازی تاریخچه</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {filteredTableLogs.length === 0 ? (
+                <div className="py-10 text-center text-slate-500">
+                  هنوز رویداد تغییر جدیدی با این فیلتر ثبت نشده است. با ثبت یا ویرایش هر فاکتور، کالا یا تنظیمات، جدول و ساعت دقیق ذخیره در اینجا نمایش داده می‌شود.
+                </div>
+              ) : (
+                <div className="overflow-x-auto max-h-[420px]">
+                  <table className="w-full text-right border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold sticky top-0">
+                      <tr>
+                        <th className="py-2.5 px-4 whitespace-nowrap">تاریخ و ساعت دقیق</th>
+                        <th className="py-2.5 px-4 whitespace-nowrap">جدول</th>
+                        <th className="py-2.5 px-4 whitespace-nowrap">مقصد ذخیره</th>
+                        <th className="py-2.5 px-4 whitespace-nowrap">عملیات</th>
+                        <th className="py-2.5 px-4 whitespace-nowrap text-left">تغییریافته</th>
+                        <th className="py-2.5 px-4 whitespace-nowrap">کاربر</th>
+                        <th className="py-2.5 px-4 whitespace-nowrap text-left">حجم</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {filteredTableLogs.map((entry) => (
+                        <tr key={entry.id} className="hover:bg-slate-50/70">
+                          <td className="py-2.5 px-4 tabular-nums text-slate-800 whitespace-nowrap font-medium">
+                            {formatDateTimeFa(entry.timestamp)}
+                          </td>
+                          <td className="py-2.5 px-4 whitespace-nowrap">
+                            <div className="font-semibold text-slate-900">{entry.labelFa}</div>
+                            <div dir="ltr" className="font-mono text-[10px] text-teal-800 text-right">
+                              {entry.tableName}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-4 whitespace-nowrap">
+                            <span
+                              className={`font-semibold ${
+                                entry.destination === 'sql'
+                                  ? 'text-emerald-700'
+                                  : entry.destination === 'firestore'
+                                    ? 'text-sky-700'
+                                    : 'text-slate-700'
+                              }`}
+                            >
+                              {entry.destination === 'sql'
+                                ? 'دیتابیس SQL'
+                                : entry.destination === 'firestore'
+                                  ? 'سرور ابری'
+                                  : 'حافظه محلی'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-4 whitespace-nowrap text-slate-700">
+                            {entry.operation === 'delete'
+                              ? 'حذف رکورد'
+                              : entry.operation === 'sync'
+                                ? 'همگام‌سازی گروهی'
+                                : entry.operation === 'snapshot'
+                                  ? 'ثبت تصویر کامل'
+                                  : 'ثبت / ویرایش'}
+                          </td>
+                          <td className="py-2.5 px-4 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                            {formatNumber(entry.changedCount)}
+                          </td>
+                          <td className="py-2.5 px-4 text-slate-600 whitespace-nowrap">
+                            {entry.operator || 'سیستم'}
+                          </td>
+                          <td className="py-2.5 px-4 text-left text-slate-600 tabular-nums whitespace-nowrap">
+                            {formatBytesFa(entry.bytes)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: STORAGE & PERFORMANCE */}
         {activeTab === 'storage' && (
           <div className="p-4 sm:p-5 space-y-5">
             {/* Server Sync & Offline Outbox Status Card */}

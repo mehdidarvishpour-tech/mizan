@@ -1,13 +1,17 @@
+import { SQL_COLLECTION_TABLES } from '../../shared/sqlSchema';
 import type { StoreState, ViewTab } from '../types/store';
 import { loadBackupHistory } from './backupDestinations';
-import { toPersianDigits } from './format';
+import { formatDecimal, formatNumber, toPersianDigits } from './format';
 import { getPendingOfflineCount } from './offlineSales';
 
 const DIAGNOSTIC_LOGS_KEY = 'mizan_diagnostic_logs_v1';
 const SAVE_HISTORY_KEY = 'mizan_save_history_v1';
+const TABLE_SAVE_LOGS_KEY = 'mizan_table_save_logs_v1';
+const TABLE_LAST_SAVED_KEY = 'mizan_table_last_saved_v1';
 const MAIN_STORAGE_KEY = 'mizan_store_accounting_v1';
 const MAX_LOGS = 60;
 const MAX_SAVE_HISTORY = 25;
+const MAX_TABLE_SAVE_LOGS = 180;
 /** Conservative browser localStorage limit (UTF-16 ~5MB) */
 export const ESTIMATED_STORAGE_QUOTA_BYTES = 5 * 1024 * 1024;
 
@@ -29,6 +33,31 @@ export interface SaveSample {
   bytes: number;
   ok: boolean;
   error?: string;
+}
+
+export type SaveDestination = 'localStorage' | 'sql' | 'firestore';
+
+export interface TableSaveLogEntry {
+  id: string;
+  timestamp: string;
+  collectionKey: string;
+  tableName: string;
+  labelFa: string;
+  operation: 'upsert' | 'delete' | 'sync' | 'snapshot';
+  destination: SaveDestination;
+  changedCount: number;
+  recordCount: number;
+  bytes: number;
+  operator?: string;
+}
+
+export interface TableLastSaveMeta {
+  lastLocalAt?: string;
+  lastSqlAt?: string;
+  lastFirestoreAt?: string;
+  lastOperation?: TableSaveLogEntry['operation'];
+  lastOperator?: string;
+  totalSaves: number;
 }
 
 export interface RuntimeTelemetrySnapshot {
@@ -167,6 +196,17 @@ function writeJsonSafe(key: string, value: unknown): void {
 
 let logsCache: DiagnosticLogEntry[] = readJsonArray<DiagnosticLogEntry>(DIAGNOSTIC_LOGS_KEY);
 let saveHistoryCache: SaveSample[] = readJsonArray<SaveSample>(SAVE_HISTORY_KEY);
+let tableSaveLogsCache: TableSaveLogEntry[] = readJsonArray<TableSaveLogEntry>(TABLE_SAVE_LOGS_KEY);
+let tableLastSavedCache: Record<string, TableLastSaveMeta> = (() => {
+  try {
+    const raw = localStorage.getItem(TABLE_LAST_SAVED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, TableLastSaveMeta>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+})();
 
 // Hydrate last save metrics from history
 if (saveHistoryCache.length > 0) {
@@ -272,6 +312,73 @@ export function recordSaveFailure(err: unknown, durationMs: number, bytes: numbe
   });
 }
 
+export function recordTableSavesBatch(
+  entries: Array<{
+    collectionKey: string;
+    operation: TableSaveLogEntry['operation'];
+    destination: SaveDestination;
+    changedCount: number;
+    recordCount: number;
+    bytes: number;
+    operator?: string;
+  }>
+): void {
+  if (entries.length === 0) return;
+  const now = new Date().toISOString();
+  const defByKey = new Map(SQL_COLLECTION_TABLES.map((t) => [t.collectionKey as string, t]));
+  const created: TableSaveLogEntry[] = [];
+
+  for (const e of entries) {
+    const def = defByKey.get(e.collectionKey);
+    const tableName = def?.tableName ?? `mizan_${e.collectionKey}`;
+    const labelFa = def?.labelFa ?? e.collectionKey;
+    created.push({
+      id: `tsl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: now,
+      collectionKey: e.collectionKey,
+      tableName,
+      labelFa,
+      operation: e.operation,
+      destination: e.destination,
+      changedCount: e.changedCount,
+      recordCount: e.recordCount,
+      bytes: e.bytes,
+      operator: e.operator,
+    });
+    const prevMeta = tableLastSavedCache[e.collectionKey] ?? { totalSaves: 0 };
+    tableLastSavedCache[e.collectionKey] = {
+      ...prevMeta,
+      lastLocalAt: e.destination === 'localStorage' ? now : prevMeta.lastLocalAt,
+      lastSqlAt: e.destination === 'sql' ? now : prevMeta.lastSqlAt,
+      lastFirestoreAt: e.destination === 'firestore' ? now : prevMeta.lastFirestoreAt,
+      lastOperation: e.operation,
+      lastOperator: e.operator || prevMeta.lastOperator,
+      totalSaves: (prevMeta.totalSaves || 0) + 1,
+    };
+  }
+
+  tableSaveLogsCache = [...created, ...tableSaveLogsCache].slice(0, MAX_TABLE_SAVE_LOGS);
+  writeJsonSafe(TABLE_SAVE_LOGS_KEY, tableSaveLogsCache);
+  writeJsonSafe(TABLE_LAST_SAVED_KEY, tableLastSavedCache);
+  emit();
+}
+
+export function getTableSaveLogsSnapshot(): {
+  logs: TableSaveLogEntry[];
+  lastSavedByTable: Record<string, TableLastSaveMeta>;
+} {
+  return {
+    logs: tableSaveLogsCache,
+    lastSavedByTable: { ...tableLastSavedCache },
+  };
+}
+
+export function clearTableSaveLogs(): void {
+  tableSaveLogsCache = [];
+  writeJsonSafe(TABLE_SAVE_LOGS_KEY, []);
+  emit();
+}
+
 export function clearDiagnosticLogs(): void {
   logsCache = [];
   saveHistoryCache = [];
@@ -335,11 +442,11 @@ export function getRuntimeSnapshot(): RuntimeTelemetrySnapshot {
 // ---------- Formatting Helpers ----------
 
 export function formatBytesFa(bytes: number): string {
-  if (bytes < 1024) return `${toPersianDigits(bytes)} بایت`;
+  if (bytes < 1024) return `${formatNumber(bytes)} بایت`;
   const kb = bytes / 1024;
-  if (kb < 1024) return `${toPersianDigits(kb.toFixed(kb >= 100 ? 0 : 1))} کیلوبایت`;
+  if (kb < 1024) return `${formatDecimal(kb, kb >= 100 ? 0 : 1)} کیلوبایت`;
   const mb = kb / 1024;
-  return `${toPersianDigits(mb.toFixed(2))} مگابایت`;
+  return `${formatDecimal(mb, 2)} مگابایت`;
 }
 
 function estimateUtf16Bytes(str: string): number {

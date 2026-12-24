@@ -8,7 +8,9 @@ import type {
   StoreSettings,
 } from '../types/store';
 import {
+  formatDecimal,
   formatJalaliDate,
+  formatNumber,
   formatToman,
   getInvoiceSettlementStatus,
   getPaymentMethodLabel,
@@ -162,7 +164,7 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                 </div>
                 <div className="flex items-center justify-between text-[10px] text-slate-600 tabular-nums mt-0.5">
                   <span>
-                    {toPersianDigits(item.quantity)} {item.unit} ×{' '}
+                    {formatDecimal(item.quantity)} {item.unit} ×{' '}
                     {formatToman(item.unitPrice).replace(' تومان', '')}
                     {printSettings.showSkuColumn && item.sku ? ` · ${item.sku}` : ''}
                   </span>
@@ -180,7 +182,7 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
         {/* Thermal Totals */}
         <div className="py-2 border-b border-dashed border-slate-400 space-y-1 text-[10px] tabular-nums">
           <div className="flex items-center justify-between">
-            <span>جمع کل ({toPersianDigits(invoice.items.length)} قلم):</span>
+            <span>جمع کل ({formatNumber(invoice.items.length)} قلم):</span>
             <span>{formatToman(invoice.subtotal)}</span>
           </div>
           {invoice.discount > 0 && (
@@ -391,7 +393,7 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                     )}
                   </td>
                   <td className="py-1.5 px-2 text-center tabular-nums">
-                    {toPersianDigits(item.quantity)} {item.unit}
+                    {formatDecimal(item.quantity)} {item.unit}
                   </td>
                   <td className="py-1.5 px-2 text-left tabular-nums">
                     {formatToman(item.unitPrice).replace(' تومان', '')}
@@ -669,7 +671,7 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
                   )}
                 </td>
                 <td className="py-2.5 px-3 text-center tabular-nums">
-                  {toPersianDigits(item.quantity)} {item.unit}
+                  {formatDecimal(item.quantity)} {item.unit}
                 </td>
                 <td className="py-2.5 px-3 text-left tabular-nums">
                   {formatToman(item.unitPrice)}

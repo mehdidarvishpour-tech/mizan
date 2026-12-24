@@ -9,7 +9,7 @@ import type {
   ProductUnit,
   ProductVariantStock,
 } from '../types/store';
-import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
+import { formatDecimal, formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
 import {
   makeVariantId,
   normalizeVariantToken,
@@ -723,7 +723,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
                   </div>
                 </div>
                 <div className="text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg px-3.5 py-2 tabular-nums">
-                  معادله تبدیل: هر ۱ {majorUnit} معادل {toPersianDigits(ratioNum)} {unit} است.
+                  معادله تبدیل: هر ۱ {majorUnit} معادل {formatDecimal(ratioNum)} {unit} است.
                 </div>
               </div>
 
@@ -743,7 +743,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
                   </div>
                 ) : (
                   <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex items-center">
-                    موجودی فعلی: <strong className="mx-1 text-slate-900 tabular-nums">{toPersianDigits(editingProduct.stock)} {editingProduct.unit}</strong>
+                    موجودی فعلی: <strong className="mx-1 text-slate-900 tabular-nums">{formatDecimal(editingProduct.stock)} {editingProduct.unit}</strong>
                     (برای تغییر تعداد از تعدیل موجودی یا فاکتور خرید استفاده کنید)
                   </div>
                 )}

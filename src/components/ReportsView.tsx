@@ -16,7 +16,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import type { CheckRecord, Invoice, JournalVoucher, ReportCategory } from '../types/store';
 import { buildAllBuiltInReports, REPORT_CATEGORY_META } from '../utils/reportsData';
-import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatNumber, formatToman, toPersianDigits } from '../utils/format';
 import { ReportDataTable } from './ReportDataTable';
 import { ReportBuilderPanel } from './ReportBuilderPanel';
 import { TaxBooksPanel } from './TaxBooksPanel';
@@ -137,7 +137,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             </div>
           </div>
           <span className="text-xs text-slate-500 tabular-nums shrink-0">
-            مجموع {toPersianDigits(allReports.length)} گزارش آماده + گزارش‌ساز سفارشی
+            مجموع {formatNumber(allReports.length)} گزارش آماده + گزارش‌ساز سفارشی
           </span>
         </div>
 
@@ -170,7 +170,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                       isActive ? 'bg-teal-800/70 text-teal-50' : 'bg-white text-slate-500'
                     }`}
                   >
-                    {toPersianDigits(count)}
+                    {formatNumber(count)}
                   </span>
                 )}
               </button>
@@ -227,7 +227,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                           : 'bg-slate-100 text-slate-600'
                       }`}
                     >
-                      {toPersianDigits(rep.rows.length)}
+                      {formatNumber(rep.rows.length)}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-1 line-clamp-2 leading-relaxed">

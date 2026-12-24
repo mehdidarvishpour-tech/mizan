@@ -697,6 +697,7 @@ export interface UserGroup {
 }
 
 export type UserPermissionMode = 'group' | 'custom';
+export type UserDeviceMode = 'desktop' | 'mobile';
 
 export interface AppUser {
   id: string;
@@ -706,6 +707,7 @@ export interface AppUser {
   phone: string;
   email?: string;
   groupId: string;
+  deviceMode?: UserDeviceMode;
   isActive: boolean;
   // دسترسی به حساب‌های مالی
   allowedCashAccountIds: string[];

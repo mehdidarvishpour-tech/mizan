@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { CloudSyncStateMode } from '../utils/cloudSync';
-import { formatJalaliDate, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatNumber, toPersianDigits } from '../utils/format';
 import { Modal } from './Modal';
 import { SqlSetupPanel } from './SqlSetupPanel';
 
@@ -203,7 +203,7 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
             <span>همگام‌سازی ابری و صف آفلاین</span>
             {cloudSync.pendingCount > 0 && (
               <span className="tabular-nums text-amber-800">
-                ({toPersianDigits(cloudSync.pendingCount)})
+                ({formatNumber(cloudSync.pendingCount)})
               </span>
             )}
           </button>
@@ -276,7 +276,7 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
                 cloudSync.pendingCount > 0 ? 'text-amber-800' : 'text-slate-900'
               }`}
             >
-              {toPersianDigits(cloudSync.pendingCount)} مورد
+              {formatNumber(cloudSync.pendingCount)} مورد
             </div>
           </div>
 
@@ -286,7 +286,7 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
               <Server className="w-4 h-4 text-slate-400" />
             </div>
             <div className="mt-1 text-sm font-bold text-slate-900 tabular-nums">
-              {toPersianDigits(cloudSync.activeListeners)} بخش
+              {formatNumber(cloudSync.activeListeners)} بخش
             </div>
           </div>
 
@@ -296,7 +296,7 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
               <Users className="w-4 h-4 text-slate-400" />
             </div>
             <div className="mt-1 text-sm font-bold text-slate-900 tabular-nums">
-              {toPersianDigits(cloudSync.remoteUpdatesReceived)} تغییر
+              {formatNumber(cloudSync.remoteUpdatesReceived)} تغییر
             </div>
           </div>
 
@@ -306,7 +306,7 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
               <CheckCircle2 className="w-4 h-4 text-slate-400" />
             </div>
             <div className="mt-1 text-sm font-bold text-slate-900 tabular-nums">
-              {toPersianDigits(cloudSync.recordsSyncedTotal)} رکورد
+              {formatNumber(cloudSync.recordsSyncedTotal)} رکورد
             </div>
           </div>
 

@@ -10,8 +10,10 @@ import {
   KeyRound,
   Loader2,
   Lock,
+  Monitor,
   Scale,
   ShieldCheck,
+  Smartphone,
   User as UserIcon,
 } from 'lucide-react';
 import type { AppUser, UserGroup } from '../types/store';
@@ -23,9 +25,10 @@ import {
   verifyUserPassword,
 } from '../utils/authSession';
 import { getUserGroupName } from '../utils/accessControl';
+import { formatJalaliDate, todayISODate } from '../utils/format';
 import { Modal } from './Modal';
 import { SqlSetupPanel } from './SqlSetupPanel';
-import loginHeroImg from '../assets/images/mizan_login_hero_1797946707898.jpg';
+import loginShowcaseImg from '../assets/images/mizan_login_showcase_1798122485399.jpg';
 
 interface LoginViewProps {
   storeName: string;
@@ -50,27 +53,12 @@ function getPasswordStrength(password: string): {
     score += 1;
   }
   if (score <= 1) {
-    return {
-      level: 1,
-      label: 'ضعیف',
-      barClass: 'bg-red-500',
-      textClass: 'text-red-700',
-    };
+    return { level: 1, label: 'ضعیف', barClass: 'bg-rose-500', textClass: 'text-rose-700' };
   }
   if (score === 2) {
-    return {
-      level: 2,
-      label: 'متوسط',
-      barClass: 'bg-amber-500',
-      textClass: 'text-amber-700',
-    };
+    return { level: 2, label: 'متوسط', barClass: 'bg-amber-500', textClass: 'text-amber-700' };
   }
-  return {
-    level: 3,
-    label: 'قوی',
-    barClass: 'bg-teal-700',
-    textClass: 'text-teal-800',
-  };
+  return { level: 3, label: 'قوی', barClass: 'bg-teal-600', textClass: 'text-teal-800' };
 }
 
 export const LoginView: React.FC<LoginViewProps> = ({
@@ -100,7 +88,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         if (!cancelled && data) setSqlStatus(data);
       })
       .catch(() => {
-        // Ignore offline status check on login screen
+        // Ignore offline status probe on login screen
       });
     return () => {
       cancelled = true;
@@ -124,6 +112,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
     () => (matchedUser ? getUserGroupName(matchedUser, userGroups) : ''),
     [matchedUser, userGroups]
   );
+
+  const todayFa = useMemo(() => formatJalaliDate(todayISODate()), []);
 
   const handleKeyModifierCheck = (e: React.KeyboardEvent<HTMLInputElement>) => {
     setCapsLockOn(e.getModifierState('CapsLock'));
@@ -176,56 +166,91 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
+  const initialLetter = matchedUser?.fullName?.trim()?.charAt(0) || '';
+
   return (
-    <div className="min-h-screen w-full grid lg:grid-cols-12 items-stretch bg-slate-50 text-slate-900">
-      {/* Right Column (RTL Start): Refined Private Accounting Login Form */}
-      <section className="lg:col-span-6 xl:col-span-5 flex flex-col justify-between bg-white px-6 sm:px-12 xl:px-16 py-8 sm:py-10 lg:border-l border-slate-200/90">
-        {/* Top Wordmark Header */}
-        <header className="flex items-center justify-between gap-4 pb-6 border-b border-slate-100">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-lg bg-slate-900 text-white flex items-center justify-center shrink-0">
-              <Scale className="w-4 h-4" />
+    <div className="min-h-screen w-full grid lg:grid-cols-12 items-stretch bg-[#f4f6f5] text-slate-900">
+      {/* Right Column (RTL Start): Elevated Private Login Surface */}
+      <section className="lg:col-span-6 xl:col-span-5 relative flex flex-col justify-between bg-white px-6 sm:px-12 xl:px-16 py-7 sm:py-9 lg:border-l border-slate-200/80">
+        {/* Top Wordmark & Date */}
+        <header className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-teal-800 via-teal-900 to-slate-950 text-amber-200 flex items-center justify-center shrink-0 shadow-sm">
+              <Scale className="w-5 h-5" />
             </div>
-            <span className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap">
-              میزان
-            </span>
+            <div className="min-w-0">
+              <div className="text-lg font-extrabold tracking-tight text-slate-950 leading-none">
+                میزان
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1 truncate max-w-[190px]">
+                {storeName}
+              </div>
+            </div>
           </div>
-          <span className="text-xs text-slate-500 truncate max-w-[180px]">{storeName}</span>
+          <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+            {todayFa}
+          </span>
         </header>
 
-        {/* Main Form Area */}
-        <main className="w-full max-w-[400px] mx-auto py-10 sm:py-12">
-          <div className="space-y-2.5 mb-8">
-            <p className="text-xs font-semibold text-teal-800">
-              ورود اختصاصی کارکنان و مدیر سیستم
-            </p>
-            <h1 className="text-2xl sm:text-[28px] font-extrabold text-slate-950 leading-snug text-balance">
-              ورود به سامانه حسابداری میزان
+        {/* Centered Auth Card Content */}
+        <main className="w-full max-w-[408px] mx-auto py-8 sm:py-10">
+          <div className="space-y-2.5 mb-7">
+            <div className="text-xs font-semibold text-teal-800 tracking-wide">
+              ورود اختصاصی مدیر و پرسنل
+            </div>
+            <h1 className="text-2xl sm:text-[30px] font-extrabold text-slate-950 leading-[1.3] text-balance">
+              خوش آمدید
             </h1>
             <p className="text-[13px] text-slate-500 leading-relaxed">
-              حساب‌های کاربری در این سامانه خصوصی صرفاً توسط مدیر سیستم ایجاد و مدیریت می‌شوند.
+              نام کاربری و رمز عبور خود را برای ورود به فضای کاری اختصاصی وارد نمایید.
             </p>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-5" noValidate>
-            {/* Username Input */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <label
-                  htmlFor="login-username"
-                  className="block text-xs font-semibold text-slate-800"
-                >
-                  نام کاربری
-                </label>
-                {matchedUser && (
-                  <span className="text-[11px] text-teal-800 font-medium truncate">
+          {/* Live Recognized User Preview */}
+          {matchedUser && (
+            <div className="mb-5 px-3.5 py-2.5 rounded-xl bg-teal-50/70 border border-teal-200/70 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-8 h-8 rounded-lg bg-teal-800 text-white text-xs font-bold flex items-center justify-center shrink-0">
+                  {initialLetter}
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900 truncate">
                     {matchedUser.fullName}
-                    {matchedRoleLabel ? ` · ${matchedRoleLabel}` : ''}
-                  </span>
-                )}
+                  </div>
+                  <div className="text-[11px] text-teal-800 flex items-center gap-1.5">
+                    <span>{matchedRoleLabel}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1">
+                      {matchedUser.deviceMode === 'mobile' ? (
+                        <>
+                          <Smartphone className="w-3 h-3" />
+                          <span>نمای موبایل</span>
+                        </>
+                      ) : (
+                        <>
+                          <Monitor className="w-3 h-3" />
+                          <span>نمای سیستم</span>
+                        </>
+                      )}
+                    </span>
+                  </div>
+                </div>
               </div>
-              <div className="relative">
-                <UserIcon className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <CheckCircle2 className="w-4 h-4 text-teal-700 shrink-0" />
+            </div>
+          )}
+
+          <form onSubmit={handleSubmit} className="space-y-4.5" noValidate>
+            {/* Username */}
+            <div className="space-y-1.5">
+              <label
+                htmlFor="login-username"
+                className="block text-xs font-semibold text-slate-800"
+              >
+                نام کاربری
+              </label>
+              <div className="relative group">
+                <UserIcon className="w-4 h-4 text-slate-400 group-focus-within:text-teal-700 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none transition-colors" />
                 <input
                   id="login-username"
                   type="text"
@@ -238,12 +263,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     setError(null);
                   }}
                   placeholder="admin"
-                  className="w-full pr-10 pl-4 py-3 text-sm text-left bg-slate-50/70 border border-slate-300/90 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-700/20 focus:border-teal-700 transition-colors"
+                  className="w-full pr-10 pl-4 py-3 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700 transition-all"
                 />
               </div>
             </div>
 
-            {/* Password Input */}
+            {/* Password */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label
@@ -253,19 +278,17 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   {needsInitialPassword ? 'تعیین رمز عبور اولیه' : 'رمز عبور'}
                 </label>
                 {needsInitialPassword ? (
-                  <span className="text-[11px] font-medium text-teal-800">
-                    اولین ورود حساب
-                  </span>
+                  <span className="text-[11px] font-medium text-teal-800">اولین ورود حساب</span>
                 ) : (
                   capsLockOn && (
                     <span className="text-[11px] font-medium text-amber-700">
-                      کلید Caps Lock روشن است
+                      Caps Lock روشن است
                     </span>
                   )
                 )}
               </div>
-              <div className="relative">
-                <Lock className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <div className="relative group">
+                <Lock className="w-4 h-4 text-slate-400 group-focus-within:text-teal-700 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none transition-colors" />
                 <input
                   id="login-password"
                   type={showPassword ? 'text' : 'password'}
@@ -279,19 +302,18 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     setError(null);
                   }}
                   placeholder={needsInitialPassword ? 'حداقل ۶ کاراکتر' : '••••••••'}
-                  className="w-full pr-10 pl-11 py-3 text-sm text-left bg-slate-50/70 border border-slate-300/90 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-700/20 focus:border-teal-700 transition-colors"
+                  className="w-full pr-10 pl-11 py-3 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700 transition-all"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPassword((v) => !v)}
-                  className="absolute left-3 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700/30"
+                  className="absolute left-3 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-slate-700 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700/30"
                   aria-label={showPassword ? 'مخفی کردن رمز عبور' : 'نمایش رمز عبور'}
                 >
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
 
-              {/* Password Strength Meter (Initial Setup Only) */}
               {needsInitialPassword && password.length > 0 && (
                 <div className="pt-1 flex items-center gap-3">
                   <div className="flex-1 grid grid-cols-3 gap-1.5">
@@ -311,7 +333,6 @@ export const LoginView: React.FC<LoginViewProps> = ({
               )}
             </div>
 
-            {/* Confirm Password on Initial Claim */}
             {needsInitialPassword && (
               <div className="space-y-1.5">
                 <label
@@ -320,8 +341,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 >
                   تکرار رمز عبور
                 </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-slate-400 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <div className="relative group">
+                  <KeyRound className="w-4 h-4 text-slate-400 group-focus-within:text-teal-700 absolute right-3.5 top-1/2 -translate-y-1/2 pointer-events-none transition-colors" />
                   <input
                     id="login-password-confirm"
                     type={showPassword ? 'text' : 'password'}
@@ -334,28 +355,26 @@ export const LoginView: React.FC<LoginViewProps> = ({
                       setError(null);
                     }}
                     placeholder="تکرار همان رمز عبور"
-                    className="w-full pr-10 pl-4 py-3 text-sm text-left bg-slate-50/70 border border-slate-300/90 rounded-lg text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-2 focus:ring-teal-700/20 focus:border-teal-700 transition-colors"
+                    className="w-full pr-10 pl-4 py-3 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl text-slate-900 placeholder:text-slate-400 focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700 transition-all"
                   />
                 </div>
               </div>
             )}
 
-            {/* Error Feedback */}
             {error && (
               <div
                 role="alert"
-                className="flex items-start gap-2.5 text-xs text-red-800 bg-red-50 border border-red-200 rounded-lg px-3.5 py-2.5 leading-relaxed"
+                className="flex items-start gap-2.5 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5 leading-relaxed"
               >
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
                 <span>{error}</span>
               </div>
             )}
 
-            {/* Primary Submit Button */}
             <button
               type="submit"
               disabled={busy}
-              className="w-full inline-flex items-center justify-center gap-2.5 px-5 py-3.5 text-sm font-semibold text-white bg-slate-900 hover:bg-teal-800 active:bg-teal-900 rounded-lg transition-colors duration-150 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700/40"
+              className="w-full inline-flex items-center justify-center gap-2.5 px-5 py-3.5 text-sm font-bold text-white bg-gradient-to-l from-teal-800 to-slate-900 hover:from-teal-700 hover:to-teal-900 active:scale-[0.99] rounded-xl shadow-sm transition-all duration-150 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-teal-700/25"
             >
               {busy ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -370,13 +389,52 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </button>
           </form>
 
-          {/* Subtle Admin-Provisioned Help Disclosure */}
-          <div className="mt-6 pt-5 border-t border-slate-100">
+          {/* Pre-login SQL Connection & Setup Action */}
+          <div className="mt-6 pt-5 border-t border-slate-100 space-y-3">
+            <button
+              type="button"
+              onClick={() => setSqlModalOpen(true)}
+              className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs transition-all ${
+                sqlStatus.connected
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950 hover:bg-emerald-50'
+                  : 'bg-slate-50/90 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <div
+                  className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                    sqlStatus.connected
+                      ? 'bg-emerald-100 text-emerald-700'
+                      : 'bg-white border border-slate-200 text-teal-700'
+                  }`}
+                >
+                  {sqlStatus.connected ? (
+                    <CheckCircle2 className="w-4 h-4" />
+                  ) : (
+                    <Database className="w-4 h-4" />
+                  )}
+                </div>
+                <div className="text-right min-w-0">
+                  <div className="font-bold truncate">
+                    {sqlStatus.connected
+                      ? `متصل به سرور SQL (${sqlStatus.databaseName})`
+                      : 'اتصال به سرور SQL و تنظیمات اولیه'}
+                  </div>
+                  <div className="text-[11px] opacity-80 truncate mt-0.5">
+                    {sqlStatus.connected
+                      ? `سرور: ${sqlStatus.serverName} · ذخیره خودکار فعال است`
+                      : 'اتصال، اجرای اسکریپت ساخت دیتابیس و عیب‌یابی خطاها'}
+                  </div>
+                </div>
+              </div>
+              <ArrowLeft className="w-4 h-4 shrink-0 opacity-60" />
+            </button>
+
             <button
               type="button"
               onClick={() => setHelpOpen((v) => !v)}
               aria-expanded={helpOpen}
-              className="w-full flex items-center justify-between gap-2 text-xs font-medium text-slate-600 hover:text-slate-900 transition-colors"
+              className="w-full flex items-center justify-between gap-2 text-xs font-medium text-slate-500 hover:text-slate-900 px-1 pt-1 transition-colors"
             >
               <span>راهنمای ورود و بازیابی رمز عبور</span>
               <ChevronDown
@@ -386,114 +444,81 @@ export const LoginView: React.FC<LoginViewProps> = ({
               />
             </button>
             {helpOpen && (
-              <div className="mt-3 text-xs text-slate-600 leading-relaxed space-y-2">
+              <div className="text-xs text-slate-600 leading-relaxed bg-slate-50 border border-slate-200/80 rounded-xl p-3.5 space-y-1.5">
                 <p>
-                  امکان ثبت‌نام عمومی در این سیستم وجود ندارد. برای دریافت نام کاربری یا بازنشانی
-                  رمز عبور فراموش‌شده، با مدیر سیستم هماهنگ کنید.
+                  حساب‌های کاربری توسط مدیر سیستم ایجاد می‌شوند. در صورت فراموشی رمز عبور با مدیر
+                  هماهنگ کنید تا بازنشانی شود.
                 </p>
                 <p className="text-slate-500">
-                  در اولین ورود با حساب کاربری جدید، فرم تعیین رمز عبور اختصاصی به‌صورت خودکار
-                  نمایش داده می‌شود.
+                  در اولین ورود با حساب جدید، فرم تعیین رمز عبور اختصاصی به‌صورت خودکار باز می‌شود.
                 </p>
               </div>
             )}
           </div>
-
-          {/* Pre-login SQL Server Connection & Initial Script Setup */}
-          <div className="mt-4 pt-4 border-t border-slate-100">
-            <button
-              type="button"
-              onClick={() => setSqlModalOpen(true)}
-              className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg border text-xs transition-colors ${
-                sqlStatus.connected
-                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 hover:bg-emerald-50'
-                  : 'bg-slate-50/80 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                {sqlStatus.connected ? (
-                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                ) : (
-                  <Database className="w-4 h-4 text-teal-700 shrink-0" />
-                )}
-                <div className="text-right min-w-0">
-                  <div className="font-semibold truncate">
-                    {sqlStatus.connected
-                      ? `متصل به سرور SQL (${sqlStatus.databaseName})`
-                      : 'اتصال به سرور SQL و تنظیمات اولیه'}
-                  </div>
-                  <div className="text-[11px] opacity-80 truncate">
-                    {sqlStatus.connected
-                      ? `سرور: ${sqlStatus.serverName} · اجرای اسکریپت و دریافت اطلاعات`
-                      : 'تنظیم سرور، اجرای اسکریپت ساخت دیتابیس و عیب‌یابی خطاها'}
-                  </div>
-                </div>
-              </div>
-              <ArrowLeft className="w-3.5 h-3.5 shrink-0 opacity-70" />
-            </button>
-          </div>
         </main>
 
-        {/* Quiet Security Footer */}
-        <footer className="pt-6 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500">
+        <footer className="pt-5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-500">
           <div className="inline-flex items-center gap-1.5">
             <ShieldCheck className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-            <span>احراز هویت داخلی · رمزگذاری هش نمک‌دار</span>
+            <span>احراز هویت داخلی · رمزگذاری امن</span>
           </div>
-          <span className="text-slate-400">سامانه حسابداری میزان</span>
+          <span className="text-slate-400">سامانه جامع حسابداری میزان</span>
         </footer>
       </section>
 
-      {/* Left Column (RTL End): Architectural Visual Showcase */}
-      <aside className="hidden lg:flex lg:col-span-6 xl:col-span-7 relative overflow-hidden bg-slate-950 flex-col justify-between p-12 xl:p-16">
+      {/* Left Column (RTL End): Editorial Architectural Visual Showcase */}
+      <aside className="hidden lg:flex lg:col-span-6 xl:col-span-7 relative overflow-hidden bg-[#0c1a1a] flex-col justify-between p-12 xl:p-16">
         {!heroError ? (
           <img
-            src={loginHeroImg}
-            alt="ترازوی تعادل مالی سامانه حسابداری میزان"
+            src={loginShowcaseImg}
+            alt="ترازوی دقیق برنجی و سنگ مرمر سبز سامانه حسابداری میزان"
             referrerPolicy="no-referrer"
             onError={() => setHeroError(true)}
-            className="absolute inset-0 w-full h-full object-cover"
+            className="absolute inset-0 w-full h-full object-cover scale-[1.01]"
           />
         ) : (
-          <div className="absolute inset-0 bg-gradient-to-br from-slate-900 via-teal-950 to-slate-950" />
+          <div className="absolute inset-0 bg-gradient-to-br from-[#0e2625] via-[#0c1a1a] to-slate-950" />
         )}
-        <div className="absolute inset-0 bg-gradient-to-t from-slate-950/95 via-slate-950/45 to-slate-950/35" />
+        <div className="absolute inset-0 bg-gradient-to-t from-[#071111]/95 via-[#071111]/35 to-[#071111]/30" />
 
         {/* Quiet Top Institutional Line */}
-        <div className="relative z-10 flex items-center justify-between text-xs text-slate-300/90 border-b border-white/15 pb-5">
-          <span>سامانه خصوصی حسابداری، فروش و انبارداری</span>
-          <span className="tabular-nums">دسترسی تحت کنترل مدیر</span>
+        <div className="relative z-10 flex items-center justify-between text-xs text-slate-200/85 border-b border-white/15 pb-5">
+          <span>مدیریت یکپارچه حسابداری، فروش و انبارداری</span>
+          <span className="text-amber-200/90 font-medium">دسکتاپ و موبایل</span>
         </div>
 
-        {/* Bottom Editorial Statement & 3-Column Strip */}
+        {/* Bottom Editorial Statement */}
         <div className="relative z-10 space-y-8 max-w-2xl">
           <div className="space-y-4">
-            <h2 className="text-3xl xl:text-[38px] font-extrabold text-white leading-[1.3] text-balance tracking-tight">
-              کنترل دقیق حساب‌ها و عملیات مالی در محیطی امن و اختصاصی
+            <div className="text-xs font-semibold text-amber-200/90 tracking-wide">
+              دقت مالی، نظم عملیاتی، دسترسی هوشمند
+            </div>
+            <h2 className="text-3xl xl:text-[40px] font-extrabold text-white leading-[1.3] text-balance tracking-tight">
+              تراز دقیق حساب‌ها و کنترل هوشمند فروش در یک نگاه
             </h2>
             <p className="text-sm xl:text-[15px] text-slate-200/85 leading-relaxed max-w-xl">
-              تمامی حساب‌های کاربری، محدودیت‌های دسترسی به منوها و صندوق‌ها و گزارش‌های مدیریتی
-              به‌طور متمرکز توسط مدیر فروشگاه تنظیم و نظارت می‌شوند.
+              صدور فاکتور با پشتیبانی از سریال، سایز و رنگ، همگام‌سازی خودکار با دیتابیس SQL، کار
+              بدون وقفه در زمان قطعی شبکه و رابط اختصاصی برای کاربران سیستم و موبایل.
             </p>
           </div>
 
           <div className="grid grid-cols-3 gap-6 pt-6 border-t border-white/15">
-            <div className="space-y-1">
-              <div className="text-sm font-bold text-white">تعریف توسط مدیر</div>
-              <div className="text-xs text-slate-300/80 leading-relaxed">
-                مجوزهای مجزا برای مدیر، حسابدار و صندوقدار
+            <div className="space-y-1.5">
+              <div className="text-sm font-bold text-amber-200">رابط دوگانه</div>
+              <div className="text-xs text-slate-200/75 leading-relaxed">
+                باز شدن خودکار نمای ویندوز یا موبایل بر اساس نوع کاربر
               </div>
             </div>
-            <div className="space-y-1">
-              <div className="text-sm font-bold text-white">اسناد خودکار</div>
-              <div className="text-xs text-slate-300/80 leading-relaxed">
-                رهگیری دقیق فاکتور، خزانه و سند حسابداری
+            <div className="space-y-1.5">
+              <div className="text-sm font-bold text-amber-200">اتصال مستقیم SQL</div>
+              <div className="text-xs text-slate-200/75 leading-relaxed">
+                ایجاد خودکار جداول، ذخیره لحظه‌ای و ثبت زمان دقیق هر جدول
               </div>
             </div>
-            <div className="space-y-1">
-              <div className="text-sm font-bold text-white">پشتیبان‌گیری امن</div>
-              <div className="text-xs text-slate-300/80 leading-relaxed">
-                ذخیره روی سیستم، فلش مموری و فضای ابری اختیاری
+            <div className="space-y-1.5">
+              <div className="text-sm font-bold text-amber-200">پیشخوان منعطف</div>
+              <div className="text-xs text-slate-200/75 leading-relaxed">
+                چیدمان دستی، جابه‌جایی و شخصی‌سازی بخش‌های صفحه اول
               </div>
             </div>
           </div>

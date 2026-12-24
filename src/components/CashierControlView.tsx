@@ -384,7 +384,7 @@ export const CashierControlView: React.FC<CashierControlViewProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="text-xs text-slate-500">شیفت‌های باز فعلی</div>
           <div className="text-2xl font-extrabold text-slate-900 mt-1.5 tabular-nums">
-            {toPersianDigits(kpiStats.openCount)}
+            {formatNumber(kpiStats.openCount)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">در حال فروش و آماده تحویل</div>
         </div>
@@ -406,14 +406,14 @@ export const CashierControlView: React.FC<CashierControlViewProps> = ({
             {formatToman(kpiStats.totalNetDiff)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">
-            {getDiscrepancyMeta(kpiStats.totalNetDiff).label} · {toPersianDigits(kpiStats.closedCount)}{' '}
+            {getDiscrepancyMeta(kpiStats.totalNetDiff).label} · {formatNumber(kpiStats.closedCount)}{' '}
             شیفت تحویل‌شده
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="text-xs text-slate-500">صورت‌جلسه در انتظار تأیید مدیر</div>
           <div className="text-2xl font-extrabold text-slate-900 mt-1.5 tabular-nums">
-            {toPersianDigits(kpiStats.pendingApprovals)}
+            {formatNumber(kpiStats.pendingApprovals)}
           </div>
           <div className="text-[11px] text-slate-500 mt-1">شیفت‌های تحویل‌شده تأییدنشده</div>
         </div>

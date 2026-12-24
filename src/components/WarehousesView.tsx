@@ -29,7 +29,7 @@ import type {
   WarehouseTransferStatus,
   WarehouseType,
 } from '../types/store';
-import { formatJalaliDate, formatToman, todayISODate, toPersianDigits } from '../utils/format';
+import { formatDecimal, formatJalaliDate, formatNumber, formatToman, todayISODate, toPersianDigits } from '../utils/format';
 import {
   createDefaultControlLocations,
   getEffectiveLocationStocks,
@@ -624,23 +624,23 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs font-medium text-slate-500">شعبه‌ها / انبارها</div>
           <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1.5 tabular-nums">
-            {toPersianDigits(summary.totalBranches)}
+            {formatNumber(summary.totalBranches)}
             <span className="text-xs font-normal text-slate-500 mx-1.5">شعبه ·</span>
-            {toPersianDigits(summary.totalWarehouses)}
+            {formatNumber(summary.totalWarehouses)}
             <span className="text-xs font-normal text-slate-500 mr-1.5">انبار</span>
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs font-medium text-slate-500">لوکیشن‌های تخصصی تعریف‌شده</div>
           <div className="text-xl sm:text-2xl font-bold text-teal-800 mt-1.5 tabular-nums">
-            {toPersianDigits(summary.totalLocations)}
+            {formatNumber(summary.totalLocations)}
             <span className="text-xs font-normal text-slate-500 mr-1.5">لوکیشن کنترلی</span>
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
           <div className="text-xs font-medium text-slate-500">حواله‌های بین راهی (در مسیر)</div>
           <div className="text-xl sm:text-2xl font-bold text-sky-700 mt-1.5 tabular-nums">
-            {toPersianDigits(summary.inTransitTransfers)}
+            {formatNumber(summary.inTransitTransfers)}
             <span className="text-xs font-normal text-slate-500 mr-1.5">حواله باز</span>
           </div>
         </div>
@@ -895,8 +895,8 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
                                     <span>مسئول: {wh.manager || '—'}</span>
                                     <span>{wh.phone || wh.address || '—'}</span>
                                     <span className="text-slate-700 font-medium">
-                                      {toPersianDigits(stats?.productIds.size ?? 0)} کالا (
-                                      {toPersianDigits(stats?.totalUnits ?? 0)} واحد)
+                                      {formatNumber(stats?.productIds.size ?? 0)} کالا (
+                                      {formatDecimal(stats?.totalUnits ?? 0)} واحد)
                                     </span>
                                     <span className="text-teal-800 font-semibold">
                                       {formatToman(stats?.stockValue ?? 0)}
@@ -1240,7 +1240,7 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
                         </span>
                       </td>
                       <td className="py-2.5 px-4 text-center font-bold tabular-nums whitespace-nowrap">
-                        {toPersianDigits(row.quantity)} {row.unit}
+                        {formatDecimal(row.quantity)} {row.unit}
                       </td>
                       <td className="py-2.5 px-4 text-left font-semibold text-slate-900 tabular-nums whitespace-nowrap">
                         {formatToman(row.value)}

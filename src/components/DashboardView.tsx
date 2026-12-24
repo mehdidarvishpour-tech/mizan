@@ -1,20 +1,29 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
+  ArrowUp,
   Banknote,
   BarChart3,
   BookOpen,
+  Check,
   CloudUpload,
+  Columns2,
   Eye,
+  EyeOff,
   FileCheck2,
+  GripVertical,
+  LayoutGrid,
   Package,
   ReceiptText,
+  RotateCcw,
   Settings,
   ShieldCheck,
   ShoppingBag,
   ShoppingCart,
   Smartphone,
+  Square,
   UserCheck,
   Users,
 } from 'lucide-react';
@@ -36,7 +45,6 @@ import {
   formatNumber,
   formatToman,
   getInvoiceSettlementStatus,
-  toPersianDigits,
 } from '../utils/format';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 
@@ -78,6 +86,93 @@ const QUICK_MODULES: QuickModuleDef[] = [
   { tab: 'users', label: 'کاربران و دسترسی‌ها', desc: 'مدیریت نقش‌ها و مجوزها', icon: ShieldCheck },
 ];
 
+type DashboardWidgetId =
+  | 'welcome_shortcuts'
+  | 'kpi_strip'
+  | 'sales_chart'
+  | 'low_stock'
+  | 'outstanding'
+  | 'recent_invoices';
+
+interface DashboardWidgetLayoutItem {
+  id: DashboardWidgetId;
+  visible: boolean;
+  span: 'full' | 'half';
+}
+
+interface PersistedDashboardLayout {
+  widgets: DashboardWidgetLayoutItem[];
+  shortcutOrder: ViewTab[];
+}
+
+const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
+  welcome_shortcuts: 'خوش‌آمدگویی و دسترسی سریع ماژول‌ها',
+  kpi_strip: 'آمار کلیدی فروشگاه',
+  sales_chart: 'نمودار روند خرید و فروش ۷ روز اخیر',
+  low_stock: 'هشدار کنترل موجودی انبار',
+  outstanding: 'حساب‌های باز (مطالبات و بدهی‌ها)',
+  recent_invoices: 'آخرین فاکتورهای خرید و فروش',
+};
+
+const DEFAULT_WIDGET_LAYOUT: DashboardWidgetLayoutItem[] = [
+  { id: 'welcome_shortcuts', visible: true, span: 'full' },
+  { id: 'kpi_strip', visible: true, span: 'full' },
+  { id: 'sales_chart', visible: true, span: 'half' },
+  { id: 'low_stock', visible: true, span: 'half' },
+  { id: 'outstanding', visible: true, span: 'half' },
+  { id: 'recent_invoices', visible: true, span: 'half' },
+];
+
+function getLayoutStorageKey(userId: string): string {
+  return `mizan_dashboard_layout_v1_${userId}`;
+}
+
+function loadDashboardLayout(userId: string): PersistedDashboardLayout {
+  const defaultTabs = QUICK_MODULES.map((m) => m.tab);
+  try {
+    const raw = localStorage.getItem(getLayoutStorageKey(userId));
+    if (!raw) {
+      return { widgets: DEFAULT_WIDGET_LAYOUT, shortcutOrder: defaultTabs };
+    }
+    const parsed = JSON.parse(raw) as Partial<PersistedDashboardLayout>;
+    const validIds = new Set<DashboardWidgetId>(DEFAULT_WIDGET_LAYOUT.map((w) => w.id));
+    const widgets: DashboardWidgetLayoutItem[] = [];
+    const seen = new Set<DashboardWidgetId>();
+    if (Array.isArray(parsed.widgets)) {
+      for (const item of parsed.widgets) {
+        if (item && validIds.has(item.id) && !seen.has(item.id)) {
+          seen.add(item.id);
+          widgets.push({
+            id: item.id,
+            visible: item.visible !== false,
+            span: item.span === 'full' || item.span === 'half' ? item.span : 'full',
+          });
+        }
+      }
+    }
+    for (const def of DEFAULT_WIDGET_LAYOUT) {
+      if (!seen.has(def.id)) widgets.push(def);
+    }
+
+    const shortcutOrder: ViewTab[] = [];
+    const seenTab = new Set<ViewTab>();
+    if (Array.isArray(parsed.shortcutOrder)) {
+      for (const t of parsed.shortcutOrder) {
+        if (defaultTabs.includes(t) && !seenTab.has(t)) {
+          seenTab.add(t);
+          shortcutOrder.push(t);
+        }
+      }
+    }
+    for (const t of defaultTabs) {
+      if (!seenTab.has(t)) shortcutOrder.push(t);
+    }
+    return { widgets, shortcutOrder };
+  } catch {
+    return { widgets: DEFAULT_WIDGET_LAYOUT, shortcutOrder: defaultTabs };
+  }
+}
+
 export const DashboardView: React.FC<DashboardViewProps> = ({
   currentUser,
   roleLabel,
@@ -88,9 +183,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onQuickTransaction,
   onOpenBackup,
 }) => {
-  const { state } = useStore();
+  const { state, notify } = useStore();
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [editMode, setEditMode] = useState(false);
+  const [layout, setLayout] = useState<PersistedDashboardLayout>(() =>
+    loadDashboardLayout(currentUser.id)
+  );
+  const [draggingWidgetId, setDraggingWidgetId] = useState<DashboardWidgetId | null>(null);
+  const [dragOverWidgetId, setDragOverWidgetId] = useState<DashboardWidgetId | null>(null);
+  const [draggingShortcutTab, setDraggingShortcutTab] = useState<ViewTab | null>(null);
+  const [dragOverShortcutTab, setDragOverShortcutTab] = useState<ViewTab | null>(null);
+
+  useEffect(() => {
+    setLayout(loadDashboardLayout(currentUser.id));
+  }, [currentUser.id]);
+
+  const persistLayout = (next: PersistedDashboardLayout) => {
+    setLayout(next);
+    try {
+      localStorage.setItem(getLayoutStorageKey(currentUser.id), JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const canSeeSales = permissions.sales_view || permissions.sales_create || permissions.reports_profit;
   const canSeePurchases =
@@ -101,10 +217,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const canSeeInventory = permissions.inventory_view;
   const canSeeContacts = permissions.contacts_view || permissions.contacts_manage;
 
-  const accessibleModules = useMemo(
-    () => QUICK_MODULES.filter((m) => canAccessTab(m.tab, permissions)).slice(0, 8),
-    [permissions]
-  );
+  const accessibleModules = useMemo(() => {
+    const allowedMap = new Map(
+      QUICK_MODULES.filter((m) => canAccessTab(m.tab, permissions)).map((m) => [m.tab, m])
+    );
+    const ordered: QuickModuleDef[] = [];
+    for (const tab of layout.shortcutOrder) {
+      const mod = allowedMap.get(tab);
+      if (mod) ordered.push(mod);
+    }
+    return ordered.slice(0, 8);
+  }, [permissions, layout.shortcutOrder]);
 
   const metrics = useMemo(() => {
     const salesInvoices = state.invoices.filter((i) => i.type === 'sale');
@@ -144,14 +267,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       cards.push({
         label: 'جمع فروش کل',
         value: formatToman(metrics.totalSales),
-        sub: `${toPersianDigits(metrics.salesCount)} فاکتور فروش ثبت‌شده`,
+        sub: `${formatNumber(metrics.salesCount)} فاکتور فروش ثبت‌شده`,
       });
     }
     if (canSeePurchases) {
       cards.push({
         label: 'جمع خرید کالا',
         value: formatToman(metrics.totalPurchases),
-        sub: `${toPersianDigits(metrics.purchaseCount)} فاکتور خرید از فروشندگان`,
+        sub: `${formatNumber(metrics.purchaseCount)} فاکتور خرید از فروشندگان`,
       });
     }
     if (canSeeProfit) {
@@ -174,7 +297,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       cards.push({
         label: 'تنوع کالاهای تعریف‌شده',
         value: `${formatNumber(metrics.productCount)} قلم`,
-        sub: `کالاهای کمبود: ${toPersianDigits(state.products.filter((p) => p.stock <= p.minStock).length)}`,
+        sub: `کالاهای کمبود: ${formatNumber(state.products.filter((p) => p.stock <= p.minStock).length)}`,
       });
     }
     if (canSeeInventory && !canSeeSales && cards.length < 4) {
@@ -273,444 +396,713 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           ? 'grid-cols-1 sm:grid-cols-3'
           : 'grid-cols-1 sm:grid-cols-2 lg:grid-cols-4';
 
-  return (
-    <div className="space-y-6">
-      {/* Role-aware Welcome & Accessible Quick Modules Strip */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base sm:text-lg font-bold text-slate-900">
-              خوش آمدید، {currentUser.fullName}
-            </h2>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1">
-              <span>نقش کاربری: {roleLabel}</span>
-              <span aria-hidden="true">·</span>
-              <span>
-                {isAdmin
-                  ? 'دسترسی کامل مدیریت سیستم فعال است'
-                  : 'پیشخوان و منوها مطابق با مجوزهای شما نمایش داده شده‌اند'}
-              </span>
+  const isWidgetPermitted = (id: DashboardWidgetId): boolean => {
+    switch (id) {
+      case 'welcome_shortcuts':
+        return true;
+      case 'kpi_strip':
+        return kpiCards.length > 0;
+      case 'sales_chart':
+        return canSeeSales || canSeePurchases;
+      case 'low_stock':
+        return canSeeInventory;
+      case 'outstanding':
+        return canSeeContacts;
+      case 'recent_invoices':
+        return canSeeSales || canSeePurchases;
+    }
+  };
+
+  // Layout mutation helpers
+  const moveWidget = (id: DashboardWidgetId, direction: -1 | 1) => {
+    const arr = [...layout.widgets];
+    const idx = arr.findIndex((w) => w.id === id);
+    if (idx < 0) return;
+    const targetIdx = idx + direction;
+    if (targetIdx < 0 || targetIdx >= arr.length) return;
+    const [removed] = arr.splice(idx, 1);
+    arr.splice(targetIdx, 0, removed);
+    persistLayout({ ...layout, widgets: arr });
+  };
+
+  const reorderWidgetTo = (fromId: DashboardWidgetId, toId: DashboardWidgetId) => {
+    if (fromId === toId) return;
+    const arr = [...layout.widgets];
+    const fromIdx = arr.findIndex((w) => w.id === fromId);
+    const toIdx = arr.findIndex((w) => w.id === toId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [removed] = arr.splice(fromIdx, 1);
+    arr.splice(toIdx, 0, removed);
+    persistLayout({ ...layout, widgets: arr });
+  };
+
+  const toggleWidgetVisibility = (id: DashboardWidgetId) => {
+    const next = layout.widgets.map((w) => (w.id === id ? { ...w, visible: !w.visible } : w));
+    persistLayout({ ...layout, widgets: next });
+  };
+
+  const toggleWidgetSpan = (id: DashboardWidgetId) => {
+    const next = layout.widgets.map((w) =>
+      w.id === id ? { ...w, span: w.span === 'full' ? ('half' as const) : ('full' as const) } : w
+    );
+    persistLayout({ ...layout, widgets: next });
+  };
+
+  const reorderShortcutTo = (fromTab: ViewTab, toTab: ViewTab) => {
+    if (fromTab === toTab) return;
+    const arr = [...layout.shortcutOrder];
+    const fromIdx = arr.indexOf(fromTab);
+    const toIdx = arr.indexOf(toTab);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [removed] = arr.splice(fromIdx, 1);
+    arr.splice(toIdx, 0, removed);
+    persistLayout({ ...layout, shortcutOrder: arr });
+  };
+
+  const handleResetLayout = () => {
+    persistLayout({
+      widgets: DEFAULT_WIDGET_LAYOUT,
+      shortcutOrder: QUICK_MODULES.map((m) => m.tab),
+    });
+    notify('چیدمان پیشخوان به حالت پیش‌فرض بازنشانی شد.', 'info');
+  };
+
+  const hiddenWidgets = layout.widgets.filter((w) => !w.visible && isWidgetPermitted(w.id));
+  const visibleWidgets = layout.widgets.filter((w) => w.visible && isWidgetPermitted(w.id));
+
+  const renderWidgetBody = (id: DashboardWidgetId) => {
+    switch (id) {
+      case 'welcome_shortcuts':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4 h-full">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                  خوش آمدید، {currentUser.fullName}
+                </h2>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 mt-1">
+                  <span>نقش کاربری: {roleLabel}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {isAdmin
+                      ? 'دسترسی کامل مدیریت سیستم فعال است'
+                      : 'پیشخوان و منوها مطابق با مجوزهای شما نمایش داده شده‌اند'}
+                  </span>
+                </div>
+              </div>
+
+              {onOpenBackup && (isAdmin || permissions.settings_manage) && (
+                <button
+                  type="button"
+                  onClick={onOpenBackup}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <CloudUpload className="w-4 h-4" />
+                  <span>پشتیبان‌گیری (درایو / دراپ‌باکس / فلش)</span>
+                </button>
+              )}
+            </div>
+
+            {accessibleModules.length > 0 && (
+              <div className="space-y-2 pt-3 border-t border-slate-100">
+                {editMode && (
+                  <div className="text-[11px] text-teal-800 font-medium">
+                    برای تغییر ترتیب دکمه‌های میان‌بر، آن‌ها را با ماوس بکشید و رها کنید.
+                  </div>
+                )}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  {accessibleModules.map((mod) => {
+                    const Icon = mod.icon;
+                    const isOver = dragOverShortcutTab === mod.tab && draggingShortcutTab !== mod.tab;
+                    return (
+                      <button
+                        key={mod.tab}
+                        type="button"
+                        draggable={editMode}
+                        onDragStart={(e) => {
+                          if (!editMode) return;
+                          e.stopPropagation();
+                          setDraggingShortcutTab(mod.tab);
+                        }}
+                        onDragOver={(e) => {
+                          if (!editMode || !draggingShortcutTab) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setDragOverShortcutTab(mod.tab);
+                        }}
+                        onDrop={(e) => {
+                          if (!editMode || !draggingShortcutTab) return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          reorderShortcutTo(draggingShortcutTab, mod.tab);
+                          setDraggingShortcutTab(null);
+                          setDragOverShortcutTab(null);
+                        }}
+                        onDragEnd={() => {
+                          setDraggingShortcutTab(null);
+                          setDragOverShortcutTab(null);
+                        }}
+                        onClick={() => {
+                          if (!editMode) onNavigate(mod.tab);
+                        }}
+                        className={`text-right p-3 rounded-lg border transition-all flex items-start gap-2.5 ${
+                          editMode ? 'cursor-grab active:cursor-grabbing' : ''
+                        } ${
+                          isOver
+                            ? 'border-teal-600 bg-teal-50 ring-2 ring-teal-500/30'
+                            : 'border-slate-200/80 bg-slate-50/70 hover:bg-teal-50/60 hover:border-teal-300'
+                        }`}
+                      >
+                        {editMode ? (
+                          <GripVertical className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+                        ) : (
+                          <Icon className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="text-xs font-bold text-slate-900 truncate">{mod.label}</div>
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5">{mod.desc}</div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        );
+
+      case 'kpi_strip':
+        return (
+          <div
+            className={`bg-white border border-slate-200 rounded-xl grid ${kpiGridCols} divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-slate-200 h-full`}
+          >
+            {kpiCards.map((card) => (
+              <div key={card.label} className="p-5">
+                <div className="text-xs font-medium text-slate-500">{card.label}</div>
+                <div
+                  className={`mt-2 text-xl font-bold tabular-nums ${card.valueClass ?? 'text-slate-900'}`}
+                >
+                  {card.value}
+                </div>
+                <div className="mt-1.5 text-xs text-slate-500 tabular-nums">{card.sub}</div>
+              </div>
+            ))}
+          </div>
+        );
+
+      case 'sales_chart':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between h-full">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  {canSeeSales && canSeePurchases
+                    ? 'روند خرید و فروش ۷ روز اخیر'
+                    : canSeeSales
+                      ? 'روند فروش ۷ روز اخیر'
+                      : 'روند خرید ۷ روز اخیر'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                  {activeDayData.label}:{' '}
+                  {canSeeSales && `فروش ${formatToman(activeDayData.sales)}`}
+                  {canSeeSales && canSeePurchases && ' · '}
+                  {canSeePurchases && `خرید ${formatToman(activeDayData.purchases)}`}
+                </p>
+              </div>
+              <div className="flex items-center gap-4 text-xs text-slate-600 shrink-0">
+                {canSeeSales && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-teal-700" />
+                    <span>فروش</span>
+                  </span>
+                )}
+                {canSeePurchases && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-xs bg-slate-300" />
+                    <span>خرید</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="mt-6 h-56 flex items-end justify-between gap-2 sm:gap-4 px-1">
+              {chartData.rows.map((day) => {
+                const salesPct = Math.round((day.sales / chartData.maxVal) * 100);
+                const purchasePct = Math.round((day.purchases / chartData.maxVal) * 100);
+                const isSelected = activeDayData.date === day.date;
+
+                return (
+                  <button
+                    key={day.date}
+                    type="button"
+                    onMouseEnter={() => setHoveredDay(day.date)}
+                    onFocus={() => setHoveredDay(day.date)}
+                    className={`flex-1 h-full flex flex-col justify-end items-center gap-2 rounded-lg p-1.5 transition-colors ${
+                      isSelected ? 'bg-slate-50' : 'hover:bg-slate-50/70'
+                    }`}
+                  >
+                    <div className="w-full flex-1 flex items-end justify-center gap-1.5">
+                      {canSeeSales && (
+                        <div
+                          className="w-4 sm:w-5 bg-teal-700 rounded-t-sm transition-all duration-200"
+                          style={{
+                            height: `${day.sales > 0 ? Math.max(8, salesPct) : 2}%`,
+                            opacity: day.sales > 0 ? 1 : 0.2,
+                          }}
+                          title={`فروش: ${formatToman(day.sales)}`}
+                        />
+                      )}
+                      {canSeePurchases && (
+                        <div
+                          className="w-4 sm:w-5 bg-slate-300 rounded-t-sm transition-all duration-200"
+                          style={{
+                            height: `${day.purchases > 0 ? Math.max(8, purchasePct) : 2}%`,
+                            opacity: day.purchases > 0 ? 1 : 0.3,
+                          }}
+                          title={`خرید: ${formatToman(day.purchases)}`}
+                        />
+                      )}
+                    </div>
+                    <span className="text-[11px] font-medium text-slate-600 tabular-nums whitespace-nowrap">
+                      {day.label}
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           </div>
+        );
 
-          {onOpenBackup && (isAdmin || permissions.settings_manage) && (
+      case 'low_stock':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl flex flex-col h-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">هشدار کنترل موجودی انبار</h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  کالاهای ناموجود یا کمتر از نقطه سفارش
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('inventory')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
+              >
+                <span>انبار</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {lowStockProducts.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
+                <p className="text-sm font-semibold text-emerald-700">موجودی همه کالاها مطلوب است</p>
+                <p className="text-xs text-slate-500 mt-1">
+                  هیچ کالایی به نقطه سفارش یا اتمام موجودی نرسیده است.
+                </p>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 flex-1">
+                {lowStockProducts.slice(0, 5).map((prod) => {
+                  const isOut = prod.stock === 0;
+                  return (
+                    <div
+                      key={prod.id}
+                      className="px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-900 truncate">
+                          {prod.name}
+                        </div>
+                        <div className="text-xs mt-0.5 tabular-nums flex items-center gap-1.5">
+                          <span
+                            className={
+                              isOut
+                                ? 'text-red-700 font-semibold'
+                                : 'text-amber-700 font-semibold'
+                            }
+                          >
+                            {isOut
+                              ? 'ناموجود (۰)'
+                              : `موجودی: ${formatNumber(prod.stock)} ${prod.unit}`}
+                          </span>
+                          <span className="text-slate-300">·</span>
+                          <span className="text-slate-500">
+                            حداقل مجاز: {formatNumber(prod.minStock)}
+                          </span>
+                        </div>
+                      </div>
+                      {canSeePurchases && (
+                        <button
+                          type="button"
+                          onClick={() => onRestockProduct(prod.id)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <ShoppingBag className="w-3.5 h-3.5 text-teal-700" />
+                          <span>خرید</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+
+      case 'outstanding':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl flex flex-col h-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  حساب‌های باز (مطالبات و بدهی‌ها)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                  طلب:{' '}
+                  <span className="text-emerald-700 font-medium">
+                    {formatToman(outstandingAccounts.totalReceivable)}
+                  </span>
+                  {' · '}
+                  بدهی:{' '}
+                  <span className="text-red-700 font-medium">
+                    {formatToman(outstandingAccounts.totalPayable)}
+                  </span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate('contacts')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
+              >
+                <span>طرف‌حساب‌ها</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {outstandingAccounts.list.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center p-8 text-xs text-slate-500">
+                تمامی حساب‌های خریداران و فروشندگان تسویه شده است.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200 flex-1">
+                {outstandingAccounts.list.map(({ contact, balance }) => {
+                  const isDebtor = balance > 0;
+                  const allowQuickTx = isDebtor
+                    ? permissions.treasury_receipt
+                    : permissions.treasury_payment;
+                  return (
+                    <div
+                      key={contact.id}
+                      className="px-5 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-900 truncate">
+                          {contact.name}
+                        </div>
+                        <div
+                          className={`text-xs mt-0.5 font-medium ${
+                            isDebtor ? 'text-emerald-700' : 'text-red-700'
+                          }`}
+                        >
+                          {isDebtor ? 'بدهکار به ما (طلبکاریم)' : 'بستانکار (بدهکاریم)'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0">
+                        <span className="text-sm font-bold text-slate-900 tabular-nums">
+                          {formatToman(Math.abs(balance))}
+                        </span>
+                        {allowQuickTx && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onQuickTransaction(
+                                contact.id,
+                                isDebtor ? 'receipt' : 'payment',
+                                Math.abs(balance)
+                              )
+                            }
+                            className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
+                            title={isDebtor ? 'ثبت دریافت وجه' : 'ثبت پرداخت وجه'}
+                          >
+                            <Banknote className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+
+      case 'recent_invoices':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl flex flex-col overflow-hidden h-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  {canSeeSales && canSeePurchases
+                    ? 'آخرین فاکتورهای خرید و فروش'
+                    : canSeeSales
+                      ? 'آخرین فاکتورهای فروش'
+                      : 'آخرین فاکتورهای خرید'}
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  جهت مشاهده جزئیات یا چاپ، روی هر فاکتور کلیک کنید
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => onNavigate(canSeeSales ? 'sales' : 'purchases')}
+                className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
+              >
+                <span>همه فاکتورها</span>
+                <ArrowLeft className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {recentInvoices.length === 0 ? (
+              <div className="flex-1 flex items-center justify-center p-8 text-xs text-slate-500">
+                هنوز فاکتوری در این بخش ثبت نشده است.
+              </div>
+            ) : (
+              <div className="overflow-x-auto flex-1">
+                <table className="w-full text-xs text-right">
+                  <thead>
+                    <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <th className="py-2.5 px-4 whitespace-nowrap">شماره</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">نوع</th>
+                      <th className="py-2.5 px-4">طرف‌حساب</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">تاریخ</th>
+                      <th className="py-2.5 px-4 text-left whitespace-nowrap">مبلغ کل</th>
+                      <th className="py-2.5 px-4 whitespace-nowrap">وضعیت</th>
+                      <th className="py-2.5 px-3"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {recentInvoices.map((inv) => {
+                      const st = getInvoiceSettlementStatus(inv);
+                      return (
+                        <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
+                          <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                            {inv.invoiceNumber}
+                          </td>
+                          <td
+                            className={`py-3 px-4 font-medium whitespace-nowrap ${
+                              inv.type === 'sale' ? 'text-teal-700' : 'text-slate-600'
+                            }`}
+                          >
+                            {inv.type === 'sale' ? 'فروش' : 'خرید'}
+                          </td>
+                          <td className="py-3 px-4 font-medium text-slate-800 max-w-[160px] truncate">
+                            {inv.contactName}
+                          </td>
+                          <td className="py-3 px-4 text-slate-500 tabular-nums whitespace-nowrap">
+                            {formatJalaliDate(inv.date)}
+                          </td>
+                          <td className="py-3 px-4 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
+                            {formatToman(inv.totalAmount)}
+                          </td>
+                          <td
+                            className={`py-3 px-4 font-medium whitespace-nowrap ${
+                              st.tone === 'settled'
+                                ? 'text-emerald-700'
+                                : st.tone === 'partial'
+                                  ? 'text-amber-700'
+                                  : 'text-red-700'
+                            }`}
+                          >
+                            {st.label}
+                          </td>
+                          <td className="py-3 px-3 text-left">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewInvoice(inv)}
+                              className="p-1 text-slate-400 hover:text-teal-700 rounded transition-colors"
+                              title="مشاهده فاکتور"
+                            >
+                              <Eye className="w-4 h-4" />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Custom Layout Control Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs text-slate-500">
+          {editMode
+            ? 'حالت چیدمان دستی فعال است: بخش‌ها را با ماوس بکشید، اندازه عرض را تغییر دهید یا نمایش/مخفی‌سازی را انتخاب کنید.'
+            : 'برای مرتب‌سازی و چیدمان دلخواه صفحه اول از دکمه روبه‌رو استفاده کنید.'}
+        </div>
+        <div className="flex items-center gap-2">
+          {editMode && (
             <button
               type="button"
-              onClick={onOpenBackup}
-              className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              onClick={handleResetLayout}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-300 rounded-lg transition-colors"
             >
-              <CloudUpload className="w-4 h-4" />
-              <span>پشتیبان‌گیری (درایو / دراپ‌باکس / فلش)</span>
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>بازنشانی پیش‌فرض</span>
             </button>
           )}
+          <button
+            type="button"
+            onClick={() => setEditMode((v) => !v)}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold rounded-lg border transition-colors ${
+              editMode
+                ? 'bg-teal-700 text-white border-teal-700 hover:bg-teal-800'
+                : 'bg-white text-slate-800 border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            {editMode ? (
+              <>
+                <Check className="w-3.5 h-3.5" />
+                <span>ذخیره و پایان چیدمان</span>
+              </>
+            ) : (
+              <>
+                <LayoutGrid className="w-3.5 h-3.5 text-teal-700" />
+                <span>مرتب‌سازی و چیدمان دستی</span>
+              </>
+            )}
+          </button>
         </div>
-
-        {accessibleModules.length > 0 && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-3 border-t border-slate-100">
-            {accessibleModules.map((mod) => {
-              const Icon = mod.icon;
-              return (
-                <button
-                  key={mod.tab}
-                  type="button"
-                  onClick={() => onNavigate(mod.tab)}
-                  className="text-right p-3 rounded-lg border border-slate-200/80 bg-slate-50/70 hover:bg-teal-50/60 hover:border-teal-300 transition-colors flex items-start gap-2.5"
-                >
-                  <Icon className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-slate-900 truncate">{mod.label}</div>
-                    <div className="text-[11px] text-slate-500 truncate mt-0.5">{mod.desc}</div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        )}
       </div>
 
-      {/* Permission-Filtered KPI Strip */}
-      {kpiCards.length > 0 && (
-        <div
-          className={`bg-white border border-slate-200 rounded-xl grid ${kpiGridCols} divide-y sm:divide-y-0 sm:divide-x sm:divide-x-reverse divide-slate-200`}
-        >
-          {kpiCards.map((card) => (
-            <div key={card.label} className="p-5">
-              <div className="text-xs font-medium text-slate-500">{card.label}</div>
-              <div
-                className={`mt-2 text-xl font-bold tabular-nums ${card.valueClass ?? 'text-slate-900'}`}
-              >
-                {card.value}
-              </div>
-              <div className="mt-1.5 text-xs text-slate-500 tabular-nums">{card.sub}</div>
-            </div>
+      {/* Hidden Widgets Recovery Strip (only in Edit Mode) */}
+      {editMode && hiddenWidgets.length > 0 && (
+        <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 flex flex-wrap items-center gap-2 text-xs">
+          <span className="font-semibold text-amber-900 ml-1">بخش‌های مخفی‌شده:</span>
+          {hiddenWidgets.map((w) => (
+            <button
+              key={w.id}
+              type="button"
+              onClick={() => toggleWidgetVisibility(w.id)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-amber-300 hover:bg-amber-50 text-slate-800 rounded-lg font-medium transition-colors"
+            >
+              <Eye className="w-3.5 h-3.5 text-teal-700" />
+              <span>نمایش «{WIDGET_LABELS[w.id]}»</span>
+            </button>
           ))}
         </div>
       )}
 
-      {/* Primary Row: Trend Chart + Low Stock Alerts */}
-      {(canSeeSales || canSeePurchases || canSeeInventory) && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-          {(canSeeSales || canSeePurchases) && (
+      {/* Draggable & Resizable Responsive Widget Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+        {visibleWidgets.map((widget, idx) => {
+          const isOver = dragOverWidgetId === widget.id && draggingWidgetId !== widget.id;
+          const colSpanClass = widget.span === 'full' ? 'lg:col-span-12' : 'lg:col-span-6';
+          return (
             <div
-              className={`${
-                canSeeInventory ? 'lg:col-span-7' : 'lg:col-span-12'
-              } bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between`}
+              key={widget.id}
+              draggable={editMode}
+              onDragStart={() => {
+                if (!editMode) return;
+                setDraggingWidgetId(widget.id);
+              }}
+              onDragOver={(e) => {
+                if (!editMode || !draggingWidgetId) return;
+                e.preventDefault();
+                setDragOverWidgetId(widget.id);
+              }}
+              onDrop={(e) => {
+                if (!editMode || !draggingWidgetId) return;
+                e.preventDefault();
+                reorderWidgetTo(draggingWidgetId, widget.id);
+                setDraggingWidgetId(null);
+                setDragOverWidgetId(null);
+              }}
+              onDragEnd={() => {
+                setDraggingWidgetId(null);
+                setDragOverWidgetId(null);
+              }}
+              className={`${colSpanClass} flex flex-col gap-1.5 rounded-xl transition-all ${
+                isOver ? 'ring-2 ring-teal-500 ring-offset-2' : ''
+              } ${draggingWidgetId === widget.id ? 'opacity-60' : ''}`}
             >
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-4 border-b border-slate-100">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    {canSeeSales && canSeePurchases
-                      ? 'روند خرید و فروش ۷ روز اخیر'
-                      : canSeeSales
-                        ? 'روند فروش ۷ روز اخیر'
-                        : 'روند خرید ۷ روز اخیر'}
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                    {activeDayData.label}:{' '}
-                    {canSeeSales && `فروش ${formatToman(activeDayData.sales)}`}
-                    {canSeeSales && canSeePurchases && ' · '}
-                    {canSeePurchases && `خرید ${formatToman(activeDayData.purchases)}`}
-                  </p>
-                </div>
-                <div className="flex items-center gap-4 text-xs text-slate-600 shrink-0">
-                  {canSeeSales && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-xs bg-teal-700" />
-                      <span>فروش</span>
-                    </span>
-                  )}
-                  {canSeePurchases && (
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-xs bg-slate-300" />
-                      <span>خرید</span>
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              <div className="mt-6 h-56 flex items-end justify-between gap-2 sm:gap-4 px-1">
-                {chartData.rows.map((day) => {
-                  const salesPct = Math.round((day.sales / chartData.maxVal) * 100);
-                  const purchasePct = Math.round((day.purchases / chartData.maxVal) * 100);
-                  const isSelected = activeDayData.date === day.date;
-
-                  return (
+              {editMode && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-slate-800 text-white rounded-lg text-[11px] cursor-grab active:cursor-grabbing">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <GripVertical className="w-4 h-4 text-teal-300 shrink-0" />
+                    <span className="font-bold truncate">{WIDGET_LABELS[widget.id]}</span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
-                      key={day.date}
                       type="button"
-                      onMouseEnter={() => setHoveredDay(day.date)}
-                      onFocus={() => setHoveredDay(day.date)}
-                      className={`flex-1 h-full flex flex-col justify-end items-center gap-2 rounded-lg p-1.5 transition-colors ${
-                        isSelected ? 'bg-slate-50' : 'hover:bg-slate-50/70'
-                      }`}
+                      onClick={() => moveWidget(widget.id, -1)}
+                      disabled={idx === 0}
+                      className="p-1 hover:bg-slate-700 rounded disabled:opacity-30"
+                      title="انتقال به بالا"
                     >
-                      <div className="w-full flex-1 flex items-end justify-center gap-1.5">
-                        {canSeeSales && (
-                          <div
-                            className="w-4 sm:w-5 bg-teal-700 rounded-t-sm transition-all duration-200"
-                            style={{
-                              height: `${day.sales > 0 ? Math.max(8, salesPct) : 2}%`,
-                              opacity: day.sales > 0 ? 1 : 0.2,
-                            }}
-                            title={`فروش: ${formatToman(day.sales)}`}
-                          />
-                        )}
-                        {canSeePurchases && (
-                          <div
-                            className="w-4 sm:w-5 bg-slate-300 rounded-t-sm transition-all duration-200"
-                            style={{
-                              height: `${day.purchases > 0 ? Math.max(8, purchasePct) : 2}%`,
-                              opacity: day.purchases > 0 ? 1 : 0.3,
-                            }}
-                            title={`خرید: ${formatToman(day.purchases)}`}
-                          />
-                        )}
-                      </div>
-                      <span className="text-[11px] font-medium text-slate-600 tabular-nums whitespace-nowrap">
-                        {day.label}
-                      </span>
+                      <ArrowUp className="w-3.5 h-3.5" />
                     </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {canSeeInventory && (
-            <div
-              className={`${
-                canSeeSales || canSeePurchases ? 'lg:col-span-5' : 'lg:col-span-12'
-              } bg-white border border-slate-200 rounded-xl flex flex-col`}
-            >
-              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">هشدار کنترل موجودی انبار</h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    کالاهای ناموجود یا کمتر از نقطه سفارش
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('inventory')}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
-                >
-                  <span>انبار</span>
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {lowStockProducts.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
-                  <p className="text-sm font-semibold text-emerald-700">موجودی همه کالاها مطلوب است</p>
-                  <p className="text-xs text-slate-500 mt-1">
-                    هیچ کالایی به نقطه سفارش یا اتمام موجودی نرسیده است.
-                  </p>
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200 flex-1">
-                  {lowStockProducts.slice(0, 5).map((prod) => {
-                    const isOut = prod.stock === 0;
-                    return (
-                      <div
-                        key={prod.id}
-                        className="px-5 py-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-900 truncate">
-                            {prod.name}
-                          </div>
-                          <div className="text-xs mt-0.5 tabular-nums flex items-center gap-1.5">
-                            <span
-                              className={
-                                isOut
-                                  ? 'text-red-700 font-semibold'
-                                  : 'text-amber-700 font-semibold'
-                              }
-                            >
-                              {isOut
-                                ? 'ناموجود (۰)'
-                                : `موجودی: ${toPersianDigits(prod.stock)} ${prod.unit}`}
-                            </span>
-                            <span className="text-slate-300">·</span>
-                            <span className="text-slate-500">
-                              حداقل مجاز: {toPersianDigits(prod.minStock)}
-                            </span>
-                          </div>
-                        </div>
-                        {canSeePurchases && (
-                          <button
-                            type="button"
-                            onClick={() => onRestockProduct(prod.id)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
-                          >
-                            <ShoppingBag className="w-3.5 h-3.5 text-teal-700" />
-                            <span>خرید</span>
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
+                    <button
+                      type="button"
+                      onClick={() => moveWidget(widget.id, 1)}
+                      disabled={idx === visibleWidgets.length - 1}
+                      className="p-1 hover:bg-slate-700 rounded disabled:opacity-30"
+                      title="انتقال به پایین"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleWidgetSpan(widget.id)}
+                      className="inline-flex items-center gap-1 px-2 py-1 hover:bg-slate-700 rounded"
+                      title="تغییر عرض کارت"
+                    >
+                      {widget.span === 'full' ? (
+                        <>
+                          <Columns2 className="w-3.5 h-3.5" />
+                          <span>نیم‌عرض</span>
+                        </>
+                      ) : (
+                        <>
+                          <Square className="w-3.5 h-3.5" />
+                          <span>تمام‌عرض</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleWidgetVisibility(widget.id)}
+                      className="p-1 hover:bg-rose-700 rounded text-rose-200 hover:text-white"
+                      title="مخفی کردن بخش"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
               )}
+              <div className="flex-1 min-w-0">{renderWidgetBody(widget.id)}</div>
             </div>
-          )}
-        </div>
-      )}
+          );
+        })}
+      </div>
 
-      {/* Secondary Row: Outstanding Balances + Recent Invoices */}
-      {(canSeeContacts || canSeeSales || canSeePurchases) && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
-          {canSeeContacts && (
-            <div
-              className={`${
-                canSeeSales || canSeePurchases ? 'lg:col-span-5' : 'lg:col-span-12'
-              } bg-white border border-slate-200 rounded-xl flex flex-col`}
-            >
-              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    حساب‌های باز (مطالبات و بدهی‌ها)
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
-                    طلب:{' '}
-                    <span className="text-emerald-700 font-medium">
-                      {formatToman(outstandingAccounts.totalReceivable)}
-                    </span>
-                    {' · '}
-                    بدهی:{' '}
-                    <span className="text-red-700 font-medium">
-                      {formatToman(outstandingAccounts.totalPayable)}
-                    </span>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate('contacts')}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
-                >
-                  <span>طرف‌حساب‌ها</span>
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {outstandingAccounts.list.length === 0 ? (
-                <div className="flex-1 flex items-center justify-center p-8 text-xs text-slate-500">
-                  تمامی حساب‌های خریداران و فروشندگان تسویه شده است.
-                </div>
-              ) : (
-                <div className="divide-y divide-slate-200 flex-1">
-                  {outstandingAccounts.list.map(({ contact, balance }) => {
-                    const isDebtor = balance > 0;
-                    const allowQuickTx = isDebtor
-                      ? permissions.treasury_receipt
-                      : permissions.treasury_payment;
-                    return (
-                      <div
-                        key={contact.id}
-                        className="px-5 py-3 flex items-center justify-between gap-3 hover:bg-slate-50/70 transition-colors"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-900 truncate">
-                            {contact.name}
-                          </div>
-                          <div
-                            className={`text-xs mt-0.5 font-medium ${
-                              isDebtor ? 'text-emerald-700' : 'text-red-700'
-                            }`}
-                          >
-                            {isDebtor ? 'بدهکار به ما (طلبکاریم)' : 'بستانکار (بدهکاریم)'}
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-3 shrink-0">
-                          <span className="text-sm font-bold text-slate-900 tabular-nums">
-                            {formatToman(Math.abs(balance))}
-                          </span>
-                          {allowQuickTx && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onQuickTransaction(
-                                  contact.id,
-                                  isDebtor ? 'receipt' : 'payment',
-                                  Math.abs(balance)
-                                )
-                              }
-                              className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
-                              title={isDebtor ? 'ثبت دریافت وجه' : 'ثبت پرداخت وجه'}
-                            >
-                              <Banknote className="w-4 h-4" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          {(canSeeSales || canSeePurchases) && (
-            <div
-              className={`${
-                canSeeContacts ? 'lg:col-span-7' : 'lg:col-span-12'
-              } bg-white border border-slate-200 rounded-xl flex flex-col overflow-hidden`}
-            >
-              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-bold text-slate-900">
-                    {canSeeSales && canSeePurchases
-                      ? 'آخرین فاکتورهای خرید و فروش'
-                      : canSeeSales
-                        ? 'آخرین فاکتورهای فروش'
-                        : 'آخرین فاکتورهای خرید'}
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    جهت مشاهده جزئیات یا چاپ، روی هر فاکتور کلیک کنید
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onNavigate(canSeeSales ? 'sales' : 'purchases')}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
-                >
-                  <span>همه فاکتورها</span>
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {recentInvoices.length === 0 ? (
-                <div className="flex-1 flex items-center justify-center p-8 text-xs text-slate-500">
-                  هنوز فاکتوری در این بخش ثبت نشده است.
-                </div>
-              ) : (
-                <div className="overflow-x-auto flex-1">
-                  <table className="w-full text-xs text-right">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
-                        <th className="py-2.5 px-4 whitespace-nowrap">شماره</th>
-                        <th className="py-2.5 px-4 whitespace-nowrap">نوع</th>
-                        <th className="py-2.5 px-4">طرف‌حساب</th>
-                        <th className="py-2.5 px-4 whitespace-nowrap">تاریخ</th>
-                        <th className="py-2.5 px-4 text-left whitespace-nowrap">مبلغ کل</th>
-                        <th className="py-2.5 px-4 whitespace-nowrap">وضعیت</th>
-                        <th className="py-2.5 px-3"></th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {recentInvoices.map((inv) => {
-                        const st = getInvoiceSettlementStatus(inv);
-                        return (
-                          <tr key={inv.id} className="hover:bg-slate-50/80 transition-colors">
-                            <td className="py-3 px-4 font-semibold text-slate-900 tabular-nums whitespace-nowrap">
-                              {inv.invoiceNumber}
-                            </td>
-                            <td
-                              className={`py-3 px-4 font-medium whitespace-nowrap ${
-                                inv.type === 'sale' ? 'text-teal-700' : 'text-slate-600'
-                              }`}
-                            >
-                              {inv.type === 'sale' ? 'فروش' : 'خرید'}
-                            </td>
-                            <td className="py-3 px-4 font-medium text-slate-800 max-w-[160px] truncate">
-                              {inv.contactName}
-                            </td>
-                            <td className="py-3 px-4 text-slate-500 tabular-nums whitespace-nowrap">
-                              {formatJalaliDate(inv.date)}
-                            </td>
-                            <td className="py-3 px-4 text-left font-bold text-slate-900 tabular-nums whitespace-nowrap">
-                              {formatToman(inv.totalAmount)}
-                            </td>
-                            <td
-                              className={`py-3 px-4 font-medium whitespace-nowrap ${
-                                st.tone === 'settled'
-                                  ? 'text-emerald-700'
-                                  : st.tone === 'partial'
-                                    ? 'text-amber-700'
-                                    : 'text-red-700'
-                              }`}
-                            >
-                              {st.label}
-                            </td>
-                            <td className="py-3 px-3 text-left">
-                              <button
-                                type="button"
-                                onClick={() => setPreviewInvoice(inv)}
-                                className="p-1 text-slate-400 hover:text-teal-700 rounded transition-colors"
-                                title="مشاهده فاکتور"
-                              >
-                                <Eye className="w-4 h-4" />
-                              </button>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          )}
+      {visibleWidgets.length === 0 && (
+        <div className="bg-white border border-slate-200 rounded-xl p-10 text-center space-y-3">
+          <p className="text-sm font-semibold text-slate-700">همه بخش‌های پیشخوان مخفی شده‌اند.</p>
+          <button
+            type="button"
+            onClick={handleResetLayout}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>بازنشانی چیدمان پیش‌فرض</span>
+          </button>
         </div>
       )}
 

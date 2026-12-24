@@ -16,6 +16,7 @@ import {
   computeContactBalance,
   computeContactLedger,
   formatJalaliDate,
+  formatNumber,
   formatToman,
   getRoleLabel,
   toPersianDigits,
@@ -218,13 +219,13 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">تعداد خریداران</div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {toPersianDigits(summary.buyers)} <span className="text-xs font-normal text-slate-500">شخص / فروشگاه</span>
+            {formatNumber(summary.buyers)} <span className="text-xs font-normal text-slate-500">شخص / فروشگاه</span>
           </div>
         </div>
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">تعداد فروشندگان (تأمین‌کنندگان)</div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {toPersianDigits(summary.sellers)} <span className="text-xs font-normal text-slate-500">تأمین‌کننده</span>
+            {formatNumber(summary.sellers)} <span className="text-xs font-normal text-slate-500">تأمین‌کننده</span>
           </div>
         </div>
         <div className="p-5">
@@ -375,7 +376,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
                         <span className="inline-block text-right">{toPersianDigits(contact.phone)}</span>
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-500 tabular-nums whitespace-nowrap">
-                        {toPersianDigits(salesCount)} فروش · {toPersianDigits(purchaseCount)} خرید
+                        {formatNumber(salesCount)} فروش · {formatNumber(purchaseCount)} خرید
                       </td>
                       <td className="py-3 px-4 text-left font-semibold text-slate-900 tabular-nums whitespace-nowrap">
                         {formatToman(Math.abs(balance))}

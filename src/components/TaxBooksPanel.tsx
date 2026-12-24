@@ -694,7 +694,7 @@ export const TaxBooksPanel: React.FC<TaxBooksPanelProps> = ({
                   <span>{journalTotals.balanced ? 'تراز کامل (اختلاف صفر)' : `اختلاف: ${formatToman(Math.abs(journalTotals.diff))}`}</span>
                 </div>
               </div>
-              <span className="text-xs text-slate-500 tabular-nums">{toPersianDigits(journalRows.length)} آرتیکل</span>
+              <span className="text-xs text-slate-500 tabular-nums">{formatNumber(journalRows.length)} آرتیکل</span>
             </div>
           </div>
 
@@ -781,7 +781,7 @@ export const TaxBooksPanel: React.FC<TaxBooksPanelProps> = ({
                         <tr className="hover:bg-slate-50">
                           <td className="py-3 px-4 font-bold tabular-nums text-slate-800">{toPersianDigits(g.code)}</td>
                           <td className="py-3 px-4 font-semibold text-slate-900">{g.name}</td>
-                          <td className="py-3 px-4 text-center tabular-nums">{toPersianDigits(g.lineCount)}</td>
+                          <td className="py-3 px-4 text-center tabular-nums">{formatNumber(g.lineCount)}</td>
                           <td className="py-3 px-4 text-left tabular-nums">{formatNumber(g.debit)}</td>
                           <td className="py-3 px-4 text-left tabular-nums">{formatNumber(g.credit)}</td>
                           <td className="py-3 px-4 text-left font-semibold tabular-nums text-teal-800">{net > 0 ? formatNumber(net) : '—'}</td>

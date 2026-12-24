@@ -4,12 +4,14 @@ import {
   CreditCard,
   KeyRound,
   Landmark,
+  Monitor,
   Pencil,
   Plus,
   RotateCcw,
   Save,
   Search,
   ShieldCheck,
+  Smartphone,
   Trash2,
   UserCog,
   Users,
@@ -20,10 +22,11 @@ import type {
   FinancialAccount,
   FinancialAccountType,
   PermissionMap,
+  UserDeviceMode,
   UserGroup,
   UserPermissionMode,
 } from '../types/store';
-import { toPersianDigits } from '../utils/format';
+import { formatNumber, toPersianDigits } from '../utils/format';
 import {
   buildAllPermissions,
   countEnabledPermissions,
@@ -79,6 +82,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
   const [uPhone, setUPhone] = useState('');
   const [uEmail, setUEmail] = useState('');
   const [uGroupId, setUGroupId] = useState('');
+  const [uDeviceMode, setUDeviceMode] = useState<UserDeviceMode>('desktop');
   const [uIsActive, setUIsActive] = useState(true);
   const [uNotes, setUNotes] = useState('');
   const [uCashIds, setUCashIds] = useState<string[]>([]);
@@ -164,6 +168,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
     setUPhone('');
     setUEmail('');
     setUGroupId(defaultGrp?.id ?? '');
+    setUDeviceMode('desktop');
     setUIsActive(true);
     setUNotes('');
     setUCashIds(defCash ? [defCash.id] : []);
@@ -189,6 +194,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
     setUPhone(u.phone);
     setUEmail(u.email ?? '');
     setUGroupId(u.groupId);
+    setUDeviceMode(u.deviceMode ?? 'desktop');
     setUIsActive(u.isActive);
     setUNotes(u.notes ?? '');
     setUCashIds([...u.allowedCashAccountIds]);
@@ -284,6 +290,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
       phone: uPhone.trim(),
       email: uEmail.trim() || undefined,
       groupId: uGroupId,
+      deviceMode: uDeviceMode,
       isActive: uIsActive,
       allowedCashAccountIds: uCashIds,
       allowedPosBankIds: uPosIds,
@@ -490,32 +497,32 @@ export const UsersView: React.FC<UsersViewProps> = ({
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">کاربران تعریف‌شده</div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {toPersianDigits(state.users.filter((u) => u.isActive).length)}
+            {formatNumber(state.users.filter((u) => u.isActive).length)}
             <span className="text-xs font-normal text-slate-500 mr-1.5">
-              فعال از {toPersianDigits(state.users.length)} کاربر
+              فعال از {formatNumber(state.users.length)} کاربر
             </span>
           </div>
         </div>
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">گروه‌های کاربری</div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {toPersianDigits(state.userGroups.length)}{' '}
+            {formatNumber(state.userGroups.length)}{' '}
             <span className="text-xs font-normal text-slate-500">گروه</span>
           </div>
         </div>
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">صندوق‌های نقدی</div>
           <div className="mt-2 text-2xl font-bold text-teal-800 tabular-nums">
-            {toPersianDigits(cashAccounts.length)}{' '}
+            {formatNumber(cashAccounts.length)}{' '}
             <span className="text-xs font-normal text-slate-500">حساب</span>
           </div>
         </div>
         <div className="p-5">
           <div className="text-xs font-medium text-slate-500">بانک‌های پوز و کارت‌به‌کارت</div>
           <div className="mt-2 text-2xl font-bold text-slate-900 tabular-nums">
-            {toPersianDigits(posBanks.length + c2cBanks.length)}{' '}
+            {formatNumber(posBanks.length + c2cBanks.length)}{' '}
             <span className="text-xs font-normal text-slate-500">
-              ({toPersianDigits(posBanks.length)} پوز · {toPersianDigits(c2cBanks.length)} کارت‌به‌کارت)
+              ({formatNumber(posBanks.length)} پوز · {formatNumber(c2cBanks.length)} کارت‌به‌کارت)
             </span>
           </div>
         </div>
@@ -639,6 +646,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
                       <th className="py-3 px-4 whitespace-nowrap">کد</th>
                       <th className="py-3 px-4">نام و نام کاربری</th>
                       <th className="py-3 px-4 whitespace-nowrap">گروه کاربری</th>
+                      <th className="py-3 px-4 whitespace-nowrap">نوع رابط کاربری</th>
                       <th className="py-3 px-4 whitespace-nowrap">دسترسی به حساب‌ها</th>
                       <th className="py-3 px-4 whitespace-nowrap">حالت و تعداد مجوزها</th>
                       <th className="py-3 px-4 whitespace-nowrap">وضعیت</th>
@@ -666,16 +674,35 @@ export const UsersView: React.FC<UsersViewProps> = ({
                           <td className="py-3 px-4 text-xs font-medium text-slate-700 whitespace-nowrap">
                             {grp?.name ?? '—'}
                           </td>
+                          <td className="py-3 px-4 text-xs whitespace-nowrap">
+                            <span
+                              className={`inline-flex items-center gap-1.5 font-semibold ${
+                                u.deviceMode === 'mobile' ? 'text-teal-800' : 'text-slate-700'
+                              }`}
+                            >
+                              {u.deviceMode === 'mobile' ? (
+                                <>
+                                  <Smartphone className="w-3.5 h-3.5 shrink-0" />
+                                  <span>موبایل</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Monitor className="w-3.5 h-3.5 shrink-0 text-slate-500" />
+                                  <span>سیستم (ویندوز)</span>
+                                </>
+                              )}
+                            </span>
+                          </td>
                           <td className="py-3 px-4">
                             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-600 tabular-nums">
                               <span>
-                                صندوق: <strong className="text-slate-900">{toPersianDigits(u.allowedCashAccountIds.length)}</strong>
+                                صندوق: <strong className="text-slate-900">{formatNumber(u.allowedCashAccountIds.length)}</strong>
                               </span>
                               <span>
-                                پوز: <strong className="text-slate-900">{toPersianDigits(u.allowedPosBankIds.length)}</strong>
+                                پوز: <strong className="text-slate-900">{formatNumber(u.allowedPosBankIds.length)}</strong>
                               </span>
                               <span>
-                                کارت‌به‌کارت: <strong className="text-slate-900">{toPersianDigits(u.allowedCardToCardBankIds.length)}</strong>
+                                کارت‌به‌کارت: <strong className="text-slate-900">{formatNumber(u.allowedCardToCardBankIds.length)}</strong>
                               </span>
                             </div>
                           </td>
@@ -1137,7 +1164,48 @@ export const UsersView: React.FC<UsersViewProps> = ({
                     ))}
                   </select>
                 </div>
-                <div className="flex items-end pb-1">
+                <div className="sm:col-span-2 space-y-2 pt-1">
+                  <div className="text-xs font-semibold text-slate-700">
+                    نوع دستگاه / رابط کاربری هنگام ورود *
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setUDeviceMode('desktop')}
+                      className={`flex items-center gap-3 p-3 rounded-lg border text-right transition-colors ${
+                        uDeviceMode === 'desktop'
+                          ? 'bg-teal-50 border-teal-600 text-teal-900'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Monitor className="w-5 h-5 shrink-0 text-teal-700" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold">سیستم (دسکتاپ / ویندوز)</div>
+                        <div className="text-[11px] opacity-80">
+                          نمایش منوی کامل کناری و جداول گسترده
+                        </div>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUDeviceMode('mobile')}
+                      className={`flex items-center gap-3 p-3 rounded-lg border text-right transition-colors ${
+                        uDeviceMode === 'mobile'
+                          ? 'bg-teal-50 border-teal-600 text-teal-900'
+                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <Smartphone className="w-5 h-5 shrink-0 text-teal-700" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold">موبایل (تلفن همراه)</div>
+                        <div className="text-[11px] opacity-80">
+                          نمایش فشرده موبایل با نوار ناوبری پایین صفحه
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+                </div>
+                <div className="flex items-end pb-1 sm:col-span-2">
                   <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
                     <input
                       type="checkbox"

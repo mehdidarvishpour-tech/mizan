@@ -399,8 +399,8 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
             <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-base sm:text-lg font-bold text-slate-900">{title}</h2>
               <span className="text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md tabular-nums">
-                {toPersianDigits(processedRows.length)} ردیف
-                {processedRows.length !== rows.length && ` از ${toPersianDigits(rows.length)}`}
+                {formatNumber(processedRows.length)} ردیف
+                {processedRows.length !== rows.length && ` از ${formatNumber(rows.length)}`}
               </span>
             </div>
             {description && <p className="text-xs text-slate-500 mt-1">{description}</p>}
@@ -516,7 +516,7 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
             <span>شرط‌ها و فیلتر</span>
             {filterRules.length > 0 && (
               <span className="px-1.5 py-0.5 text-[10px] font-bold bg-teal-700 text-white rounded-full tabular-nums leading-none">
-                {toPersianDigits(filterRules.length)}
+                {formatNumber(filterRules.length)}
               </span>
             )}
           </button>
@@ -539,7 +539,7 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
             <span>مرتب‌سازی</span>
             {sortRules.length > 0 && (
               <span className="px-1.5 py-0.5 text-[10px] font-bold bg-teal-700 text-white rounded-full tabular-nums leading-none">
-                {toPersianDigits(sortRules.length)}
+                {formatNumber(sortRules.length)}
               </span>
             )}
           </button>
@@ -1070,7 +1070,7 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
                 <option value={0}>همه</option>
               </select>
               <span className="text-slate-400 mr-2">
-                مجموع {toPersianDigits(processedRows.length)} ردیف
+                مجموع {formatNumber(processedRows.length)} ردیف
               </span>
             </div>
 

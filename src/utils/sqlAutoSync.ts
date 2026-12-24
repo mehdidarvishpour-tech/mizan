@@ -5,6 +5,7 @@ import {
   type SqlDiagnosticError,
 } from '../../shared/sqlSchema';
 import type { StoreState } from '../types/store';
+import { recordTableSavesBatch } from './systemDiagnostics';
 
 const SQL_OUTBOX_KEY = 'mizan_sql_outbox_v1';
 const SQL_META_KEY = 'mizan_sql_meta_v1';
@@ -285,6 +286,32 @@ export async function flushSqlOutbox(): Promise<{
         delete outbox[k];
       }
       saveOutboxMap(outbox);
+      // Record per-table SQL save audit entry for Control Room
+      const byCol = new Map<string, { count: number; bytes: number; op: 'upsert' | 'delete' }>();
+      for (const ch of changes) {
+        const cur = byCol.get(ch.collectionKey) ?? { count: 0, bytes: 0, op: 'upsert' };
+        cur.count += 1;
+        cur.op = ch.op === 'delete' ? 'delete' : 'upsert';
+        try {
+          cur.bytes += ch.payload ? JSON.stringify(ch.payload).length * 2 : 0;
+        } catch {
+          // ignore
+        }
+        byCol.set(ch.collectionKey, cur);
+      }
+      if (byCol.size > 0) {
+        recordTableSavesBatch(
+          Array.from(byCol.entries()).map(([collectionKey, info]) => ({
+            collectionKey,
+            operation: info.count > 20 ? 'sync' : info.op,
+            destination: 'sql' as const,
+            changedCount: info.count,
+            recordCount: info.count,
+            bytes: info.bytes,
+            operator: changes[0]?.updatedBy || 'سیستم',
+          }))
+        );
+      }
       const appliedNow = Number(data.applied) || chunkKeys.length;
       totalFlushed += appliedNow;
       meta.lastSyncAt = data.lastSyncAt || new Date().toISOString();

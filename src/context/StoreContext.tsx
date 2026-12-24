@@ -71,7 +71,7 @@ import {
   type RemoteDelta,
   subscribeWorkspaceCollections,
 } from '../utils/cloudSync';
-import { recordSaveFailure, recordSaveSuccess } from '../utils/systemDiagnostics';
+import { recordSaveFailure, recordSaveSuccess, recordTableSavesBatch } from '../utils/systemDiagnostics';
 import {
   getNextTransferNumber,
   isNonSellableDestination,
@@ -797,18 +797,80 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       scheduleFlush(firebaseUser);
     }
 
+    // Compute per-table diff summary for the Control Room audit log & SQL outbox
+    const operatorName = getOperatorName();
+    const prevBase = prevSqlFpRef.current ?? buildSqlFingerprints(state);
+    const nextBase = buildSqlFingerprints(state);
+    const rawStateMap = state as unknown as Record<string, unknown>;
+    const tableDeltas = new Map<string, { upserts: number; deletes: number }>();
+
+    for (const [k, hash] of nextBase.entries()) {
+      if (prevBase.get(k) !== hash) {
+        const sep = k.indexOf('::');
+        if (sep > 0) {
+          const col = k.slice(0, sep);
+          const cur = tableDeltas.get(col) ?? { upserts: 0, deletes: 0 };
+          cur.upserts += 1;
+          tableDeltas.set(col, cur);
+        }
+      }
+    }
+    for (const k of prevBase.keys()) {
+      if (!nextBase.has(k)) {
+        const sep = k.indexOf('::');
+        if (sep > 0) {
+          const col = k.slice(0, sep);
+          const cur = tableDeltas.get(col) ?? { upserts: 0, deletes: 0 };
+          cur.deletes += 1;
+          tableDeltas.set(col, cur);
+        }
+      }
+    }
+
+    if (tableDeltas.size > 0) {
+      const logEntries: Array<{
+        collectionKey: string;
+        operation: 'upsert' | 'delete';
+        destination: 'localStorage';
+        changedCount: number;
+        recordCount: number;
+        bytes: number;
+        operator: string;
+      }> = [];
+      tableDeltas.forEach((delta, collectionKey) => {
+        const val = rawStateMap[collectionKey];
+        const recordCount = Array.isArray(val) ? val.length : val ? 1 : 0;
+        let bytes = 0;
+        try {
+          bytes = JSON.stringify(val ?? '').length * 2;
+        } catch {
+          bytes = 0;
+        }
+        logEntries.push({
+          collectionKey,
+          operation: delta.upserts > 0 ? 'upsert' : 'delete',
+          destination: 'localStorage',
+          changedCount: delta.upserts + delta.deletes,
+          recordCount,
+          bytes,
+          operator: operatorName,
+        });
+      });
+      recordTableSavesBatch(logEntries);
+    }
+
     // Mirror changes into durable SQL outbox whenever connected to a SQL server
     if (!prevSqlFpRef.current) {
-      prevSqlFpRef.current = buildSqlFingerprints(state);
+      prevSqlFpRef.current = nextBase;
     } else if (sqlStatusRef.current.connected) {
-      const sqlDiff = diffStateIntoSqlOutbox(prevSqlFpRef.current, state, getOperatorName());
+      const sqlDiff = diffStateIntoSqlOutbox(prevSqlFpRef.current, state, operatorName);
       prevSqlFpRef.current = sqlDiff.nextFp;
       if (sqlDiff.queuedChanges > 0) {
         setSqlMetaTick((t) => t + 1);
         scheduleSqlFlush();
       }
     } else {
-      prevSqlFpRef.current = buildSqlFingerprints(state);
+      prevSqlFpRef.current = nextBase;
     }
   }, [state, firebaseUser, getOperatorName, scheduleFlush, scheduleSqlFlush]);
 

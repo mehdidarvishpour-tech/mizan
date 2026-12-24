@@ -29,7 +29,7 @@ import {
   type SqlProvisionStep,
   generateFullSqlScript,
 } from '../../shared/sqlSchema';
-import { formatJalaliDate, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatNumber, toPersianDigits } from '../utils/format';
 import { emitSqlStatusChanged } from '../utils/sqlAutoSync';
 
 const PREFS_STORAGE_KEY = 'mizan_sql_prefs_v1';
@@ -650,9 +650,9 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
                     </strong>
                   </span>
                   <span className="tabular-nums">
-                    {toPersianDigits(status.tableCount ?? SQL_COLLECTION_TABLES.length + 1)} جدول
+                    {formatNumber(status.tableCount ?? SQL_COLLECTION_TABLES.length + 1)} جدول
                   </span>
-                  <span className="tabular-nums">{toPersianDigits(totalSqlRows)} رکورد</span>
+                  <span className="tabular-nums">{formatNumber(totalSqlRows)} رکورد</span>
                 </div>
                 <div className="text-[11px] text-emerald-700 tabular-nums">
                   {serverVersion ? `${serverVersion} · ` : ''}
@@ -667,9 +667,9 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
                         : 'ذخیره خودکار همه تغییرات در SQL فعال است'}
                   </span>
                   <span className="text-emerald-600">·</span>
-                  <span>{toPersianDigits(sqlSync.pendingCount)} در صف</span>
+                  <span>{formatNumber(sqlSync.pendingCount)} در صف</span>
                   <span className="text-emerald-600">·</span>
-                  <span>جمع ارسال‌شده: {toPersianDigits(sqlSync.recordsSyncedTotal)}</span>
+                  <span>جمع ارسال‌شده: {formatNumber(sqlSync.recordsSyncedTotal)}</span>
                   {sqlSync.pendingCount > 0 && (
                     <button
                       type="button"
@@ -755,7 +755,7 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
                 >
                   <span className="text-[11px] text-slate-600 truncate">{t.labelFa}</span>
                   <span className="font-bold text-slate-900 tabular-nums">
-                    {toPersianDigits(status.rowCounts?.[t.collectionKey] ?? 0)}
+                    {formatNumber(status.rowCounts?.[t.collectionKey] ?? 0)}
                   </span>
                 </div>
               ))}

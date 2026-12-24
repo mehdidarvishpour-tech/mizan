@@ -20,6 +20,7 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Monitor,
   Package,
   PackageCheck,
   Plus,
@@ -168,6 +169,7 @@ const StoreWorkspace: React.FC = () => {
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [serverSyncModalOpen, setServerSyncModalOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('sales');
+  const [layoutOverride, setLayoutOverride] = useState<'desktop' | 'mobile' | null>(null);
 
   const [activeTab, setActiveTab] = useState<ViewTab>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -377,6 +379,7 @@ const StoreWorkspace: React.FC = () => {
     saveActiveSession(session);
     setAuthSession(session);
     setPreviewUserId(null);
+    setLayoutOverride(null);
     setActiveTab('dashboard');
   };
 
@@ -863,18 +866,42 @@ const StoreWorkspace: React.FC = () => {
   );
 
   const actionLabel = primaryActionLabel[activeTab];
+  const isMobileUserLayout = (layoutOverride ?? effectiveUser.deviceMode ?? 'desktop') === 'mobile';
+
+  const mobileNavCandidates: Array<{
+    id: ViewTab;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+  }> = [
+    { id: 'dashboard', label: 'پیشخوان', icon: LayoutDashboard },
+    { id: 'sales', label: 'فروش', icon: ReceiptText },
+    { id: 'offline_pos', label: 'آفلاین', icon: Smartphone },
+    { id: 'inventory', label: 'کالا', icon: Package },
+    { id: 'treasury', label: 'خزانه', icon: ArrowLeftRight },
+  ];
+  const mobileNavTabs = mobileNavCandidates.filter((t) =>
+    canAccessTab(t.id, effectivePermissions),
+  );
 
   return (
-    <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      {/* Desktop Sidebar (RTL: Right side) */}
-      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
-        {sidebarContent}
-      </aside>
+    <div
+      className={`min-h-screen flex bg-slate-50 text-slate-900 ${
+        isMobileUserLayout ? 'justify-center bg-slate-200/70' : ''
+      }`}
+    >
+      {/* Desktop Sidebar (RTL: Right side) — hidden when user is in mobile layout mode */}
+      {!isMobileUserLayout && (
+        <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen">
+          {sidebarContent}
+        </aside>
+      )}
 
       {/* Mobile Sidebar Overlay */}
       {mobileNavOpen && (
         <div
-          className="fixed inset-0 z-40 lg:hidden bg-slate-900/40 backdrop-blur-[1px]"
+          className={`fixed inset-0 z-40 ${
+            isMobileUserLayout ? '' : 'lg:hidden'
+          } bg-slate-900/40 backdrop-blur-[1px]`}
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setMobileNavOpen(false);
           }}
@@ -884,14 +911,22 @@ const StoreWorkspace: React.FC = () => {
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
+      <div
+        className={`flex-1 min-w-0 flex flex-col bg-slate-50 ${
+          isMobileUserLayout
+            ? 'max-w-[540px] w-full shadow-lg border-x border-slate-200 min-h-screen pb-16'
+            : ''
+        }`}
+      >
         {/* Top Bar Contract: Breadcrumb on start, 1 Primary Action on end */}
         <header className="sticky top-0 z-20 h-16 bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
-              className="lg:hidden p-2 -mr-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg"
+              className={`${
+                isMobileUserLayout ? '' : 'lg:hidden'
+              } p-2 -mr-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg`}
               aria-label="باز کردن منو"
             >
               <Menu className="w-5 h-5" />
@@ -927,6 +962,22 @@ const StoreWorkspace: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setLayoutOverride(isMobileUserLayout ? 'desktop' : 'mobile')}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              title={isMobileUserLayout ? 'تغییر به نمای سیستم (ویندوز)' : 'تغییر به نمای موبایل'}
+              aria-label={isMobileUserLayout ? 'تغییر به نمای سیستم (ویندوز)' : 'تغییر به نمای موبایل'}
+            >
+              {isMobileUserLayout ? (
+                <Monitor className="w-3.5 h-3.5 text-teal-700" />
+              ) : (
+                <Smartphone className="w-3.5 h-3.5 text-slate-500" />
+              )}
+              <span className="hidden md:inline">
+                {isMobileUserLayout ? 'نمای ویندوز' : 'نمای موبایل'}
+              </span>
+            </button>
             <button
               type="button"
               onClick={() => {
@@ -1164,6 +1215,41 @@ const StoreWorkspace: React.FC = () => {
             />
           )}
         </main>
+
+        {/* Bottom Navigation Bar when in Mobile User Mode */}
+        {isMobileUserLayout && (
+          <nav
+            className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[540px] z-30 bg-white border-t border-slate-200 grid h-16 no-print shadow-[0_-2px_10px_rgba(15,23,42,0.06)]"
+            style={{ gridTemplateColumns: `repeat(${Math.max(1, mobileNavTabs.length + 1)}, minmax(0, 1fr))` }}
+            aria-label="منوی سریع موبایل"
+          >
+            {mobileNavTabs.map((item) => {
+              const Icon = item.icon;
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex flex-col items-center justify-center gap-1 text-[11px] font-semibold transition-colors ${
+                    active ? 'text-teal-800 bg-teal-50/60' : 'text-slate-500 hover:text-slate-900'
+                  }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span className="truncate max-w-full px-1">{item.label}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="flex flex-col items-center justify-center gap-1 text-[11px] font-semibold text-slate-500 hover:text-slate-900 transition-colors"
+            >
+              <Menu className="w-5 h-5" />
+              <span>بیشتر</span>
+            </button>
+          </nav>
+        )}
       </div>
 
       {/* Toast Notifications */}
