@@ -1,8 +1,10 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
+  Database,
   Eye,
   EyeOff,
   KeyRound,
@@ -13,6 +15,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import type { AppUser, UserGroup } from '../types/store';
+import type { SqlConnectionStatus } from '../../shared/sqlSchema';
 import {
   type ActiveAuthSession,
   hasUserPassword,
@@ -20,6 +23,8 @@ import {
   verifyUserPassword,
 } from '../utils/authSession';
 import { getUserGroupName } from '../utils/accessControl';
+import { Modal } from './Modal';
+import { SqlSetupPanel } from './SqlSetupPanel';
 import loginHeroImg from '../assets/images/mizan_login_hero_1797946707898.jpg';
 
 interface LoginViewProps {
@@ -84,6 +89,23 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [heroError, setHeroError] = useState(false);
+  const [sqlModalOpen, setSqlModalOpen] = useState(false);
+  const [sqlStatus, setSqlStatus] = useState<SqlConnectionStatus>({ connected: false });
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/sql/status', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: SqlConnectionStatus | null) => {
+        if (!cancelled && data) setSqlStatus(data);
+      })
+      .catch(() => {
+        // Ignore offline status check on login screen
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const matchedUser = useMemo(() => {
     const clean = username.trim().toLowerCase();
@@ -376,6 +398,40 @@ export const LoginView: React.FC<LoginViewProps> = ({
               </div>
             )}
           </div>
+
+          {/* Pre-login SQL Server Connection & Initial Script Setup */}
+          <div className="mt-4 pt-4 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={() => setSqlModalOpen(true)}
+              className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg border text-xs transition-colors ${
+                sqlStatus.connected
+                  ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900 hover:bg-emerald-50'
+                  : 'bg-slate-50/80 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {sqlStatus.connected ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                ) : (
+                  <Database className="w-4 h-4 text-teal-700 shrink-0" />
+                )}
+                <div className="text-right min-w-0">
+                  <div className="font-semibold truncate">
+                    {sqlStatus.connected
+                      ? `متصل به سرور SQL (${sqlStatus.databaseName})`
+                      : 'اتصال به سرور SQL و تنظیمات اولیه'}
+                  </div>
+                  <div className="text-[11px] opacity-80 truncate">
+                    {sqlStatus.connected
+                      ? `سرور: ${sqlStatus.serverName} · اجرای اسکریپت و دریافت اطلاعات`
+                      : 'تنظیم سرور، اجرای اسکریپت ساخت دیتابیس و عیب‌یابی خطاها'}
+                  </div>
+                </div>
+              </div>
+              <ArrowLeft className="w-3.5 h-3.5 shrink-0 opacity-70" />
+            </button>
+          </div>
         </main>
 
         {/* Quiet Security Footer */}
@@ -443,6 +499,16 @@ export const LoginView: React.FC<LoginViewProps> = ({
           </div>
         </div>
       </aside>
+
+      <Modal
+        open={sqlModalOpen}
+        onClose={() => setSqlModalOpen(false)}
+        title="اتصال به سرور SQL و تنظیمات اولیه"
+        subtitle="اتصال به SQL Server / PostgreSQL / MySQL، اجرای اسکریپت ساخت دیتابیس و جداول، و نمایش علت و راه‌حل خطاها"
+        size="xl"
+      >
+        <SqlSetupPanel mode="login" onConnectionChange={setSqlStatus} />
+      </Modal>
     </div>
   );
 };

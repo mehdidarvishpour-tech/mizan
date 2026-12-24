@@ -352,6 +352,27 @@ export interface StoreSettings {
 
   // تنظیمات اختیاری پشتیبان‌گیری ابری (گوگل درایو و دراپ‌باکس)
   backupSettings?: CloudBackupSettings;
+
+  // تنظیمات بررسی و اعمال خودکار آپدیت از گیت‌هاب
+  githubUpdateRepo?: string;
+  githubUpdateBranch?: string;
+  githubAutoCheckUpdates?: boolean;
+  appVersion?: string;
+  lastInstalledReleaseTag?: string;
+  lastUpdateCheckedAt?: string;
+  updateHistory?: AppUpdateLogEntry[];
+}
+
+export interface AppUpdateLogEntry {
+  id: string;
+  version: string;
+  previousVersion?: string;
+  releaseName: string;
+  sourceType: 'release' | 'commit';
+  installedAt: string;
+  backupFilename: string;
+  changelog: string[];
+  htmlUrl?: string;
 }
 
 export interface CloudBackupSettings {

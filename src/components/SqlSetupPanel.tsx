@@ -30,6 +30,7 @@ import {
   generateFullSqlScript,
 } from '../../shared/sqlSchema';
 import { formatJalaliDate, toPersianDigits } from '../utils/format';
+import { emitSqlStatusChanged } from '../utils/sqlAutoSync';
 
 const PREFS_STORAGE_KEY = 'mizan_sql_prefs_v1';
 
@@ -118,9 +119,18 @@ function buildSnapshotFromState(state: Record<string, unknown>): Partial<Record<
   return out;
 }
 
-export const SqlSetupPanel: React.FC = () => {
-  const { state, importBackup, notify } = useStore();
+interface SqlSetupPanelProps {
+  mode?: 'default' | 'login';
+  onConnectionChange?: (status: SqlConnectionStatus) => void;
+}
+
+export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
+  mode = 'default',
+  onConnectionChange,
+}) => {
+  const { state, importBackup, notify, sqlSync, pushAllToSqlNow, flushSqlOutboxNow } = useStore();
   const initialPrefs = useMemo(() => loadSavedPrefs(), []);
+  const isLoginMode = mode === 'login';
 
   const [engine, setEngine] = useState<SqlEngine>(initialPrefs.engine);
   const [serverName, setServerName] = useState<string>(initialPrefs.serverName);
@@ -132,32 +142,45 @@ export const SqlSetupPanel: React.FC = () => {
   const [trustServerCertificate, setTrustServerCertificate] = useState<boolean>(
     initialPrefs.trustServerCertificate
   );
-  const [seedCurrentData, setSeedCurrentData] = useState<boolean>(true);
-  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+  const [seedCurrentData, setSeedCurrentData] = useState<boolean>(!isLoginMode);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(isLoginMode);
   const [scriptOpen, setScriptOpen] = useState<boolean>(false);
+  const [scriptTab, setScriptTab] = useState<'standard' | 'custom'>('standard');
+  const [customScript, setCustomScript] = useState<string>('');
   const [includeDataInScript, setIncludeDataInScript] = useState<boolean>(false);
   const [copiedScript, setCopiedScript] = useState<boolean>(false);
   const [showRawError, setShowRawError] = useState<boolean>(false);
 
   const [status, setStatus] = useState<SqlConnectionStatus>({ connected: false });
+  const [databaseExists, setDatabaseExists] = useState<boolean | null>(null);
+  const [serverVersion, setServerVersion] = useState<string>('');
   const [loadingStatus, setLoadingStatus] = useState<boolean>(true);
-  const [busy, setBusy] = useState<'provision' | 'push' | 'pull' | 'disconnect' | null>(null);
+  const [busy, setBusy] = useState<'connect' | 'provision' | 'execute_script' | 'push' | 'pull' | 'disconnect' | null>(null);
   const [steps, setSteps] = useState<SqlProvisionStep[]>([]);
   const [diagnosis, setDiagnosis] = useState<SqlDiagnosticError | null>(null);
+
+  const applyStatus = useCallback(
+    (next: SqlConnectionStatus, broadcast = true) => {
+      setStatus(next);
+      if (broadcast) emitSqlStatusChanged(next);
+      onConnectionChange?.(next);
+    },
+    [onConnectionChange]
+  );
 
   const refreshStatus = useCallback(async () => {
     try {
       const resp = await fetch('/api/sql/status', { credentials: 'include' });
       if (resp.ok) {
         const data = (await resp.json()) as SqlConnectionStatus;
-        setStatus(data);
+        applyStatus(data, false);
       }
     } catch {
       // ignore offline status probe
     } finally {
       setLoadingStatus(false);
     }
-  }, []);
+  }, [applyStatus]);
 
   useEffect(() => {
     void refreshStatus();
@@ -207,20 +230,202 @@ export const SqlSetupPanel: React.FC = () => {
     notify('فایل اسکریپت SQL با موفقیت دانلود شد.');
   };
 
+  const buildConnectionPrefs = (): SavedSqlPrefs => ({
+    engine,
+    serverName: serverName.trim(),
+    port,
+    databaseName: databaseName.trim() || SQL_ENGINE_DEFAULTS[engine].defaultDb,
+    username: username.trim() || SQL_ENGINE_DEFAULTS[engine].defaultUser,
+    encrypt,
+    trustServerCertificate,
+  });
+
+  const handleConnectOnly = async () => {
+    setDiagnosis(null);
+    setShowRawError(false);
+
+    const prefs = buildConnectionPrefs();
+    saveNonSecretPrefs(prefs);
+
+    setSteps([
+      { id: 'validate', title: 'اعتبارسنجی نام سرور و پارامترها', status: 'running' },
+      { id: 'connect_server', title: 'آزمایش و برقراری اتصال به سرور SQL', status: 'pending' },
+      { id: 'verify_schema', title: 'بررسی وجود دیتابیس و جداول فعلی', status: 'pending' },
+    ]);
+
+    setBusy('connect');
+    try {
+      const resp = await fetch('/api/sql/connect', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          connection: { ...prefs, password },
+        }),
+      });
+      const data = (await resp.json()) as SqlProvisionResponse & {
+        databaseExists?: boolean;
+        serverVersion?: string;
+      };
+      if (Array.isArray(data.steps) && data.steps.length > 0) {
+        setSteps(data.steps);
+      }
+      if (data.ok && data.status) {
+        applyStatus(data.status);
+        setDatabaseExists(typeof data.databaseExists === 'boolean' ? data.databaseExists : null);
+        setServerVersion(data.serverVersion || '');
+        setScriptOpen(true);
+        const existingRows = Object.values(data.status.rowCounts ?? {}).reduce(
+          (sum, n) => sum + (Number(n) || 0),
+          0
+        );
+        if (data.databaseExists === true && existingRows === 0) {
+          await pushAllToSqlNow();
+          await refreshStatus();
+          notify(
+            `اتصال برقرار شد و تمام اطلاعات فعلی برنامه به‌صورت خودکار در دیتابیس «${data.status.databaseName}» ذخیره گردید.`
+          );
+        } else {
+          notify(
+            data.databaseExists
+              ? `اتصال به سرور برقرار شد. از این پس تمام تغییرات به‌صورت خودکار در دیتابیس «${data.status.databaseName}» ذخیره می‌شوند.`
+              : `اتصال برقرار شد. اکنون می‌توانید اسکریپت SQL را برای ساخت دیتابیس و جداول اجرا کنید.`
+          );
+        }
+      } else if (data.diagnosis) {
+        setDiagnosis(data.diagnosis);
+        notify(data.diagnosis.title, 'error');
+      } else {
+        setDiagnosis({
+          code: 'HTTP_' + resp.status,
+          title: 'پاسخ نامعتبر از سرور برنامه',
+          step: 'connect_server',
+          cause: 'بررسی اتصال در سمت سرور تکمیل نشد.',
+          solutions: [
+            'اتصال شبکه را بررسی کنید و دوباره تلاش کنید.',
+            'در صورت تکرار، نام سرور، پورت و مشخصات ورود SQL را کنترل نمایید.',
+          ],
+        });
+      }
+    } catch (err) {
+      setSteps((prev) =>
+        prev.map((s) =>
+          s.status === 'running' ? { ...s, status: 'error', detail: 'قطع ارتباط با سرور برنامه' } : s
+        )
+      );
+      setDiagnosis({
+        code: 'NETWORK_ERROR',
+        title: 'ارتباط با سرویس‌دهنده برنامه برقرار نشد',
+        step: 'connect_server',
+        cause: 'اینترنت قطع است یا سرور داخلی برنامه در حال پاسخ‌گویی نیست.',
+        solutions: [
+          'اتصال اینترنت یا شبکه محلی را بررسی کنید.',
+          'صفحه را بازآوری کرده و دوباره تلاش نمایید.',
+        ],
+        rawMessage: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleExecuteScript = async (execMode: 'schema' | 'custom') => {
+    setDiagnosis(null);
+    setShowRawError(false);
+
+    if (execMode === 'schema') {
+      setSteps([
+        { id: 'validate', title: 'اعتبارسنجی نشست و آماده‌سازی اسکریپت', status: 'running' },
+        { id: 'connect_server', title: 'اتصال به سرور SQL', status: 'pending' },
+        { id: 'create_database', title: 'ایجاد خودکار دیتابیس (در صورت نبود)', status: 'pending' },
+        { id: 'create_tables', title: 'اجرای اسکریپت ساخت جداول و ایندکس‌ها', status: 'pending' },
+        { id: 'seed_data', title: 'انتقال و ثبت اطلاعات اولیه', status: 'pending' },
+        { id: 'verify_schema', title: 'بررسی نهایی و تأیید سلامت جداول', status: 'pending' },
+      ]);
+    } else {
+      setSteps([
+        { id: 'validate', title: 'بررسی اسکریپت SQL', status: 'running' },
+        { id: 'connect_server', title: 'اتصال به سرور SQL', status: 'pending' },
+        { id: 'create_tables', title: 'اجرای دستورات اسکریپت روی سرور', status: 'pending' },
+        { id: 'verify_schema', title: 'بررسی نهایی وضعیت جداول', status: 'pending' },
+      ]);
+    }
+
+    setBusy('execute_script');
+    try {
+      const scriptToSend = execMode === 'custom' ? customScript || generatedScript : undefined;
+      const resp = await fetch('/api/sql/execute-script', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: execMode,
+          script: scriptToSend,
+          snapshot:
+            execMode === 'schema' && seedCurrentData
+              ? buildSnapshotFromState(state as unknown as Record<string, unknown>)
+              : undefined,
+        }),
+      });
+      const data = (await resp.json()) as SqlProvisionResponse & { executedBatches?: number };
+      if (Array.isArray(data.steps) && data.steps.length > 0) {
+        setSteps(data.steps);
+      }
+      if (data.ok && data.status) {
+        applyStatus(data.status);
+        setDatabaseExists(true);
+        if (execMode === 'schema') {
+          await pushAllToSqlNow();
+          await refreshStatus();
+        }
+        notify(
+          execMode === 'schema'
+            ? `اسکریپت ساخت دیتابیس «${data.status.databaseName}» و جداول اجرا شد و تمام اطلاعات در دیتابیس ذخیره گردید.`
+            : `${toPersianDigits(data.executedBatches ?? 1)} بخش از اسکریپت SQL با موفقیت اجرا شد.`
+        );
+      } else if (data.diagnosis) {
+        setDiagnosis(data.diagnosis);
+        notify(data.diagnosis.title, 'error');
+      } else {
+        setDiagnosis({
+          code: 'HTTP_' + resp.status,
+          title: 'خطا در اجرای اسکریپت SQL',
+          step: 'create_tables',
+          cause: 'سرور پاسخ معتبری برای اجرای اسکریپت برنگرداند.',
+          solutions: [
+            'ابتدا دکمه «اتصال به سرور SQL» را دوباره بزنید.',
+            'می‌توانید فایل .sql را دانلود کرده و مستقیم روی سرور اجرا کنید.',
+          ],
+        });
+      }
+    } catch (err) {
+      setSteps((prev) =>
+        prev.map((s) =>
+          s.status === 'running' ? { ...s, status: 'error', detail: 'قطع ارتباط حین اجرا' } : s
+        )
+      );
+      setDiagnosis({
+        code: 'NETWORK_ERROR',
+        title: 'ارتباط با سرور برنامه هنگام اجرای اسکریپت قطع شد',
+        step: 'create_tables',
+        cause: 'ممکن است شبکه دچار قطعی لحظه‌ای شده یا زمان اجرای اسکریپت طولانی شده باشد.',
+        solutions: [
+          'وضعیت اتصال اینترنت/شبکه را بررسی کرده و دوباره تلاش کنید.',
+          'در صورت داشتن داده حجیم، تیک «انتقال خودکار داده‌های فعلی» را بردارید تا جداول سریع‌تر ساخته شوند.',
+        ],
+        rawMessage: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleProvision = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     setDiagnosis(null);
     setShowRawError(false);
 
-    const prefs: SavedSqlPrefs = {
-      engine,
-      serverName: serverName.trim(),
-      port,
-      databaseName: databaseName.trim() || SQL_ENGINE_DEFAULTS[engine].defaultDb,
-      username: username.trim() || SQL_ENGINE_DEFAULTS[engine].defaultUser,
-      encrypt,
-      trustServerCertificate,
-    };
+    const prefs = buildConnectionPrefs();
     saveNonSecretPrefs(prefs);
 
     setSteps([
@@ -253,11 +458,14 @@ export const SqlSetupPanel: React.FC = () => {
         setSteps(data.steps);
       }
       if (data.ok && data.status) {
-        setStatus(data.status);
+        applyStatus(data.status);
+        setDatabaseExists(true);
+        await pushAllToSqlNow();
+        await refreshStatus();
         notify(
           `دیتابیس «${data.status.databaseName}» و ${toPersianDigits(
             data.status.tableCount ?? SQL_COLLECTION_TABLES.length + 1
-          )} جدول با موفقیت آماده و متصل شدند.`
+          )} جدول آماده شدند و تمام اطلاعات برنامه به‌صورت خودکار در SQL ذخیره گردید.`
         );
       } else if (data.diagnosis) {
         setDiagnosis(data.diagnosis);
@@ -398,7 +606,9 @@ export const SqlSetupPanel: React.FC = () => {
     setBusy('disconnect');
     try {
       await fetch('/api/sql/disconnect', { method: 'POST', credentials: 'include' });
-      setStatus({ connected: false });
+      applyStatus({ connected: false });
+      setDatabaseExists(null);
+      setServerVersion('');
       setSteps([]);
       setDiagnosis(null);
       notify('اتصال فعال به سرور SQL قطع شد.', 'info');
@@ -445,16 +655,63 @@ export const SqlSetupPanel: React.FC = () => {
                   <span className="tabular-nums">{toPersianDigits(totalSqlRows)} رکورد</span>
                 </div>
                 <div className="text-[11px] text-emerald-700 tabular-nums">
-                  آخرین همگام‌سازی: {formatDateTimeFa(status.lastSyncAt)}
+                  {serverVersion ? `${serverVersion} · ` : ''}
+                  آخرین همگام‌سازی: {formatDateTimeFa(sqlSync.lastSyncAt || status.lastSyncAt)}
                 </div>
+                <div className="text-[11px] text-emerald-800 flex flex-wrap items-center gap-x-2 gap-y-1 pt-0.5 tabular-nums">
+                  <span className="font-semibold">
+                    {sqlSync.isSyncing
+                      ? 'در حال ذخیره خودکار تغییرات در SQL...'
+                      : sqlSync.lastError
+                        ? `هشدار ذخیره خودکار: ${sqlSync.lastError}`
+                        : 'ذخیره خودکار همه تغییرات در SQL فعال است'}
+                  </span>
+                  <span className="text-emerald-600">·</span>
+                  <span>{toPersianDigits(sqlSync.pendingCount)} در صف</span>
+                  <span className="text-emerald-600">·</span>
+                  <span>جمع ارسال‌شده: {toPersianDigits(sqlSync.recordsSyncedTotal)}</span>
+                  {sqlSync.pendingCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void flushSqlOutboxNow()}
+                      disabled={sqlSync.isSyncing}
+                      className="text-teal-800 font-bold underline hover:text-teal-950 mr-1"
+                    >
+                      ارسال فوری صف
+                    </button>
+                  )}
+                </div>
+                {databaseExists === true && totalSqlRows > 0 && (
+                  <div className="text-[11px] text-slate-600 pt-0.5">
+                    تغییرات جدید به‌صورت خودکار در SQL ذخیره می‌شوند؛ برای هم‌راستاسازی داده‌های قبلی از «ارسال همه به SQL» یا «دریافت از SQL» استفاده کنید.
+                  </div>
+                )}
+                {databaseExists === false && (
+                  <div className="text-[11px] font-semibold text-amber-800 pt-1">
+                    دیتابیس «{status.databaseName}» هنوز روی این سرور ساخته نشده است — روی «اجرای اسکریپت SQL» بزنید.
+                  </div>
+                )}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={handlePushAll}
+                onClick={() => void handleExecuteScript('schema')}
                 disabled={busy !== null}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg"
+              >
+                {busy === 'execute_script' ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+                <span>اجرای اسکریپت SQL</span>
+              </button>
+              <button
+                type="button"
+                onClick={handlePushAll}
+                disabled={busy !== null || databaseExists === false}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg"
               >
                 {busy === 'push' ? (
@@ -467,7 +724,7 @@ export const SqlSetupPanel: React.FC = () => {
               <button
                 type="button"
                 onClick={handlePullAll}
-                disabled={busy !== null}
+                disabled={busy !== null || databaseExists === false}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-slate-800 bg-white hover:bg-slate-50 border border-slate-300 disabled:opacity-60 rounded-lg"
               >
                 {busy === 'pull' ? (
@@ -675,7 +932,7 @@ export const SqlSetupPanel: React.FC = () => {
           )}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div className="space-y-3 pt-1">
           <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
             <input
               type="checkbox"
@@ -683,22 +940,46 @@ export const SqlSetupPanel: React.FC = () => {
               onChange={(e) => setSeedCurrentData(e.target.checked)}
               className="rounded border-slate-300 text-teal-700"
             />
-            <span>انتقال خودکار تمام داده‌های فعلی برنامه پس از ساخت جداول</span>
+            <span>
+              انتقال خودکار داده‌های فعلی برنامه پس از اجرای اسکریپت ساخت جداول
+            </span>
           </label>
 
-          <button
-            type="button"
-            onClick={() => void handleProvision()}
-            disabled={busy !== null || !serverName.trim()}
-            className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
-          >
-            {busy === 'provision' ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Play className="w-4 h-4" />
-            )}
-            <span>اتصال و نصب خودکار دیتابیس و جداول</span>
-          </button>
+          {isLoginMode && (
+            <p className="text-[11px] text-slate-500 leading-relaxed">
+              پیشنهاد: ابتدا «اتصال به سرور SQL» را بزنید تا اتصال و وضعیت دیتابیس بررسی شود؛ سپس در صورت نیاز اسکریپت ساخت جداول را اجرا کنید یا با «دریافت از SQL» کاربران و اطلاعات را بارگذاری نمایید.
+            </p>
+          )}
+
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => void handleConnectOnly()}
+              disabled={busy !== null || !serverName.trim()}
+              className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-bold text-slate-900 bg-slate-100 hover:bg-slate-200 border border-slate-300 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+            >
+              {busy === 'connect' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Server className="w-4 h-4" />
+              )}
+              <span>۱. اتصال به سرور SQL</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleProvision()}
+              disabled={busy !== null || !serverName.trim()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
+            >
+              {busy === 'provision' ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Play className="w-4 h-4" />
+              )}
+              <span>اتصال و نصب خودکار دیتابیس و جداول</span>
+            </button>
+          </div>
         </div>
 
         <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
@@ -866,12 +1147,101 @@ export const SqlSetupPanel: React.FC = () => {
         </div>
 
         {scriptOpen && (
-          <pre
-            dir="ltr"
-            className="p-4 bg-slate-900 text-emerald-100 text-[11px] font-mono leading-relaxed overflow-x-auto max-h-80"
-          >
-            {generatedScript}
-          </pre>
+          <div className="p-4 space-y-3 bg-white">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setScriptTab('standard')}
+                  className={`px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors ${
+                    scriptTab === 'standard'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  اسکریپت استاندارد برنامه
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!customScript.trim()) setCustomScript(generatedScript);
+                    setScriptTab('custom');
+                  }}
+                  className={`px-3 py-1.5 text-[11px] font-semibold rounded-md transition-colors ${
+                    scriptTab === 'custom'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  ویرایش / اسکریپت دلخواه SQL
+                </button>
+              </div>
+
+              {status.connected ? (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void handleExecuteScript(scriptTab === 'custom' ? 'custom' : 'schema')
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 rounded-lg"
+                >
+                  {busy === 'execute_script' ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {scriptTab === 'custom'
+                      ? '۲. اجرای اسکریپت ویرایش‌شده روی سرور'
+                      : '۲. اجرای اسکریپت ساخت دیتابیس و جداول'}
+                  </span>
+                </button>
+              ) : (
+                <span className="text-[11px] text-amber-800 font-medium">
+                  برای اجرای مستقیم اسکریپت، ابتدا روی «۱. اتصال به سرور SQL» کلیک کنید.
+                </span>
+              )}
+            </div>
+
+            {scriptTab === 'standard' ? (
+              <pre
+                dir="ltr"
+                className="p-4 bg-slate-900 text-emerald-100 text-[11px] font-mono leading-relaxed overflow-x-auto max-h-80 rounded-lg"
+              >
+                {generatedScript}
+              </pre>
+            ) : (
+              <div className="space-y-2">
+                <textarea
+                  dir="ltr"
+                  rows={10}
+                  value={customScript}
+                  onChange={(e) => setCustomScript(e.target.value)}
+                  placeholder={
+                    engine === 'mssql'
+                      ? '-- دستورات T-SQL را وارد کرده و با GO جدا کنید'
+                      : '-- دستورات SQL را وارد کرده و با ; جدا کنید'
+                  }
+                  className="w-full p-3 bg-slate-900 text-emerald-100 text-[11px] font-mono leading-relaxed rounded-lg border border-slate-700 focus:outline-none focus:ring-2 focus:ring-teal-500/40"
+                />
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+                  <span>
+                    {engine === 'mssql'
+                      ? 'جداکننده بخش‌ها در SQL Server: کلمه GO در خط مجزا'
+                      : 'جداکننده دستورات: نقطه‌ویرگول (;)'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomScript(generatedScript)}
+                    className="font-semibold text-teal-800 hover:underline"
+                  >
+                    بازنشانی به اسکریپت استاندارد
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </div>
     </div>

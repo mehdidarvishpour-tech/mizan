@@ -19,13 +19,16 @@ import {
 import {
   SQL_SESSION_COOKIE_NAME,
   type SqlConnectionParams,
+  connectSqlOnly,
   disconnectSqlSession,
+  executeSqlScriptOnSession,
   getSqlSessionStatus,
   provisionSqlDatabase,
   pullSnapshotFromSql,
   syncChangesToSql,
 } from './server/sqlManager.ts';
 import type { SqlBatchChange } from './shared/sqlSchema.ts';
+import { checkGithubUpdate, confirmAndRecordUpdate } from './server/updateManager.ts';
 
 const DROPBOX_AUTHORIZE_URL = 'https://www.dropbox.com/oauth2/authorize';
 const DROPBOX_TOKEN_URL = 'https://api.dropboxapi.com/oauth2/token';
@@ -339,6 +342,90 @@ app.get('/api/sql/status', (req, res) => {
   res.json(getSqlSessionStatus(sid));
 });
 
+app.post('/api/sql/connect', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({
+      ok: false,
+      steps: [],
+      diagnosis: {
+        code: 'CSRF_ORIGIN',
+        title: 'درخواست غیرمجاز',
+        step: 'validate',
+        cause: 'مبدأ درخواست (Origin) با آدرس برنامه مطابقت ندارد.',
+        solutions: ['صفحه برنامه را بازآوری کرده و دوباره تلاش کنید.'],
+      },
+    });
+    return;
+  }
+
+  const body = req.body as { connection?: SqlConnectionParams };
+  if (!body?.connection || typeof body.connection !== 'object') {
+    res.status(400).json({
+      ok: false,
+      steps: [],
+      diagnosis: {
+        code: 'BAD_PAYLOAD',
+        title: 'اطلاعات اتصال ناقص ارسال شده است',
+        step: 'validate',
+        cause: 'بدنه درخواست فاقد نام سرور و تنظیمات اتصال SQL است.',
+        solutions: ['نام سرور SQL را وارد کرده و مجدداً روی دکمه اتصال کلیک کنید.'],
+      },
+    });
+    return;
+  }
+
+  const existingSid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  const { response, sessionId } = await connectSqlOnly(body.connection, existingSid);
+
+  if (response.ok && sessionId) {
+    res.cookie(SQL_SESSION_COOKIE_NAME, sessionId, {
+      ...SQL_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.json(response);
+    return;
+  }
+  res.status(response.diagnosis?.step === 'validate' ? 400 : 502).json(response);
+});
+
+app.post('/api/sql/execute-script', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({
+      ok: false,
+      steps: [],
+      diagnosis: {
+        code: 'CSRF_ORIGIN',
+        title: 'درخواست غیرمجاز',
+        step: 'validate',
+        cause: 'مبدأ درخواست (Origin) با آدرس برنامه مطابقت ندارد.',
+        solutions: ['صفحه برنامه را بازآوری کرده و دوباره تلاش کنید.'],
+      },
+    });
+    return;
+  }
+
+  const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+  const body = req.body as {
+    mode?: 'schema' | 'custom';
+    script?: string;
+    snapshot?: Partial<Record<string, unknown>>;
+  };
+  const mode = body?.mode === 'custom' ? 'custom' : 'schema';
+  const response = await executeSqlScriptOnSession(sid, {
+    mode,
+    script: typeof body?.script === 'string' ? body.script : undefined,
+    snapshot: body?.snapshot,
+  });
+
+  if (response.ok) {
+    res.json(response);
+    return;
+  }
+  const code = response.diagnosis?.code;
+  const httpStatus = code === 'NOT_CONNECTED' ? 401 : response.diagnosis?.step === 'validate' ? 400 : 502;
+  res.status(httpStatus).json(response);
+});
+
 app.post('/api/sql/provision', async (req, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({
@@ -423,6 +510,37 @@ app.post('/api/sql/disconnect', (req, res) => {
   disconnectSqlSession(sid);
   res.clearCookie(SQL_SESSION_COOKIE_NAME, SQL_COOKIE_OPTIONS);
   res.json({ ok: true });
+});
+
+// ==================== GitHub Auto-Update Check & Backup-Gated Apply ====================
+
+app.get('/api/updates/status', async (req, res) => {
+  const repo = typeof req.query['repo'] === 'string' ? req.query['repo'] : undefined;
+  const branch = typeof req.query['branch'] === 'string' ? req.query['branch'] : undefined;
+  const currentVersion =
+    typeof req.query['currentVersion'] === 'string' ? req.query['currentVersion'] : undefined;
+  const lastInstalledTag =
+    typeof req.query['lastInstalledTag'] === 'string' ? req.query['lastInstalledTag'] : undefined;
+
+  const result = await checkGithubUpdate({ repo, branch, currentVersion, lastInstalledTag });
+  res.status(result.ok ? 200 : 502).json(result);
+});
+
+app.post('/api/updates/apply', (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    backupConfirmed?: boolean;
+    backupFilename?: string;
+    version?: string;
+    releaseName?: string;
+    changelog?: string[];
+    htmlUrl?: string;
+  };
+  const result = confirmAndRecordUpdate(body);
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
 async function startServer() {

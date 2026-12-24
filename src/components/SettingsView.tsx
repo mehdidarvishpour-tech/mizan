@@ -38,6 +38,7 @@ import {
   sanitizeDropboxFolderPath,
 } from '../utils/backupDestinations';
 import { SqlSetupPanel } from './SqlSetupPanel';
+import { GithubUpdateSettingsPanel } from './AppUpdateManager';
 
 export type SettingsTab =
   | 'sales'
@@ -51,6 +52,7 @@ export type SettingsTab =
   | 'sms'
   | 'backup'
   | 'sql_database'
+  | 'updates'
   | 'general';
 
 const TABS: { id: SettingsTab; label: string }[] = [
@@ -65,6 +67,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'sms', label: 'تنظیمات پیامک' },
   { id: 'backup', label: 'پشتیبان‌گیری و فضای ابری' },
   { id: 'sql_database', label: 'دیتابیس SQL (نصب خودکار)' },
+  { id: 'updates', label: 'آپدیت از گیت‌هاب' },
   { id: 'general', label: 'تنظیمات کلی' },
 ];
 
@@ -2010,6 +2013,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
           </div>
         )}
 
+        {/* 11. بررسی و به‌روزرسانی خودکار از گیت‌هاب */}
+        {activeTab === 'updates' && (
+          <div className="p-6">
+            <GithubUpdateSettingsPanel />
+          </div>
+        )}
+
         {/* 11. تنظیمات کلی */}
         {activeTab === 'general' && (
           <div>
@@ -2126,7 +2136,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
         )}
 
         {/* Shared Save Footer */}
-        {activeTab !== 'sql_database' && (
+        {activeTab !== 'sql_database' && activeTab !== 'updates' && (
           <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
             <span className="text-xs text-slate-500">
               تغییرات با زدن دکمه ذخیره در حافظه نرم‌افزار ثبت می‌شوند.

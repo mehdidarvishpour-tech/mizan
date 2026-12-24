@@ -263,7 +263,116 @@ export function diagnoseSqlError(
       step,
       cause: 'دیتابیس هدف هنوز ساخته نشده یا حذف شده است.',
       solutions: [
-        'روی دکمه «اتصال و نصب خودکار دیتابیس و جداول» بزنید تا دیتابیس و تمام جداول به‌صورت خودکار ایجاد شوند.',
+        'روی دکمه «اجرای اسکریپت ساخت دیتابیس و جداول» بزنید تا دیتابیس و تمام جداول به‌صورت خودکار ایجاد شوند.',
+      ],
+      rawMessage: rawMsg,
+    };
+  }
+
+  // 9. SQL Syntax Error in script
+  if (
+    rawCode === '102' ||
+    rawCode === '156' ||
+    lower.includes('42601') ||
+    lower.includes('er_parse_error') ||
+    lower.includes('syntax error') ||
+    lower.includes('incorrect syntax near')
+  ) {
+    return {
+      code: rawCode,
+      title: 'خطای نحوی (Syntax Error) در اسکریپت SQL',
+      step,
+      cause: 'یکی از دستورات SQL دارای خطای نگارشی است یا با نوع دیتابیس انتخاب‌شده (SQL Server / PostgreSQL / MySQL) سازگاری ندارد.',
+      solutions: [
+        'اطمینان حاصل کنید نوع موتور دیتابیس (SQL Server / PostgreSQL / MySQL) با اسکریپت مطابقت دارد.',
+        'در اسکریپت‌های دستی، دستورات SQL Server را با کلمه GO در خط جداگانه و دستورات PostgreSQL/MySQL را با نقطه‌ویرگول (;) جدا کنید.',
+        'می‌توانید از تب «اسکریپت استاندارد برنامه» استفاده کنید که به‌صورت خودکار متناسب با سرور شما تولید می‌شود.',
+      ],
+      rawMessage: rawMsg,
+    };
+  }
+
+  // 10. Table / Object already exists
+  if (
+    rawCode === '2714' ||
+    lower.includes('42p07') ||
+    lower.includes('er_table_exists_error') ||
+    lower.includes('there is already an object named') ||
+    lower.includes('already exists')
+  ) {
+    return {
+      code: rawCode,
+      title: 'جدول یا شیء موردنظر از قبل در دیتابیس وجود دارد',
+      step,
+      cause: 'اسکریپت قصد ایجاد جدولی را داشت که پیش‌تر روی این دیتابیس ساخته شده است.',
+      solutions: [
+        'برای نصب ایمن بدون خطا، از «اسکریپت استاندارد برنامه» استفاده کنید (دارای شرط IF NOT EXISTS است).',
+        'اگر قصد به‌روزرسانی اسکریپت دستی را دارید، شرط بررسی وجود جدول یا DROP/ALTER مناسب را اضافه کنید.',
+      ],
+      rawMessage: rawMsg,
+    };
+  }
+
+  // 11. Missing table / invalid object name
+  if (
+    rawCode === '208' ||
+    lower.includes('42p01') ||
+    lower.includes('er_no_such_table') ||
+    lower.includes('invalid object name') ||
+    lower.includes('does not exist')
+  ) {
+    return {
+      code: rawCode,
+      title: 'جدول یا شیء فراخوانی‌شده در دیتابیس یافت نشد',
+      step,
+      cause: 'یک یا چند جدول هنوز ایجاد نشده‌اند یا نام دیتابیس انتخاب‌شده صحیح نیست.',
+      solutions: [
+        'ابتدا روی «اجرای اسکریپت ساخت دیتابیس و جداول» بزنید تا تمام جداول استاندارد ایجاد شوند.',
+        'نام دیتابیس در بخش تنظیمات پیشرفته را بررسی کنید.',
+      ],
+      rawMessage: rawMsg,
+    };
+  }
+
+  // 12. Connection reset / dropped unexpectedly
+  if (
+    lower.includes('econnreset') ||
+    lower.includes('epipe') ||
+    lower.includes('connection closed') ||
+    lower.includes('connection lost') ||
+    lower.includes('socket hang up') ||
+    lower.includes('econnclosed')
+  ) {
+    return {
+      code: rawCode,
+      title: 'ارتباط با سرور SQL در حین اجرا قطع شد',
+      step,
+      cause: 'سرور دیتابیس یا شبکه در میانه اجرای دستور ارتباط را قطع کرد.',
+      solutions: [
+        'مجدداً دکمه «اتصال به سرور SQL» را بزنید و سپس اسکریپت را اجرا کنید.',
+        'پایداری شبکه و وضعیت فعال بودن سرویس SQL Server را روی سیستم میزبان بررسی نمایید.',
+      ],
+      rawMessage: rawMsg,
+    };
+  }
+
+  // 13. Disk full / storage quota
+  if (
+    rawCode === '1105' ||
+    rawCode === '1101' ||
+    lower.includes('53100') ||
+    lower.includes('er_disk_full') ||
+    lower.includes('disk full') ||
+    lower.includes('filegroup is full')
+  ) {
+    return {
+      code: rawCode,
+      title: 'فضای ذخیره‌سازی سرور SQL پر شده است',
+      step,
+      cause: 'درایو میزبان فایل‌های دیتابیس یا سقف حجم نسخه Express پر شده و امکان ساخت جدول یا درج داده وجود ندارد.',
+      solutions: [
+        'فضای خالی دیسک سرور دیتابیس را آزاد کنید.',
+        'در صورت استفاده از SQL Server Express، محدودیت ۱۰ گیگابایت دیتابیس را بررسی کرده یا فایل لاگ (LDF) را Shrink کنید.',
       ],
       rawMessage: rawMsg,
     };
@@ -1240,6 +1349,595 @@ export async function pullSnapshotFromSql(
     return { ok: true, data, rowCounts };
   } catch (err) {
     return { ok: false, diagnosis: diagnoseSqlError(err, 'verify_schema', session) };
+  }
+}
+
+function splitSqlBatches(engine: SqlEngine, script: string): string[] {
+  const cleaned = String(script || '').replace(/^\uFEFF/, '').trim();
+  if (!cleaned) return [];
+
+  if (engine === 'mssql') {
+    return cleaned
+      .split(/^\s*GO\s*;?\s*$/gim)
+      .map((part) => part.trim())
+      .filter((part) => {
+        const noComments = part
+          .replace(/\/\*[\s\S]*?\*\//g, '')
+          .replace(/--.*$/gm, '')
+          .trim();
+        return noComments.length > 0;
+      });
+  }
+
+  // Split by semicolon outside single/double quotes and comments for PostgreSQL/MySQL
+  const batches: string[] = [];
+  let buf = '';
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    const next = cleaned[i + 1];
+
+    if (inLineComment) {
+      buf += ch;
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      buf += ch;
+      if (ch === '*' && next === '/') {
+        buf += next;
+        i += 1;
+        inBlockComment = false;
+      }
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if (ch === '-' && next === '-') {
+        inLineComment = true;
+        buf += ch;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        inBlockComment = true;
+        buf += ch;
+        continue;
+      }
+    }
+    if (ch === "'" && !inDouble) {
+      buf += ch;
+      if (inSingle && next === "'") {
+        buf += next;
+        i += 1;
+      } else {
+        inSingle = !inSingle;
+      }
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      buf += ch;
+      inDouble = !inDouble;
+      continue;
+    }
+    if (ch === ';' && !inSingle && !inDouble) {
+      const candidate = buf.trim();
+      const noComments = candidate
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/--.*$/gm, '')
+        .trim();
+      if (noComments.length > 0) batches.push(candidate);
+      buf = '';
+      continue;
+    }
+    buf += ch;
+  }
+
+  const tail = buf.trim();
+  const tailNoComments = tail
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/--.*$/gm, '')
+    .trim();
+  if (tailNoComments.length > 0) batches.push(tail);
+  return batches;
+}
+
+export async function connectSqlOnly(
+  rawParams: SqlConnectionParams,
+  existingSessionId?: string
+): Promise<{
+  response: SqlProvisionResponse & { databaseExists?: boolean; serverVersion?: string };
+  sessionId?: string;
+}> {
+  const steps: SqlProvisionStep[] = [
+    { id: 'validate', title: 'اعتبارسنجی نام سرور و پارامترها', status: 'running' },
+    { id: 'connect_server', title: 'آزمایش و برقراری اتصال به سرور SQL', status: 'pending' },
+    { id: 'verify_schema', title: 'بررسی وجود دیتابیس و جداول فعلی', status: 'pending' },
+  ];
+
+  const v = validateAndNormalizeParams(rawParams);
+  if (!v.ok) {
+    steps[0].status = 'error';
+    steps[0].detail = v.diagnosis.title;
+    return { response: { ok: false, steps, diagnosis: v.diagnosis } };
+  }
+  steps[0].status = 'done';
+  steps[0].detail = `${SQL_ENGINE_DEFAULTS[v.normalized.engine].shortLabel} — ${v.normalized.serverDisplay}`;
+
+  const session: StoredSqlSession = {
+    ...v.normalized,
+    connectedAt: new Date().toISOString(),
+  };
+
+  let activeStep: SqlProvisionStep['id'] = 'connect_server';
+  let databaseExists = false;
+  let existingTableCount = 0;
+  let serverVersion = '';
+  const rowCounts: Record<string, number> = {};
+
+  try {
+    steps[1].status = 'running';
+    const t1 = Date.now();
+
+    if (session.engine === 'mssql') {
+      const baseConfig: sql.config = {
+        server: session.host,
+        user: session.username,
+        password: session.password,
+        port: session.instanceName ? undefined : session.port,
+        connectionTimeout: 8000,
+        requestTimeout: 12000,
+        options: {
+          encrypt: session.encrypt,
+          trustServerCertificate: session.trustServerCertificate,
+          instanceName: session.instanceName,
+        },
+      };
+      const masterPool = await new sql.ConnectionPool({ ...baseConfig, database: 'master' }).connect();
+      try {
+        const verRes = await masterPool.request().query('SELECT @@VERSION AS ver');
+        serverVersion = String(verRes.recordset[0]?.ver || '').split('\n')[0].trim().slice(0, 80);
+        steps[1].status = 'done';
+        steps[1].detail = `اتصال موفق به ${session.serverDisplay}`;
+        steps[1].durationMs = Date.now() - t1;
+
+        activeStep = 'verify_schema';
+        steps[2].status = 'running';
+        const t2 = Date.now();
+        const req = masterPool.request();
+        req.input('dbName', sql.NVarChar(128), session.databaseName);
+        const existsRes = await req.query('SELECT name FROM sys.databases WHERE name = @dbName');
+        databaseExists = existsRes.recordset.length > 0;
+      } finally {
+        await masterPool.close();
+      }
+      if (databaseExists) {
+        const dbPool = await new sql.ConnectionPool({
+          ...baseConfig,
+          database: session.databaseName,
+        }).connect();
+        try {
+          const tblRes = await dbPool.request().query(
+            `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'BASE TABLE' AND TABLE_NAME LIKE 'mizan_%'`
+          );
+          existingTableCount = tblRes.recordset.length;
+          for (const def of SQL_COLLECTION_TABLES) {
+            if (tblRes.recordset.some((r) => r.TABLE_NAME === def.tableName)) {
+              const cRes = await dbPool
+                .request()
+                .query(`SELECT COUNT(*) AS cnt FROM [dbo].[${def.tableName}] WHERE is_deleted = 0`);
+              rowCounts[def.collectionKey] = Number(cRes.recordset[0]?.cnt ?? 0);
+            }
+          }
+        } finally {
+          await dbPool.close();
+        }
+      }
+      steps[2].durationMs = Date.now() - t1;
+    } else if (session.engine === 'postgresql') {
+      const sslOpt = session.encrypt ? { rejectUnauthorized: !session.trustServerCertificate } : false;
+      const rootPool = new PgPool({
+        host: session.host,
+        port: session.port,
+        user: session.username,
+        password: session.password,
+        database: 'postgres',
+        ssl: sslOpt,
+        connectionTimeoutMillis: 8000,
+        max: 1,
+      });
+      try {
+        const verRes = await rootPool.query('SELECT version() AS ver');
+        serverVersion = String(verRes.rows[0]?.ver || '').split(',')[0].trim().slice(0, 80);
+        steps[1].status = 'done';
+        steps[1].detail = `اتصال موفق به ${session.serverDisplay}`;
+        steps[1].durationMs = Date.now() - t1;
+
+        activeStep = 'verify_schema';
+        steps[2].status = 'running';
+        const existsRes = await rootPool.query('SELECT 1 FROM pg_database WHERE datname = $1', [
+          session.databaseName,
+        ]);
+        databaseExists = (existsRes.rowCount ?? 0) > 0;
+      } finally {
+        await rootPool.end();
+      }
+      if (databaseExists) {
+        const dbPool = new PgPool({
+          host: session.host,
+          port: session.port,
+          user: session.username,
+          password: session.password,
+          database: session.databaseName,
+          ssl: sslOpt,
+          connectionTimeoutMillis: 8000,
+          max: 1,
+        });
+        try {
+          const tblRes = await dbPool.query(
+            `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE 'mizan_%'`
+          );
+          existingTableCount = tblRes.rowCount ?? 0;
+          for (const def of SQL_COLLECTION_TABLES) {
+            if (tblRes.rows.some((r) => r.table_name === def.tableName)) {
+              const cRes = await dbPool.query(
+                `SELECT COUNT(*)::int AS cnt FROM "${def.tableName}" WHERE "is_deleted" = FALSE`
+              );
+              rowCounts[def.collectionKey] = Number(cRes.rows[0]?.cnt ?? 0);
+            }
+          }
+        } finally {
+          await dbPool.end();
+        }
+      }
+    } else {
+      const conn = await mysql.createConnection({
+        host: session.host,
+        port: session.port,
+        user: session.username,
+        password: session.password,
+        connectTimeout: 8000,
+        ssl: session.encrypt ? { rejectUnauthorized: !session.trustServerCertificate } : undefined,
+      });
+      try {
+        const [verRows] = await conn.query<mysql.RowDataPacket[]>('SELECT VERSION() AS ver');
+        serverVersion = `MySQL ${String(verRows[0]?.ver || '').slice(0, 60)}`;
+        steps[1].status = 'done';
+        steps[1].detail = `اتصال موفق به ${session.serverDisplay}`;
+        steps[1].durationMs = Date.now() - t1;
+
+        activeStep = 'verify_schema';
+        steps[2].status = 'running';
+        const [existsRows] = await conn.execute<mysql.RowDataPacket[]>(
+          'SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = ?',
+          [session.databaseName]
+        );
+        databaseExists = existsRows.length > 0;
+        if (databaseExists) {
+          await conn.query(`USE \`${session.databaseName}\``);
+          const [tblRows] = await conn.query<mysql.RowDataPacket[]>(
+            `SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME LIKE 'mizan_%'`,
+            [session.databaseName]
+          );
+          existingTableCount = tblRows.length;
+          for (const def of SQL_COLLECTION_TABLES) {
+            if (tblRows.some((r) => r.TABLE_NAME === def.tableName)) {
+              const [cRows] = await conn.query<mysql.RowDataPacket[]>(
+                `SELECT COUNT(*) AS cnt FROM \`${def.tableName}\` WHERE \`is_deleted\` = 0`
+              );
+              rowCounts[def.collectionKey] = Number(cRows[0]?.cnt ?? 0);
+            }
+          }
+        }
+      } finally {
+        await conn.end();
+      }
+    }
+
+    steps[2].status = 'done';
+    steps[2].detail = databaseExists
+      ? `دیتابیس «${session.databaseName}» موجود است (${existingTableCount} جدول میزان)`
+      : `دیتابیس «${session.databaseName}» هنوز ساخته نشده است — می‌توانید همین حالا اسکریپت SQL را اجرا کنید.`;
+
+    session.lastTableCount = existingTableCount;
+    session.lastRowCounts = Object.keys(rowCounts).length > 0 ? rowCounts : undefined;
+
+    const sessionId =
+      existingSessionId && existingSessionId.length >= 32
+        ? existingSessionId
+        : crypto.randomBytes(32).toString('hex');
+    sqlSessions.set(sessionId, session);
+
+    return {
+      sessionId,
+      response: {
+        ok: true,
+        steps,
+        databaseExists,
+        serverVersion,
+        scriptPreview: generateFullSqlScript(session.engine, session.databaseName),
+        status: toPublicStatus(session),
+      },
+    };
+  } catch (err) {
+    const running = steps.find((s) => s.status === 'running');
+    if (running) {
+      activeStep = running.id;
+      running.status = 'error';
+    }
+    const diagnosis = diagnoseSqlError(err, activeStep, {
+      engine: session.engine,
+      host: session.host,
+      port: session.port,
+      databaseName: session.databaseName,
+      username: session.username,
+      instanceName: session.instanceName,
+      password: session.password,
+    });
+    if (running) running.detail = diagnosis.title;
+    return { response: { ok: false, steps, diagnosis } };
+  }
+}
+
+export async function executeSqlScriptOnSession(
+  sessionId: string | undefined,
+  options: {
+    mode: 'schema' | 'custom';
+    script?: string;
+    snapshot?: Partial<Record<string, unknown>>;
+  }
+): Promise<SqlProvisionResponse & { executedBatches?: number }> {
+  const session = sessionId ? sqlSessions.get(sessionId) : undefined;
+  if (!session) {
+    return {
+      ok: false,
+      steps: [],
+      diagnosis: {
+        code: 'NOT_CONNECTED',
+        title: 'ابتدا باید به سرور SQL متصل شوید',
+        step: 'connect_server',
+        cause: 'هنوز اتصال فعالی به سرور SQL برقرار نشده یا زمان نشست به پایان رسیده است.',
+        solutions: [
+          'نام سرور، نام کاربری و رمز عبور SQL را وارد کرده و ابتدا دکمه «اتصال به سرور SQL» را بزنید.',
+          'پس از نمایش وضعیت «متصل به سرور SQL»، روی دکمه «اجرای اسکریپت SQL» کلیک کنید.',
+        ],
+      },
+    };
+  }
+
+  // Standard built-in safe schema + optional seed data
+  if (options.mode === 'schema') {
+    const { response } = await provisionSqlDatabase(
+      {
+        engine: session.engine,
+        serverName: session.serverDisplay,
+        port: session.port,
+        databaseName: session.databaseName,
+        username: session.username,
+        password: session.password,
+        encrypt: session.encrypt,
+        trustServerCertificate: session.trustServerCertificate,
+      },
+      options.snapshot,
+      sessionId
+    );
+    return response;
+  }
+
+  // Custom SQL script execution on the caller's connected SQL server
+  const rawScript = String(options.script || '');
+  if (rawScript.length > 500_000) {
+    return {
+      ok: false,
+      steps: [
+        { id: 'validate', title: 'بررسی اسکریپت SQL', status: 'error', detail: 'حجم اسکریپت بیش از حد مجاز است' },
+      ],
+      diagnosis: {
+        code: 'SCRIPT_TOO_LARGE',
+        title: 'حجم اسکریپت بیش از ۵۰۰ کیلوبایت است',
+        step: 'validate',
+        cause: 'اسکریپت ارسال‌شده بسیار طولانی است و نمی‌تواند در یک درخواست اجرا شود.',
+        solutions: [
+          'اسکریپت را به بخش‌های کوچک‌تر تقسیم کنید یا گزینه «شامل داده‌های فعلی» را خاموش نمایید.',
+          'برای اجرای اسکریپت‌های بسیار حجیم، فایل .sql را دانلود کرده و در SSMS / pgAdmin / phpMyAdmin اجرا کنید.',
+        ],
+      },
+    };
+  }
+
+  const batches = splitSqlBatches(session.engine, rawScript);
+  if (batches.length === 0) {
+    return {
+      ok: false,
+      steps: [{ id: 'validate', title: 'بررسی اسکریپت SQL', status: 'error', detail: 'اسکریپت خالی است' }],
+      diagnosis: {
+        code: 'EMPTY_SCRIPT',
+        title: 'اسکریپت SQL خالی است',
+        step: 'validate',
+        cause: 'هیچ دستور قابل اجرایی در کادر اسکریپت یافت نشد.',
+        solutions: ['اسکریپت استاندارد را بارگذاری کنید یا حداقل یک دستور SQL معتبر وارد نمایید.'],
+      },
+    };
+  }
+
+  if (batches.length > 120) {
+    return {
+      ok: false,
+      steps: [
+        { id: 'validate', title: 'بررسی اسکریپت SQL', status: 'error', detail: 'تعداد دستورات بیش از ۱۲۰ عدد است' },
+      ],
+      diagnosis: {
+        code: 'TOO_MANY_BATCHES',
+        title: 'تعداد دستورات اسکریپت بیشتر از سقف مجاز (۱۲۰ دستور) است',
+        step: 'validate',
+        cause: 'برای جلوگیری از کندی یا قطع ارتباط، در هر نوبت حداکثر ۱۲۰ بخش SQL اجرا می‌شود.',
+        solutions: ['اسکریپت را در دو مرحله اجرا کنید یا از «اجرای اسکریپت استاندارد برنامه» استفاده نمایید.'],
+      },
+    };
+  }
+
+  const steps: SqlProvisionStep[] = [
+    { id: 'validate', title: `آماده‌سازی ${batches.length} بخش از اسکریپت SQL`, status: 'done' },
+    { id: 'connect_server', title: 'اتصال به سرور SQL', status: 'running' },
+    { id: 'create_tables', title: 'اجرای دستورات اسکریپت روی سرور', status: 'pending' },
+    { id: 'verify_schema', title: 'بررسی نهایی وضعیت جداول', status: 'pending' },
+  ];
+
+  let activeStep: SqlProvisionStep['id'] = 'connect_server';
+  let executedBatches = 0;
+
+  try {
+    const tConn = Date.now();
+    if (session.engine === 'mssql') {
+      const pool = await new sql.ConnectionPool({
+        server: session.host,
+        port: session.instanceName ? undefined : session.port,
+        user: session.username,
+        password: session.password,
+        database: 'master',
+        connectionTimeout: 8000,
+        requestTimeout: 20000,
+        options: {
+          encrypt: session.encrypt,
+          trustServerCertificate: session.trustServerCertificate,
+          instanceName: session.instanceName,
+        },
+      }).connect();
+      try {
+        steps[1].status = 'done';
+        steps[1].durationMs = Date.now() - tConn;
+        activeStep = 'create_tables';
+        steps[2].status = 'running';
+        const tRun = Date.now();
+        for (let i = 0; i < batches.length; i += 1) {
+          await pool.request().query(batches[i]);
+          executedBatches = i + 1;
+        }
+        steps[2].status = 'done';
+        steps[2].detail = `${executedBatches} بخش SQL بدون خطا اجرا شد`;
+        steps[2].durationMs = Date.now() - tRun;
+      } finally {
+        await pool.close();
+      }
+    } else if (session.engine === 'postgresql') {
+      const sslOpt = session.encrypt ? { rejectUnauthorized: !session.trustServerCertificate } : false;
+      const targetDb =
+        batches.some((b) => /\bCREATE\s+DATABASE\b/i.test(b)) ? 'postgres' : session.databaseName;
+      const pool = new PgPool({
+        host: session.host,
+        port: session.port,
+        user: session.username,
+        password: session.password,
+        database: targetDb,
+        ssl: sslOpt,
+        connectionTimeoutMillis: 8000,
+        statement_timeout: 20000,
+        max: 1,
+      });
+      try {
+        steps[1].status = 'done';
+        steps[1].durationMs = Date.now() - tConn;
+        activeStep = 'create_tables';
+        steps[2].status = 'running';
+        const tRun = Date.now();
+        for (let i = 0; i < batches.length; i += 1) {
+          await pool.query(batches[i]);
+          executedBatches = i + 1;
+        }
+        steps[2].status = 'done';
+        steps[2].detail = `${executedBatches} دستور SQL بدون خطا اجرا شد`;
+        steps[2].durationMs = Date.now() - tRun;
+      } finally {
+        await pool.end();
+      }
+    } else {
+      const conn = await mysql.createConnection({
+        host: session.host,
+        port: session.port,
+        user: session.username,
+        password: session.password,
+        connectTimeout: 8000,
+        ssl: session.encrypt ? { rejectUnauthorized: !session.trustServerCertificate } : undefined,
+      });
+      try {
+        steps[1].status = 'done';
+        steps[1].durationMs = Date.now() - tConn;
+        activeStep = 'create_tables';
+        steps[2].status = 'running';
+        const tRun = Date.now();
+        for (let i = 0; i < batches.length; i += 1) {
+          await conn.query(batches[i]);
+          executedBatches = i + 1;
+        }
+        steps[2].status = 'done';
+        steps[2].detail = `${executedBatches} دستور SQL بدون خطا اجرا شد`;
+        steps[2].durationMs = Date.now() - tRun;
+      } finally {
+        await conn.end();
+      }
+    }
+
+    steps[3].status = 'done';
+    steps[3].detail = 'اجرای اسکریپت با موفقیت تکمیل شد';
+    session.lastSyncAt = new Date().toISOString();
+
+    // Refresh table count softly after custom script
+    const refreshed = await connectSqlOnly(
+      {
+        engine: session.engine,
+        serverName: session.serverDisplay,
+        port: session.port,
+        databaseName: session.databaseName,
+        username: session.username,
+        password: session.password,
+        encrypt: session.encrypt,
+        trustServerCertificate: session.trustServerCertificate,
+      },
+      sessionId
+    );
+    if (refreshed.response.ok && refreshed.response.status) {
+      session.lastTableCount = refreshed.response.status.tableCount;
+      session.lastRowCounts = refreshed.response.status.rowCounts;
+    }
+
+    return {
+      ok: true,
+      steps,
+      executedBatches,
+      status: toPublicStatus(session),
+    };
+  } catch (err) {
+    const running = steps.find((s) => s.status === 'running');
+    if (running) {
+      activeStep = running.id;
+      running.status = 'error';
+    }
+    const baseDiag = diagnoseSqlError(err, activeStep, {
+      engine: session.engine,
+      host: session.host,
+      port: session.port,
+      databaseName: session.databaseName,
+      username: session.username,
+      instanceName: session.instanceName,
+      password: session.password,
+    });
+    const batchNote =
+      activeStep === 'create_tables'
+        ? ` (خطا در دستور شماره ${executedBatches + 1} از ${batches.length})`
+        : '';
+    const diagnosis: SqlDiagnosticError = {
+      ...baseDiag,
+      title: `${baseDiag.title}${batchNote}`,
+    };
+    if (running) running.detail = diagnosis.title;
+    return {
+      ok: false,
+      steps,
+      executedBatches,
+      diagnosis,
+    };
   }
 }
 
