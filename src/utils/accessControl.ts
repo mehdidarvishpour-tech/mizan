@@ -91,6 +91,8 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
         perms.treasury_receipt ||
         perms.treasury_payment
       );
+    case 'enterprise_governance':
+      return perms.settings_manage || perms.users_manage || perms.accounting_coding;
     case 'system_control':
       return perms.settings_manage || perms.users_manage || perms.reports_profit || perms.accounting_coding;
   }

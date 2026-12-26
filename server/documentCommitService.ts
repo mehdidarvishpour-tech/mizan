@@ -6,6 +6,18 @@ import {
   type MizanStructuredError,
   classifyAndBuildMizanError,
 } from '../shared/mizanErrors.ts';
+import {
+  Decimal,
+  calculateExactInvoiceTotals,
+  sumDecimals,
+} from '../shared/decimal.ts';
+import { assertJournalBalanced } from '../shared/accountingInvariants.ts';
+import {
+  checkFiscalPeriodInTx,
+  loadActiveTaxRulesInTx,
+  resolveAndSnapshotTaxContext,
+  toIsoDateOnly,
+} from './documentSettingsSnapshot.ts';
 
 export type CommitDocType =
   | 'sale_invoice'
@@ -187,16 +199,104 @@ export interface DocumentCommitStore {
   ): Promise<DocumentCommitResult>;
 }
 
+function safeMoneyDecimal(raw: unknown): Decimal {
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return Decimal.ZERO;
+  }
+  try {
+    const d = Decimal.from(raw as string | number | bigint).round(0, 'HALF_UP');
+    return d.isNegative() ? Decimal.ZERO : d;
+  } catch {
+    return Decimal.ZERO;
+  }
+}
+
 function safeMoney(raw: unknown): number {
-  const n = Math.round(Number(raw));
-  if (!Number.isFinite(n) || n < 0) return 0;
-  return n;
+  return Number(safeMoneyDecimal(raw).toSQLDecimal19_0());
+}
+
+function safeQtyDecimal(raw: unknown): Decimal {
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return Decimal.ZERO;
+  }
+  try {
+    const d = Decimal.from(raw as string | number | bigint).round(4, 'HALF_UP');
+    return d.isPositive() ? d : Decimal.ZERO;
+  } catch {
+    return Decimal.ZERO;
+  }
 }
 
 function safeQty(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.round(n * 10000) / 10000;
+  return Number(safeQtyDecimal(raw).toSQLDecimal19_4());
+}
+
+/**
+ * Pure exact Decimal calculation helper for commit invoice totals (Rule 15).
+ * Exposed for automated verification with zero floating-point drift.
+ */
+export function computeExactInvoiceAmountsForCommit(params: {
+  items: Array<{
+    quantity: string | number;
+    unitPrice: string | number;
+    unitCost: string | number;
+    lineDiscount?: string | number;
+  }>;
+  orderDiscount?: string | number;
+  taxPercent?: string | number;
+  paidAmount?: string | number;
+}) {
+  const safeItems = params.items.map((it) => {
+    const qty = Decimal.from(it.quantity).round(4, 'HALF_UP');
+    const unitPrice = Decimal.from(it.unitPrice).round(0, 'HALF_UP');
+    const unitCost = Decimal.from(it.unitCost).round(0, 'HALF_UP');
+    const gross = qty.mul(unitPrice).round(0, 'HALF_UP');
+    const rawDisc = safeMoneyDecimal(it.lineDiscount);
+    const clampedDisc = rawDisc.gt(gross) ? gross : rawDisc;
+    return {
+      quantity: qty.toSQLDecimal19_4(),
+      unitPrice: unitPrice.toSQLDecimal19_0(),
+      unitCost: unitCost.toSQLDecimal19_0(),
+      lineDiscount: clampedDisc.toSQLDecimal19_0(),
+      lineCostValue: qty.mul(unitCost).round(0, 'HALF_UP').toSQLDecimal19_0(),
+    };
+  });
+
+  const netAfterLineDec = sumDecimals(
+    safeItems.map((it) =>
+      Decimal.from(it.quantity)
+        .mul(it.unitPrice)
+        .round(0, 'HALF_UP')
+        .sub(it.lineDiscount)
+    )
+  );
+  const rawOrderDisc = safeMoneyDecimal(params.orderDiscount);
+  const orderDisc = rawOrderDisc.gt(netAfterLineDec) ? netAfterLineDec : rawOrderDisc;
+
+  const exact = calculateExactInvoiceTotals({
+    items: safeItems.map((it) => ({
+      quantity: it.quantity,
+      unitPrice: it.unitPrice,
+      lineDiscount: it.lineDiscount,
+    })),
+    orderDiscount: orderDisc.toSQLDecimal19_0(),
+    taxPercent: params.taxPercent ?? '0',
+    paidAmount: safeMoneyDecimal(params.paidAmount).toSQLDecimal19_0(),
+    roundingMode: 'HALF_UP',
+  });
+
+  const clampedPaid = Decimal.from(exact.paidAmount).gt(exact.totalAmount)
+    ? exact.totalAmount
+    : exact.paidAmount;
+  const totalCostValue = sumDecimals(safeItems.map((it) => it.lineCostValue)).toSQLDecimal19_0();
+
+  return {
+    ...exact,
+    paidAmount: clampedPaid,
+    remainingAmount: Decimal.from(exact.totalAmount).sub(clampedPaid).toSQLDecimal19_0(),
+    totalCostValue,
+    lineCostValues: safeItems.map((it) => it.lineCostValue),
+  };
 }
 
 function buildAllCommittedStepsFromVerified(
@@ -320,20 +420,20 @@ export function validateCommitInput(
 
   if (docType === 'journal_voucher') {
     const jLines = Array.isArray(raw.journalLines) ? raw.journalLines : [];
-    if (jLines.length < 2) {
+    const balanceCheck = assertJournalBalanced(
+      jLines.map((l) => ({
+        accountCode: String(l.accountCode || '').trim(),
+        accountName: String(l.accountName || '').trim(),
+        debit: safeMoneyDecimal(l.debit),
+        credit: safeMoneyDecimal(l.credit),
+        description: l.description ? String(l.description) : undefined,
+      }))
+    );
+    if (!balanceCheck.ok) {
       return {
         ok: false,
-        code: 'INVALID_JOURNAL',
-        error: 'سند حسابداری باید حداقل دو ردیف (بدهکار و بستانکار) داشته باشد.',
-      };
-    }
-    const totalDebit = jLines.reduce((s, l) => s + safeMoney(l.debit), 0);
-    const totalCredit = jLines.reduce((s, l) => s + safeMoney(l.credit), 0);
-    if (totalDebit <= 0 || totalDebit !== totalCredit) {
-      return {
-        ok: false,
-        code: 'UNBALANCED_JOURNAL',
-        error: `سند حسابداری تراز نیست (جمع بدهکار: ${totalDebit}، جمع بستانکار: ${totalCredit}).`,
+        code: balanceCheck.errorCode === 'EMPTY_JOURNAL' ? 'INVALID_JOURNAL' : balanceCheck.errorCode ?? 'UNBALANCED_JOURNAL',
+        error: balanceCheck.error ?? 'سند حسابداری تراز نیست.',
       };
     }
   }
@@ -599,7 +699,17 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         }
       }
 
-      const docDate = input.date ? new Date(input.date) : new Date();
+      const docDateIso = toIsoDateOnly(input.date);
+      const docDate = new Date(`${docDateIso}T00:00:00.000Z`);
+      const periodCheck = await checkFiscalPeriodInTx(tx, this.sqlLib, docDateIso);
+      if (!periodCheck.ok) {
+        throw Object.assign(new Error(periodCheck.error || 'دوره مالی بسته شده است.'), {
+          step: 'allocate_number' as CommitStepId,
+          code: periodCheck.code || 'FISCAL_PERIOD_CLOSED',
+        });
+      }
+      const taxRules = await loadActiveTaxRulesInTx(tx, this.sqlLib);
+
       let invoiceId: string | undefined;
       let invoiceNumber: string | undefined;
       let invVoucherId: string | undefined;
@@ -610,6 +720,8 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
       let paymentNumber: string | undefined;
       let totalAmount = 0;
       let paidAmount = 0;
+      let totalAmountExact = '0';
+      let paidAmountExact = '0';
 
       // Resolve default warehouse
       let warehouseId = input.warehouseId;
@@ -654,15 +766,15 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         const allowNegativeStock =
           String(allowNegRes.recordset[0]?.setting_value ?? '').toLowerCase() === 'true';
 
-        let subtotal = 0;
         const builtItems: Array<{
           productId: string;
           name: string;
-          quantity: number;
-          unitPrice: number;
-          unitCost: number;
-          lineDiscount: number;
-          lineTotal: number;
+          quantityExact: string;
+          unitPriceExact: string;
+          unitCostExact: string;
+          lineDiscountExact: string;
+          lineTotalExact: string;
+          lineCostExact: string;
         }> = [];
 
         for (const it of input.items ?? []) {
@@ -678,43 +790,68 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
             });
           }
           const prod = prodRes.recordset[0] as Record<string, unknown>;
-          const currentStock = Number(prod.stock);
-          if (isSale && !allowNegativeStock && currentStock < it.quantity) {
+          const currentStockDec = Decimal.from(String(prod.stock ?? '0')).round(4, 'HALF_UP');
+          const reqQtyDec = safeQtyDecimal(it.quantity);
+          if (isSale && !allowNegativeStock && currentStockDec.lt(reqQtyDec)) {
             throw Object.assign(
               new Error(
-                `موجودی کالای «${String(prod.name)}» کافی نیست (موجودی: ${currentStock}، درخواست: ${it.quantity}).`
+                `موجودی کالای «${String(prod.name)}» کافی نیست (موجودی: ${currentStockDec.toString()}، درخواست: ${reqQtyDec.toString()}).`
               ),
               { step: 'write_inventory_voucher' as CommitStepId, code: 'INSUFFICIENT_STOCK' }
             );
           }
-          const unitPrice =
+          const unitPriceDec =
             it.unitPrice !== undefined
-              ? it.unitPrice
-              : isSale
-                ? Number(prod.sale_price)
-                : Number(prod.purchase_price);
-          const unitCost = Number(prod.purchase_price);
-          const rawLine = Math.round(it.quantity * unitPrice);
-          const lineDiscount = Math.min(safeMoney(it.lineDiscount), rawLine);
-          const lineTotal = rawLine - lineDiscount;
-          subtotal += lineTotal;
+              ? safeMoneyDecimal(it.unitPrice)
+              : Decimal.from(String((isSale ? prod.sale_price : prod.purchase_price) ?? '0')).round(0, 'HALF_UP');
+          const unitCostDec = Decimal.from(String(prod.purchase_price ?? '0')).round(0, 'HALF_UP');
+          const grossDec = reqQtyDec.mul(unitPriceDec).round(0, 'HALF_UP');
+          const rawLineDisc = safeMoneyDecimal(it.lineDiscount);
+          const lineDiscDec = rawLineDisc.gt(grossDec) ? grossDec : rawLineDisc;
+          const lineTotalDec = grossDec.sub(lineDiscDec);
+          const lineCostDec = reqQtyDec.mul(unitCostDec).round(0, 'HALF_UP');
+
           builtItems.push({
             productId: String(prod.id),
             name: String(prod.name),
-            quantity: it.quantity,
-            unitPrice,
-            unitCost,
-            lineDiscount,
-            lineTotal,
+            quantityExact: reqQtyDec.toSQLDecimal19_4(),
+            unitPriceExact: unitPriceDec.toSQLDecimal19_0(),
+            unitCostExact: unitCostDec.toSQLDecimal19_0(),
+            lineDiscountExact: lineDiscDec.toSQLDecimal19_0(),
+            lineTotalExact: lineTotalDec.toSQLDecimal19_0(),
+            lineCostExact: lineCostDec.toSQLDecimal19_0(),
           });
         }
 
-        const discount = Math.min(safeMoney(input.discount), subtotal);
-        const taxPercent = Math.max(0, Math.min(100, Number(input.taxPercent) || 0));
-        const taxableBase = subtotal - discount;
-        const taxAmount = Math.round((taxableBase * taxPercent) / 100);
-        totalAmount = taxableBase + taxAmount;
-        paidAmount = Math.min(safeMoney(input.paidAmount), totalAmount);
+        const taxSnapshot = resolveAndSnapshotTaxContext({
+          documentDateIso: docDateIso,
+          taxRules,
+          explicitTaxPercent: input.taxPercent !== undefined ? input.taxPercent : null,
+          allowNegativeStock,
+          roundingMode: 'HALF_UP',
+        });
+
+        const exactTotals = computeExactInvoiceAmountsForCommit({
+          items: builtItems.map((b) => ({
+            quantity: b.quantityExact,
+            unitPrice: b.unitPriceExact,
+            unitCost: b.unitCostExact,
+            lineDiscount: b.lineDiscountExact,
+          })),
+          orderDiscount: safeMoneyDecimal(input.discount).toSQLDecimal19_0(),
+          taxPercent: taxSnapshot.taxPercent.toString(),
+          paidAmount: safeMoneyDecimal(input.paidAmount).toSQLDecimal19_0(),
+        });
+
+        totalAmountExact = exactTotals.totalAmount;
+        paidAmountExact = exactTotals.paidAmount;
+        totalAmount = Number(totalAmountExact);
+        paidAmount = Number(paidAmountExact);
+
+        const subtotalExact = sumDecimals(builtItems.map((b) => b.lineTotalExact)).toSQLDecimal19_0();
+        const invoiceOrderDiscExact = exactTotals.orderDiscount;
+        const taxAmountExact = exactTotals.taxAmount;
+        const taxPercentExact = taxSnapshot.taxPercent.toString();
 
         invoiceId = `inv-${crypto.randomUUID()}`;
         const invReq = new this.sqlLib.Request(tx);
@@ -725,22 +862,28 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         invReq.input('contact_id', this.sqlLib.NVarChar(64), input.contactId!);
         invReq.input('branch_id', this.sqlLib.NVarChar(64), input.branchId ?? null);
         invReq.input('warehouse_id', this.sqlLib.NVarChar(64), warehouseId ?? null);
-        invReq.input('subtotal', this.sqlLib.Decimal(19, 0), subtotal);
-        invReq.input('discount', this.sqlLib.Decimal(19, 0), discount);
-        invReq.input('tax_percent', this.sqlLib.Decimal(5, 2), taxPercent);
-        invReq.input('tax_amount', this.sqlLib.Decimal(19, 0), taxAmount);
-        invReq.input('total_amount', this.sqlLib.Decimal(19, 0), totalAmount);
-        invReq.input('paid_amount', this.sqlLib.Decimal(19, 0), paidAmount);
+        invReq.input('subtotal', this.sqlLib.Decimal(19, 0), subtotalExact);
+        invReq.input('discount', this.sqlLib.Decimal(19, 0), invoiceOrderDiscExact);
+        invReq.input('tax_percent', this.sqlLib.Decimal(5, 2), taxPercentExact);
+        invReq.input('tax_amount', this.sqlLib.Decimal(19, 0), taxAmountExact);
+        invReq.input('total_amount', this.sqlLib.Decimal(19, 0), totalAmountExact);
+        invReq.input('paid_amount', this.sqlLib.Decimal(19, 0), paidAmountExact);
         invReq.input('notes', this.sqlLib.NVarChar(600), input.notes ?? null);
+        invReq.input('fiscal_period_id', this.sqlLib.NVarChar(64), periodCheck.fiscalPeriodId ?? null);
+        invReq.input('settings_snapshot_json', this.sqlLib.NVarChar(this.sqlLib.MAX), taxSnapshot.snapshotJson);
+        invReq.input('correlation_id', this.sqlLib.NVarChar(120), input.operationId);
+        invReq.input('client_id', this.sqlLib.NVarChar(100), input.clientId ?? null);
         invReq.input('created_by', this.sqlLib.NVarChar(64), actor.id);
         await invReq.query(`
           INSERT INTO dbo.invoices (
             id, invoice_number, invoice_type, invoice_date, contact_id, branch_id, warehouse_id,
-            subtotal, discount, tax_percent, tax_amount, total_amount, paid_amount, notes, created_by
+            subtotal, discount, tax_percent, tax_amount, total_amount, paid_amount, notes,
+            document_status, fiscal_period_id, settings_snapshot_json, correlation_id, client_id, created_by
           )
           VALUES (
             @id, @invoice_number, @invoice_type, @invoice_date, @contact_id, @branch_id, @warehouse_id,
-            @subtotal, @discount, @tax_percent, @tax_amount, @total_amount, @paid_amount, @notes, @created_by
+            @subtotal, @discount, @tax_percent, @tax_amount, @total_amount, @paid_amount, @notes,
+            N'posted', @fiscal_period_id, @settings_snapshot_json, @correlation_id, @client_id, @created_by
           );
         `);
 
@@ -750,11 +893,11 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           itemReq.input('invoice_id', this.sqlLib.NVarChar(64), invoiceId);
           itemReq.input('product_id', this.sqlLib.NVarChar(64), line.productId);
           itemReq.input('warehouse_id', this.sqlLib.NVarChar(64), warehouseId ?? null);
-          itemReq.input('quantity', this.sqlLib.Decimal(19, 4), line.quantity);
-          itemReq.input('unit_price', this.sqlLib.Decimal(19, 0), line.unitPrice);
-          itemReq.input('unit_cost', this.sqlLib.Decimal(19, 0), line.unitCost);
-          itemReq.input('line_discount', this.sqlLib.Decimal(19, 0), line.lineDiscount);
-          itemReq.input('line_total', this.sqlLib.Decimal(19, 0), line.lineTotal);
+          itemReq.input('quantity', this.sqlLib.Decimal(19, 4), line.quantityExact);
+          itemReq.input('unit_price', this.sqlLib.Decimal(19, 0), line.unitPriceExact);
+          itemReq.input('unit_cost', this.sqlLib.Decimal(19, 0), line.unitCostExact);
+          itemReq.input('line_discount', this.sqlLib.Decimal(19, 0), line.lineDiscountExact);
+          itemReq.input('line_total', this.sqlLib.Decimal(19, 0), line.lineTotalExact);
           await itemReq.query(`
             INSERT INTO dbo.invoice_items (
               id, invoice_id, product_id, warehouse_id, quantity, unit_price, unit_cost, line_discount, line_total
@@ -780,17 +923,14 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           });
         }
         invVoucherId = `iv-${crypto.randomUUID()}`;
-        const totalCostValue = builtItems.reduce(
-          (sum, b) => sum + Math.round(b.quantity * b.unitCost),
-          0
-        );
+        const totalCostValueExact = exactTotals.totalCostValue;
         const ivReq = new this.sqlLib.Request(tx);
         ivReq.input('id', this.sqlLib.NVarChar(64), invVoucherId);
         ivReq.input('voucher_number', this.sqlLib.NVarChar(64), invVoucherNumber);
         ivReq.input('voucher_kind', this.sqlLib.NVarChar(32), isSale ? 'sale_issue' : 'purchase_receipt');
         ivReq.input('voucher_date', this.sqlLib.Date, docDate);
         ivReq.input('warehouse_id', this.sqlLib.NVarChar(64), warehouseId);
-        ivReq.input('total_value', this.sqlLib.Decimal(19, 0), totalCostValue);
+        ivReq.input('total_value', this.sqlLib.Decimal(19, 0), totalCostValueExact);
         ivReq.input(
           'description',
           this.sqlLib.NVarChar(500),
@@ -798,36 +938,38 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         );
         ivReq.input('source_document_type', this.sqlLib.NVarChar(32), 'invoice');
         ivReq.input('source_document_id', this.sqlLib.NVarChar(64), invoiceId);
+        ivReq.input('correlation_id', this.sqlLib.NVarChar(120), input.operationId);
         ivReq.input('created_by', this.sqlLib.NVarChar(64), actor.id);
         await ivReq.query(`
           INSERT INTO dbo.inventory_vouchers (
             id, voucher_number, voucher_kind, voucher_date, warehouse_id, total_value,
-            description, source_document_type, source_document_id, created_by
+            description, source_document_type, source_document_id, document_status, correlation_id, created_by
           )
           VALUES (
             @id, @voucher_number, @voucher_kind, @voucher_date, @warehouse_id, @total_value,
-            @description, @source_document_type, @source_document_id, @created_by
+            @description, @source_document_type, @source_document_id, N'posted', @correlation_id, @created_by
           );
         `);
 
         for (const line of builtItems) {
-          const lineValue = Math.round(line.quantity * line.unitCost);
           const iviReq = new this.sqlLib.Request(tx);
           iviReq.input('id', this.sqlLib.NVarChar(64), `ivi-${crypto.randomUUID()}`);
           iviReq.input('voucher_id', this.sqlLib.NVarChar(64), invVoucherId);
           iviReq.input('product_id', this.sqlLib.NVarChar(64), line.productId);
-          iviReq.input('quantity', this.sqlLib.Decimal(19, 4), line.quantity);
-          iviReq.input('unit_cost', this.sqlLib.Decimal(19, 0), line.unitCost);
-          iviReq.input('line_value', this.sqlLib.Decimal(19, 0), lineValue);
+          iviReq.input('quantity', this.sqlLib.Decimal(19, 4), line.quantityExact);
+          iviReq.input('unit_cost', this.sqlLib.Decimal(19, 0), line.unitCostExact);
+          iviReq.input('line_value', this.sqlLib.Decimal(19, 0), line.lineCostExact);
           await iviReq.query(`
             INSERT INTO dbo.inventory_voucher_items (id, voucher_id, product_id, quantity, unit_cost, line_value)
             VALUES (@id, @voucher_id, @product_id, @quantity, @unit_cost, @line_value);
           `);
 
-          const delta = isSale ? -line.quantity : line.quantity;
+          const deltaExact = isSale
+            ? Decimal.from(line.quantityExact).neg().toSQLDecimal19_4()
+            : line.quantityExact;
           const stkReq = new this.sqlLib.Request(tx);
           stkReq.input('pid', this.sqlLib.NVarChar(64), line.productId);
-          stkReq.input('delta', this.sqlLib.Decimal(19, 4), delta);
+          stkReq.input('delta', this.sqlLib.Decimal(19, 4), deltaExact);
           await stkReq.query(
             'UPDATE dbo.products SET stock = stock + @delta, updated_at = SYSUTCDATETIME() WHERE id = @pid'
           );
@@ -837,8 +979,8 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           movReq.input('product_id', this.sqlLib.NVarChar(64), line.productId);
           movReq.input('warehouse_id', this.sqlLib.NVarChar(64), warehouseId);
           movReq.input('movement_type', this.sqlLib.NVarChar(24), isSale ? 'out' : 'in');
-          movReq.input('quantity', this.sqlLib.Decimal(19, 4), line.quantity);
-          movReq.input('unit_cost', this.sqlLib.Decimal(19, 0), line.unitCost);
+          movReq.input('quantity', this.sqlLib.Decimal(19, 4), line.quantityExact);
+          movReq.input('unit_cost', this.sqlLib.Decimal(19, 0), line.unitCostExact);
           movReq.input('source_document_type', this.sqlLib.NVarChar(32), 'invoice');
           movReq.input('source_document_id', this.sqlLib.NVarChar(64), invoiceId);
           movReq.input('reference_number', this.sqlLib.NVarChar(64), invVoucherNumber);
@@ -861,8 +1003,25 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           `${isSale ? 'حواله انبار' : 'رسید انبار'} ${invVoucherNumber} ثبت شد.`
         );
 
-        // Step 6: Balanced journal voucher
+        // Step 6: Balanced journal voucher (verified strictly by exact Decimal invariant)
         currentStep = 'write_journal_voucher';
+        const jvLines = isSale
+          ? [
+              { accountCode: '1103', accountName: 'حساب‌های دریافتنی تجاری', debit: totalAmountExact, credit: '0' },
+              { accountCode: '4101', accountName: 'درآمد فروش کالا', debit: '0', credit: totalAmountExact },
+            ]
+          : [
+              { accountCode: '1301', accountName: 'موجودی کالا', debit: totalAmountExact, credit: '0' },
+              { accountCode: '2101', accountName: 'حساب‌های پرداختنی تجاری', debit: '0', credit: totalAmountExact },
+            ];
+        const jvBalance = assertJournalBalanced(jvLines);
+        if (!jvBalance.ok) {
+          throw Object.assign(new Error(jvBalance.error || 'سند حسابداری فاکتور تراز نیست.'), {
+            step: 'write_journal_voucher' as CommitStepId,
+            code: jvBalance.errorCode || 'UNBALANCED_JOURNAL',
+          });
+        }
+
         journalVoucherId = `jv-${crypto.randomUUID()}`;
         const jvReq = new this.sqlLib.Request(tx);
         jvReq.input('id', this.sqlLib.NVarChar(64), journalVoucherId);
@@ -873,38 +1032,34 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           this.sqlLib.NVarChar(500),
           `${isSale ? 'سند فروش' : 'سند خرید'} بابت فاکتور ${invoiceNumber}`
         );
-        jvReq.input('total_debit', this.sqlLib.Decimal(19, 0), totalAmount);
-        jvReq.input('total_credit', this.sqlLib.Decimal(19, 0), totalAmount);
+        jvReq.input('total_debit', this.sqlLib.Decimal(19, 0), jvBalance.totalDebit);
+        jvReq.input('total_credit', this.sqlLib.Decimal(19, 0), jvBalance.totalCredit);
         jvReq.input('source_document_type', this.sqlLib.NVarChar(32), 'invoice');
         jvReq.input('source_document_id', this.sqlLib.NVarChar(64), invoiceId);
+        jvReq.input('fiscal_period_id', this.sqlLib.NVarChar(64), periodCheck.fiscalPeriodId ?? null);
+        jvReq.input('settings_snapshot_json', this.sqlLib.NVarChar(this.sqlLib.MAX), taxSnapshot.snapshotJson);
+        jvReq.input('correlation_id', this.sqlLib.NVarChar(120), input.operationId);
+        jvReq.input('client_id', this.sqlLib.NVarChar(100), input.clientId ?? null);
         jvReq.input('created_by', this.sqlLib.NVarChar(64), actor.id);
         await jvReq.query(`
           INSERT INTO dbo.journal_vouchers (
             id, voucher_number, voucher_date, description, total_debit, total_credit,
-            source_document_type, source_document_id, created_by
+            source_document_type, source_document_id, document_status, fiscal_period_id,
+            settings_snapshot_json, correlation_id, client_id, created_by
           )
           VALUES (
             @id, @voucher_number, @voucher_date, @description, @total_debit, @total_credit,
-            @source_document_type, @source_document_id, @created_by
+            @source_document_type, @source_document_id, N'posted', @fiscal_period_id,
+            @settings_snapshot_json, @correlation_id, @client_id, @created_by
           );
         `);
-
-        const jvLines = isSale
-          ? [
-              { code: '1103', name: 'حساب‌های دریافتنی تجاری', debit: totalAmount, credit: 0 },
-              { code: '4101', name: 'درآمد فروش کالا', debit: 0, credit: totalAmount },
-            ]
-          : [
-              { code: '1301', name: 'موجودی کالا', debit: totalAmount, credit: 0 },
-              { code: '2101', name: 'حساب‌های پرداختنی تجاری', debit: 0, credit: totalAmount },
-            ];
 
         for (const jl of jvLines) {
           const jlReq = new this.sqlLib.Request(tx);
           jlReq.input('id', this.sqlLib.NVarChar(64), `jvl-${crypto.randomUUID()}`);
           jlReq.input('voucher_id', this.sqlLib.NVarChar(64), journalVoucherId);
-          jlReq.input('account_code', this.sqlLib.NVarChar(40), jl.code);
-          jlReq.input('account_name', this.sqlLib.NVarChar(160), jl.name);
+          jlReq.input('account_code', this.sqlLib.NVarChar(40), jl.accountCode);
+          jlReq.input('account_name', this.sqlLib.NVarChar(160), jl.accountName);
           jlReq.input('description', this.sqlLib.NVarChar(400), `فاکتور ${invoiceNumber}`);
           jlReq.input('debit', this.sqlLib.Decimal(19, 0), jl.debit);
           jlReq.input('credit', this.sqlLib.Decimal(19, 0), jl.credit);
@@ -922,7 +1077,7 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
 
         // Step 7: Optional receipt / payment
         currentStep = 'write_payment';
-        if (paidAmount > 0) {
+        if (Decimal.from(paidAmountExact).isPositive()) {
           paymentNumber = await this.allocateCounter(
             tx,
             isSale ? 'treasury_receipt' : 'treasury_payment',
@@ -935,7 +1090,7 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           ttReq.input('transaction_number', this.sqlLib.NVarChar(64), paymentNumber);
           ttReq.input('tx_type', this.sqlLib.NVarChar(24), isSale ? 'receipt' : 'payment');
           ttReq.input('tx_date', this.sqlLib.Date, docDate);
-          ttReq.input('amount', this.sqlLib.Decimal(19, 0), paidAmount);
+          ttReq.input('amount', this.sqlLib.Decimal(19, 0), paidAmountExact);
           ttReq.input('contact_id', this.sqlLib.NVarChar(64), input.contactId!);
           ttReq.input(
             'financial_account_id',
@@ -961,10 +1116,12 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
           `);
 
           if (input.financialAccountId) {
-            const balDelta = isSale ? paidAmount : -paidAmount;
+            const balDeltaExact = isSale
+              ? paidAmountExact
+              : Decimal.from(paidAmountExact).neg().toSQLDecimal19_0();
             const balReq = new this.sqlLib.Request(tx);
             balReq.input('aid', this.sqlLib.NVarChar(64), input.financialAccountId);
-            balReq.input('delta', this.sqlLib.Decimal(19, 0), balDelta);
+            balReq.input('delta', this.sqlLib.Decimal(19, 0), balDeltaExact);
             await balReq.query(
               'UPDATE dbo.financial_accounts SET current_balance = current_balance + @delta, updated_at = SYSUTCDATETIME() WHERE id = @aid'
             );
@@ -996,8 +1153,29 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         markStep(steps, 'write_inventory_voucher', 'succeeded', 'بدون نیاز به حواله/رسید انبار.');
 
         currentStep = 'write_journal_voucher';
-        const lines = input.journalLines ?? [];
-        totalAmount = lines.reduce((s, l) => s + safeMoney(l.debit), 0);
+        const lines = (input.journalLines ?? []).map((l) => ({
+          accountCode: l.accountCode,
+          accountName: l.accountName,
+          description: l.description,
+          debit: safeMoneyDecimal(l.debit).toSQLDecimal19_0(),
+          credit: safeMoneyDecimal(l.credit).toSQLDecimal19_0(),
+        }));
+        const jvBalance = assertJournalBalanced(lines);
+        if (!jvBalance.ok) {
+          throw Object.assign(new Error(jvBalance.error || 'سند حسابداری تراز نیست.'), {
+            step: 'write_journal_voucher' as CommitStepId,
+            code: jvBalance.errorCode || 'UNBALANCED_JOURNAL',
+          });
+        }
+        const manualTaxSnapshot = resolveAndSnapshotTaxContext({
+          documentDateIso: docDateIso,
+          taxRules,
+          explicitTaxPercent: '0',
+          roundingMode: 'HALF_UP',
+        });
+
+        totalAmountExact = jvBalance.totalDebit;
+        totalAmount = Number(totalAmountExact);
         journalVoucherId = `jv-${crypto.randomUUID()}`;
 
         const jvReq = new this.sqlLib.Request(tx);
@@ -1005,19 +1183,25 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         jvReq.input('voucher_number', this.sqlLib.NVarChar(64), journalVoucherNumber);
         jvReq.input('voucher_date', this.sqlLib.Date, docDate);
         jvReq.input('description', this.sqlLib.NVarChar(500), input.notes ?? 'سند حسابداری دستی');
-        jvReq.input('total_debit', this.sqlLib.Decimal(19, 0), totalAmount);
-        jvReq.input('total_credit', this.sqlLib.Decimal(19, 0), totalAmount);
+        jvReq.input('total_debit', this.sqlLib.Decimal(19, 0), jvBalance.totalDebit);
+        jvReq.input('total_credit', this.sqlLib.Decimal(19, 0), jvBalance.totalCredit);
         jvReq.input('source_document_type', this.sqlLib.NVarChar(32), 'manual');
         jvReq.input('source_document_id', this.sqlLib.NVarChar(64), journalVoucherId);
+        jvReq.input('fiscal_period_id', this.sqlLib.NVarChar(64), periodCheck.fiscalPeriodId ?? null);
+        jvReq.input('settings_snapshot_json', this.sqlLib.NVarChar(this.sqlLib.MAX), manualTaxSnapshot.snapshotJson);
+        jvReq.input('correlation_id', this.sqlLib.NVarChar(120), input.operationId);
+        jvReq.input('client_id', this.sqlLib.NVarChar(100), input.clientId ?? null);
         jvReq.input('created_by', this.sqlLib.NVarChar(64), actor.id);
         await jvReq.query(`
           INSERT INTO dbo.journal_vouchers (
             id, voucher_number, voucher_date, description, total_debit, total_credit,
-            source_document_type, source_document_id, created_by
+            source_document_type, source_document_id, document_status, fiscal_period_id,
+            settings_snapshot_json, correlation_id, client_id, created_by
           )
           VALUES (
             @id, @voucher_number, @voucher_date, @description, @total_debit, @total_credit,
-            @source_document_type, @source_document_id, @created_by
+            @source_document_type, @source_document_id, N'posted', @fiscal_period_id,
+            @settings_snapshot_json, @correlation_id, @client_id, @created_by
           );
         `);
 
@@ -1056,8 +1240,8 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
       rcpReq.input('journal_voucher_number', this.sqlLib.NVarChar(64), journalVoucherNumber ?? null);
       rcpReq.input('payment_tx_id', this.sqlLib.NVarChar(64), paymentTxId ?? null);
       rcpReq.input('payment_number', this.sqlLib.NVarChar(64), paymentNumber ?? null);
-      rcpReq.input('total_amount', this.sqlLib.Decimal(19, 0), totalAmount);
-      rcpReq.input('paid_amount', this.sqlLib.Decimal(19, 0), paidAmount);
+      rcpReq.input('total_amount', this.sqlLib.Decimal(19, 0), totalAmountExact);
+      rcpReq.input('paid_amount', this.sqlLib.Decimal(19, 0), paidAmountExact);
       rcpReq.input('committed_by_user_id', this.sqlLib.NVarChar(64), actor.id);
       rcpReq.input('committed_by_name', this.sqlLib.NVarChar(160), actor.fullName);
       await rcpReq.query(`

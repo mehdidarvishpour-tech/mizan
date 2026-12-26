@@ -65,12 +65,19 @@ import {
   getActiveAuthService,
   getActiveClientRegistry,
   getActiveDocumentCommitService,
+  getActiveDocumentReversalService,
+  getActiveGovernanceService,
+  getActiveCompanyProvisioningService,
+  getActiveExactReportsService,
+  getActiveMoadianService,
+  getActiveBackupDrillService,
   getActiveSqlPool,
   getActiveSyncProcessor,
   getSqlServerStatus,
   initializeSqlServerAndMigrate,
   testSqlServerConnection,
 } from './server/sqlConnection.ts';
+import { GovernanceService } from './server/governanceService.ts';
 import type { SqlServerConfigInput } from './server/sqlConfigStore.ts';
 import {
   generateLocalTlsCertificate,
@@ -1007,6 +1014,555 @@ app.post('/api/documents/commit', requireMizanAuth, async (req: AuthedRequest, r
       ? 400
       : 409;
   res.status(httpStatus).json(result);
+});
+
+app.post('/api/documents/reverse-journal', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const reversalService = getActiveDocumentReversalService();
+  if (!reversalService || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const result = await reversalService.reverseJournalVoucher(
+    {
+      user: req.mizanUser,
+      clientId: String(req.headers['x-mizan-client-id'] || body.clientId || '').trim() || undefined,
+      ipAddress: extractClientIpFromReq(req),
+      correlationId: String(body.correlationId || crypto.randomUUID()).trim().slice(0, 120),
+    },
+    {
+      originalVoucherId: String(body.originalVoucherId || ''),
+      reason: String(body.reason || ''),
+      reversalDate: body.reversalDate ? String(body.reversalDate) : undefined,
+      hasAuthorizedPeriodOverride: Boolean(req.mizanUser.isAdmin && body.hasAuthorizedPeriodOverride),
+      overrideAuditId: body.overrideAuditId ? String(body.overrideAuditId) : undefined,
+    }
+  );
+  if (result.ok) {
+    broadcastDataChanged({
+      entityType: 'journal_voucher',
+      entityId: result.newJournalVoucherId,
+      action: 'create',
+      officialNumber: result.newJournalVoucherNumber,
+      actorName: req.mizanUser.fullName,
+    });
+  }
+  res.status(result.status).json(result);
+});
+
+app.post('/api/documents/adjust-journal', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const reversalService = getActiveDocumentReversalService();
+  if (!reversalService || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawLines = Array.isArray(body.lines) ? (body.lines as Array<Record<string, unknown>>) : [];
+  const result = await reversalService.adjustJournalVoucher(
+    {
+      user: req.mizanUser,
+      clientId: String(req.headers['x-mizan-client-id'] || body.clientId || '').trim() || undefined,
+      ipAddress: extractClientIpFromReq(req),
+      correlationId: String(body.correlationId || crypto.randomUUID()).trim().slice(0, 120),
+    },
+    {
+      originalVoucherId: String(body.originalVoucherId || ''),
+      reason: String(body.reason || ''),
+      adjustmentDate: body.adjustmentDate ? String(body.adjustmentDate) : undefined,
+      lines: rawLines.map((l) => ({
+        accountCode: String(l.accountCode || ''),
+        accountName: String(l.accountName || ''),
+        debit: String(l.debit ?? '0'),
+        credit: String(l.credit ?? '0'),
+        description: l.description ? String(l.description) : undefined,
+      })),
+      hasAuthorizedPeriodOverride: Boolean(req.mizanUser.isAdmin && body.hasAuthorizedPeriodOverride),
+      overrideAuditId: body.overrideAuditId ? String(body.overrideAuditId) : undefined,
+    }
+  );
+  if (result.ok) {
+    broadcastDataChanged({
+      entityType: 'journal_voucher',
+      entityId: result.newJournalVoucherId,
+      action: 'create',
+      officialNumber: result.newJournalVoucherNumber,
+      actorName: req.mizanUser.fullName,
+    });
+  }
+  res.status(result.status).json(result);
+});
+
+app.post('/api/documents/reverse-invoice', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const reversalService = getActiveDocumentReversalService();
+  if (!reversalService || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const result = await reversalService.reverseInvoice(
+    {
+      user: req.mizanUser,
+      clientId: String(req.headers['x-mizan-client-id'] || body.clientId || '').trim() || undefined,
+      ipAddress: extractClientIpFromReq(req),
+      correlationId: String(body.correlationId || crypto.randomUUID()).trim().slice(0, 120),
+    },
+    {
+      originalInvoiceId: String(body.originalInvoiceId || ''),
+      reason: String(body.reason || ''),
+      reversalDate: body.reversalDate ? String(body.reversalDate) : undefined,
+      hasAuthorizedPeriodOverride: Boolean(req.mizanUser.isAdmin && body.hasAuthorizedPeriodOverride),
+      overrideAuditId: body.overrideAuditId ? String(body.overrideAuditId) : undefined,
+    }
+  );
+  if (result.ok) {
+    broadcastDataChanged({
+      entityType: 'invoice',
+      entityId: result.newDocumentId,
+      action: 'create',
+      officialNumber: result.newDocumentNumber,
+      actorName: req.mizanUser.fullName,
+    });
+  }
+  res.status(result.status).json(result);
+});
+
+// ==================== Enterprise Governance (Fiscal Periods, Tax Rules, Audit Chain, Multi-Company) ====================
+
+app.get('/api/governance/overview', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const svc = getActiveGovernanceService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const overview = await svc.getOverview(req.mizanUser);
+    res.json(overview);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در دریافت اطلاعات حاکمیتی.' });
+  }
+});
+
+app.post('/api/governance/fiscal-periods', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveGovernanceService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const result = await svc.createFiscalPeriod(req.mizanUser, {
+    code: body.code ? String(body.code) : undefined,
+    title: body.title ? String(body.title) : undefined,
+    startDate: body.startDate ? String(body.startDate) : undefined,
+    endDate: body.endDate ? String(body.endDate) : undefined,
+  });
+  res.status(result.ok ? 201 : result.status).json(result);
+});
+
+app.post('/api/governance/fiscal-periods/:id/status', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveGovernanceService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const result = await svc.transitionFiscalPeriodStatus(req.mizanUser, {
+    id: String(req.params.id || ''),
+    targetStatus: body.targetStatus ? String(body.targetStatus) : undefined,
+    reason: body.reason ? String(body.reason) : undefined,
+  });
+  res.status(result.ok ? 200 : result.status).json(result);
+});
+
+app.post('/api/governance/tax-rules', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveGovernanceService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const result = await svc.createTaxRule(req.mizanUser, {
+    ruleCode: body.ruleCode ? String(body.ruleCode) : undefined,
+    effectiveFrom: body.effectiveFrom ? String(body.effectiveFrom) : undefined,
+    effectiveTo: body.effectiveTo ? String(body.effectiveTo) : undefined,
+    vatPercent: body.vatPercent !== undefined ? String(body.vatPercent) : undefined,
+    verifiedByAdmin: Boolean(body.verifiedByAdmin),
+    referenceNote: body.referenceNote ? String(body.referenceNote) : undefined,
+  });
+  res.status(result.ok ? 201 : result.status).json(result);
+});
+
+app.get('/api/governance/audit-chain/verify', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveGovernanceService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const limit = Number(req.query.limit) || 500;
+  try {
+    const result = await svc.verifyAuditLogChain(req.mizanUser, limit);
+    res.status(result.status).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در راستی‌آزمایی زنجیره ممیزی.' });
+  }
+});
+
+app.post('/api/governance/companies/preview', requireMizanAdmin, (req: AuthedRequest, res) => {
+  if (!req.mizanUser) {
+    res.status(401).json({ ok: false, error: 'نیاز به ورود به سیستم است.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const svc = getActiveGovernanceService() ?? new GovernanceService({
+    listFiscalPeriods: async () => [],
+    createFiscalPeriodTx: async () => ({ ok: false, status: 503, code: 'SQL_UNAVAILABLE', error: 'offline' }),
+    transitionFiscalPeriodStatusTx: async () => ({ ok: false, status: 503, code: 'SQL_UNAVAILABLE', error: 'offline' }),
+    listTaxRules: async () => [],
+    createTaxRuleTx: async () => ({ ok: false, status: 503, code: 'SQL_UNAVAILABLE', error: 'offline' }),
+    loadChainedAuditRecords: async () => [],
+  });
+  const result = svc.previewCompanyProvisioning(req.mizanUser, {
+    companyCode: body.companyCode ? String(body.companyCode) : undefined,
+    companyName: body.companyName ? String(body.companyName) : undefined,
+    isSandbox: Boolean(body.isSandbox),
+    serverHost: body.serverHost ? String(body.serverHost) : undefined,
+    port: Number(body.port) || 1433,
+    sqlUsername: body.sqlUsername ? String(body.sqlUsername) : undefined,
+    sqlPassword: body.sqlPassword ? String(body.sqlPassword) : undefined,
+    encryptTls: Boolean(body.encryptTls),
+    trustServerCert: body.trustServerCert !== false,
+  });
+  res.status(result.status).json(result);
+});
+
+app.get('/api/governance/companies', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveCompanyProvisioningService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+      companies: [],
+    });
+    return;
+  }
+  try {
+    const result = await svc.listCompanies(req.mizanUser);
+    res.status(result.status).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در دریافت فهرست شرکت‌های ثبت‌شده.',
+      companies: [],
+    });
+  }
+});
+
+app.post('/api/governance/companies/provision', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveCompanyProvisioningService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  try {
+    const result = await svc.provisionCompany(req.mizanUser, {
+      companyCode: body.companyCode ? String(body.companyCode) : undefined,
+      companyName: body.companyName ? String(body.companyName) : undefined,
+      nationalId: body.nationalId ? String(body.nationalId) : undefined,
+      economicCode: body.economicCode ? String(body.economicCode) : undefined,
+      baseCurrency: body.baseCurrency ? String(body.baseCurrency) : undefined,
+      isSandbox: Boolean(body.isSandbox),
+      serverHost: body.serverHost ? String(body.serverHost) : undefined,
+      instanceName: body.instanceName ? String(body.instanceName) : undefined,
+      port: Number(body.port) || 1433,
+      sqlUsername: body.sqlUsername ? String(body.sqlUsername) : undefined,
+      sqlPassword: body.sqlPassword ? String(body.sqlPassword) : undefined,
+      encryptTls: Boolean(body.encryptTls),
+      trustServerCert: body.trustServerCert !== false,
+      runPhysicalProvision: Boolean(body.runPhysicalProvision),
+    });
+    res.status(result.ok ? 201 : result.status).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در ثبت دیتابیس مستقل شرکت.',
+    });
+  }
+});
+
+app.post('/api/governance/companies/:companyId/status', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveCompanyProvisioningService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  try {
+    const result = await svc.setCompanyActiveStatus(req.mizanUser, {
+      companyId: String(req.params.companyId || ''),
+      isActive: Boolean(body.isActive),
+      reason: body.reason ? String(body.reason) : undefined,
+    });
+    res.status(result.ok ? 200 : result.status).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در تغییر وضعیت شرکت.',
+    });
+  }
+});
+
+app.get('/api/reports/exact-financial-summary', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const svc = getActiveExactReportsService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  try {
+    const report = await svc.buildExactFinancialSummary({
+      dateFrom: typeof req.query.dateFrom === 'string' && req.query.dateFrom ? req.query.dateFrom : undefined,
+      dateTo: typeof req.query.dateTo === 'string' && req.query.dateTo ? req.query.dateTo : undefined,
+    });
+    res.json(report);
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در محاسبه گزارش‌های دقیق مالی.',
+    });
+  }
+});
+
+// ==================== Phase 06: Moadian E-Invoicing, Company Switcher & Backup Drill ====================
+
+app.get('/api/moadian/queue', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const svc = getActiveMoadianService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.', items: [] });
+    return;
+  }
+  try {
+    const items = await svc.listQueue(Number(req.query.limit) || 100);
+    res.json({
+      ok: true,
+      environment: process.env['MIZAN_MOADIAN_ENV'] === 'production' ? 'production' : 'sandbox',
+      items,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در دریافت صف سامانه مؤدیان.', items: [] });
+  }
+});
+
+app.post('/api/moadian/enqueue', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const svc = getActiveMoadianService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  try {
+    const result = await svc.enqueueInvoice(req.mizanUser, String(body.invoiceId || ''));
+    res.status(result.status).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ثبت فاکتور در صف سامانه مؤدیان.' });
+  }
+});
+
+app.post('/api/moadian/queue/:queueId/status', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveMoadianService();
+  if (!svc || !req.mizanUser) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const rawStatus = String(body.status || '');
+  if (!['sent', 'accepted', 'rejected', 'retry_wait'].includes(rawStatus)) {
+    res.status(400).json({ ok: false, error: 'وضعیت ارسال نامعتبر است.' });
+    return;
+  }
+  try {
+    const result = await svc.recordManualOrSandboxResult(req.mizanUser, {
+      queueId: String(req.params.queueId || ''),
+      status: rawStatus as 'sent' | 'accepted' | 'rejected' | 'retry_wait',
+      responseRef: body.responseRef ? String(body.responseRef) : undefined,
+      errorCause: body.errorCause ? String(body.errorCause) : undefined,
+      recoveryHint: body.recoveryHint ? String(body.recoveryHint) : undefined,
+    });
+    res.status(result.status).json(result);
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در به‌روزرسانی وضعیت صف مؤدیان.' });
+  }
+});
+
+app.get('/api/tenant/accessible-companies', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser) {
+    res.status(401).json({ ok: false, companies: [] });
+    return;
+  }
+  const svc = getActiveCompanyProvisioningService();
+  if (!svc) {
+    res.json({ ok: true, activeCompanyId: 'default', companies: [] });
+    return;
+  }
+  try {
+    const listRes = req.mizanUser.isAdmin ? await svc.listCompanies(req.mizanUser) : { ok: true as const, companies: [] };
+    const companies = (listRes.companies || []).filter((c) => c.isActive).map((c) => ({
+      id: c.id,
+      code: c.code,
+      name: c.name,
+      isSandbox: c.isSandbox,
+      databaseName: c.databaseName,
+    }));
+    res.json({ ok: true, activeCompanyId: req.headers['x-mizan-company-id'] || 'default', companies });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در دریافت شرکت‌های مجاز.', companies: [] });
+  }
+});
+
+app.post('/api/tenant/switch-company', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser) {
+    res.status(401).json({ ok: false, error: 'نیاز به ورود به سیستم است.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const targetCompanyId = String(body.companyId || '').trim();
+  if (!targetCompanyId) {
+    res.status(400).json({ ok: false, error: 'شناسه شرکت مقصد الزامی است.' });
+    return;
+  }
+  if (!req.mizanUser.isAdmin) {
+    res.status(403).json({ ok: false, code: 'TENANT_FORBIDDEN', error: 'دسترسی شما به این شرکت مجاز نیست.' });
+    return;
+  }
+  const svc = getActiveCompanyProvisioningService();
+  if (!svc) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const listRes = await svc.listCompanies(req.mizanUser);
+  const target = (listRes.companies || []).find((c) => c.id === targetCompanyId);
+  if (!target) {
+    res.status(404).json({ ok: false, error: 'شرکت انتخاب‌شده در رجیستری مرکزی یافت نشد.' });
+    return;
+  }
+  if (!target.isActive) {
+    res.status(403).json({ ok: false, error: 'این شرکت در وضعیت تعلیق است و امکان ورود به آن وجود ندارد.' });
+    return;
+  }
+  res.json({
+    ok: true,
+    activeCompany: {
+      id: target.id,
+      code: target.code,
+      name: target.name,
+      isSandbox: target.isSandbox,
+      databaseName: target.databaseName,
+    },
+  });
+});
+
+app.get('/api/backup-drill/history', requireMizanAdmin, (_req: AuthedRequest, res) => {
+  const svc = getActiveBackupDrillService();
+  res.json({ ok: true, history: svc ? svc.listHistory() : [] });
+});
+
+app.post('/api/backup-drill/run', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser) {
+    res.status(401).json({ ok: false, error: 'نیاز به ورود به سیستم است.' });
+    return;
+  }
+  const body = (req.body || {}) as Record<string, unknown>;
+  const { BackupDrillService } = await import('./server/backupDrillService.ts');
+  const svc = getActiveBackupDrillService() ?? new BackupDrillService();
+  const drillRes = await svc.runDrill(req.mizanUser, {
+    databaseName: body.databaseName ? String(body.databaseName) : undefined,
+    backupDir: body.backupDir ? String(body.backupDir) : undefined,
+    executeLive: Boolean(body.executeLive && getActiveBackupDrillService()),
+  });
+  res.status(drillRes.status).json(drillRes);
+});
+
+// ==================== Phase 07: Moadian Key Vault, Digital Sign & SQL Readiness ====================
+
+app.get('/api/moadian/config', requireMizanAdmin, async (_req: AuthedRequest, res) => {
+  const { loadPublicMoadianVaultConfig } = await import('./server/moadianCryptoService.ts');
+  res.json({ ok: true, config: loadPublicMoadianVaultConfig() });
+});
+
+app.post('/api/moadian/config', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const { saveMoadianVaultConfig } = await import('./server/moadianCryptoService.ts');
+  const body = (req.body || {}) as Record<string, unknown>;
+  const saved = saveMoadianVaultConfig({
+    environment: body.environment === 'production' ? 'production' : 'sandbox',
+    memoryId: String(body.memoryId || ''),
+    economicCode: body.economicCode ? String(body.economicCode) : undefined,
+    baseUrl: body.baseUrl ? String(body.baseUrl) : undefined,
+    privateKeyPem: body.privateKeyPem ? String(body.privateKeyPem) : undefined,
+  });
+  if (!saved.ok) {
+    res.status(400).json({ ok: false, error: saved.error });
+    return;
+  }
+  res.json({ ok: true, config: saved.config });
+});
+
+app.post('/api/moadian/queue/:queueId/sign', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const svc = getActiveMoadianService();
+  if (!svc) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const items = await svc.listQueue(500);
+  const item = items.find((q) => q.id === String(req.params.queueId || ''));
+  if (!item) {
+    res.status(404).json({ ok: false, error: 'ردیف صف مؤدیان یافت نشد.' });
+    return;
+  }
+  const { signPayloadWithStoredMoadianKey } = await import('./server/moadianCryptoService.ts');
+  const sigRes = signPayloadWithStoredMoadianKey(item.payloadJson);
+  if (!sigRes.ok) {
+    res.status(400).json({ ok: false, error: sigRes.error });
+    return;
+  }
+  res.json({
+    ok: true,
+    queueId: item.id,
+    taxId: item.taxId,
+    signatureBase64: sigRes.signatureBase64,
+    keyFingerprintSha256: sigRes.keyFingerprintSha256,
+    keyAlgorithm: sigRes.keyAlgorithm,
+    memoryId: sigRes.memoryId,
+  });
+});
+
+app.get('/api/governance/sql-readiness', requireMizanAdmin, async (_req: AuthedRequest, res) => {
+  const { MssqlReadinessProbe, runSqlReadinessDiagnostics } = await import('./server/sqlReadinessService.ts');
+  const pool = getActiveSqlPool();
+  const report = await runSqlReadinessDiagnostics(pool ? new MssqlReadinessProbe(pool) : null);
+  res.json(report);
 });
 
 // ==================== Unified Error Management & Fallback File Logs ====================

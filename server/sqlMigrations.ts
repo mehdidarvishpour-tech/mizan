@@ -608,6 +608,263 @@ export const SQL_MIGRATIONS: SqlMigrationDefinition[] = [
       CREATE INDEX IX_error_logs_code ON dbo.error_logs(error_code, created_at DESC);`,
     ],
   },
+  {
+    version: 6,
+    name: '006_enterprise_immutability_fiscal_audit',
+    description: 'دوره‌های مالی، نرخ‌های مالیاتی تاریخ‌دار، ستون‌های چرخه عمر و تغییرناپذیری اسناد، زنجیره هش audit_logs و SQL Triggers ضدحذف/ضدویرایش و قفل دوره بسته',
+    statements: [
+      `IF OBJECT_ID(N'dbo.fiscal_periods', N'U') IS NULL
+      CREATE TABLE dbo.fiscal_periods (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(32) NOT NULL,
+        title NVARCHAR(120) NOT NULL,
+        start_date DATE NOT NULL,
+        end_date DATE NOT NULL,
+        status NVARCHAR(24) NOT NULL DEFAULT N'open',
+        closed_by NVARCHAR(64) NULL,
+        closed_at DATETIME2 NULL,
+        reopen_audit_id NVARCHAR(128) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_fiscal_periods_code UNIQUE (code),
+        CONSTRAINT CK_fiscal_periods_dates CHECK (end_date >= start_date),
+        CONSTRAINT CK_fiscal_periods_status CHECK (status IN (N'open', N'soft_closed', N'closed')),
+        CONSTRAINT FK_fiscal_periods_closer FOREIGN KEY (closed_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_fiscal_periods_range' AND object_id = OBJECT_ID(N'dbo.fiscal_periods'))
+      CREATE INDEX IX_fiscal_periods_range ON dbo.fiscal_periods(start_date, end_date, status);`,
+
+      `IF OBJECT_ID(N'dbo.tax_rule_versions', N'U') IS NULL
+      CREATE TABLE dbo.tax_rule_versions (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        rule_code NVARCHAR(48) NOT NULL,
+        effective_from DATE NOT NULL,
+        effective_to DATE NULL,
+        vat_percent DECIMAL(5,2) NOT NULL DEFAULT 0,
+        verified_by_admin BIT NOT NULL DEFAULT 0,
+        reference_note NVARCHAR(400) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT CK_tax_rule_vat CHECK (vat_percent >= 0 AND vat_percent <= 100),
+        CONSTRAINT CK_tax_rule_dates CHECK (effective_to IS NULL OR effective_to >= effective_from),
+        CONSTRAINT FK_tax_rule_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      // Document lifecycle columns on invoices
+      `IF COL_LENGTH(N'dbo.invoices', N'document_status') IS NULL
+      ALTER TABLE dbo.invoices ADD document_status NVARCHAR(24) NOT NULL CONSTRAINT DF_invoices_doc_status DEFAULT N'posted';`,
+      `IF COL_LENGTH(N'dbo.invoices', N'reversal_of_id') IS NULL
+      ALTER TABLE dbo.invoices ADD reversal_of_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'adjustment_of_id') IS NULL
+      ALTER TABLE dbo.invoices ADD adjustment_of_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'fiscal_period_id') IS NULL
+      ALTER TABLE dbo.invoices ADD fiscal_period_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'settings_snapshot_json') IS NULL
+      ALTER TABLE dbo.invoices ADD settings_snapshot_json NVARCHAR(MAX) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'correlation_id') IS NULL
+      ALTER TABLE dbo.invoices ADD correlation_id NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'client_id') IS NULL
+      ALTER TABLE dbo.invoices ADD client_id NVARCHAR(100) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_invoices_doc_status')
+      ALTER TABLE dbo.invoices ADD CONSTRAINT CK_invoices_doc_status CHECK (document_status IN (N'draft', N'posted', N'reversed', N'voided'));`,
+
+      // Document lifecycle columns on journal_vouchers
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'document_status') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD document_status NVARCHAR(24) NOT NULL CONSTRAINT DF_jv_doc_status DEFAULT N'posted';`,
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'reversal_of_id') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD reversal_of_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'adjustment_of_id') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD adjustment_of_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'fiscal_period_id') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD fiscal_period_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'settings_snapshot_json') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD settings_snapshot_json NVARCHAR(MAX) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'correlation_id') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD correlation_id NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'client_id') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD client_id NVARCHAR(100) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_jv_doc_status')
+      ALTER TABLE dbo.journal_vouchers ADD CONSTRAINT CK_jv_doc_status CHECK (document_status IN (N'draft', N'posted', N'reversed', N'voided'));`,
+
+      // Document lifecycle columns on inventory_vouchers
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'document_status') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD document_status NVARCHAR(24) NOT NULL CONSTRAINT DF_invv_doc_status DEFAULT N'posted';`,
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'reversal_of_id') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD reversal_of_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'correlation_id') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD correlation_id NVARCHAR(120) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_invv_doc_status')
+      ALTER TABLE dbo.inventory_vouchers ADD CONSTRAINT CK_invv_doc_status CHECK (document_status IN (N'draft', N'posted', N'reversed', N'voided'));`,
+
+      // Upgrade audit_logs for before/after snapshots & tamper-evident hash chain
+      `IF COL_LENGTH(N'dbo.audit_logs', N'company_id') IS NULL
+      ALTER TABLE dbo.audit_logs ADD company_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'branch_id') IS NULL
+      ALTER TABLE dbo.audit_logs ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'client_id') IS NULL
+      ALTER TABLE dbo.audit_logs ADD client_id NVARCHAR(100) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'correlation_id') IS NULL
+      ALTER TABLE dbo.audit_logs ADD correlation_id NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'before_json') IS NULL
+      ALTER TABLE dbo.audit_logs ADD before_json NVARCHAR(MAX) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'after_json') IS NULL
+      ALTER TABLE dbo.audit_logs ADD after_json NVARCHAR(MAX) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'prev_hash') IS NULL
+      ALTER TABLE dbo.audit_logs ADD prev_hash CHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.audit_logs', N'entry_hash') IS NULL
+      ALTER TABLE dbo.audit_logs ADD entry_hash CHAR(64) NULL;`,
+
+      // SQL Trigger: audit_logs strictly append-only (no UPDATE or DELETE)
+      `IF OBJECT_ID(N'dbo.TR_audit_logs_immutable', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_audit_logs_immutable ON dbo.audit_logs
+      INSTEAD OF UPDATE, DELETE AS
+      BEGIN
+        SET NOCOUNT ON;
+        THROW 51001, N''ویرایش یا حذف گزارش ممیزی (audit_logs) ممنوع است.'', 1;
+      END;');`,
+
+      // SQL Trigger: stock_movements strictly append-only (no UPDATE or DELETE)
+      `IF OBJECT_ID(N'dbo.TR_stock_movements_immutable', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_stock_movements_immutable ON dbo.stock_movements
+      INSTEAD OF UPDATE, DELETE AS
+      BEGIN
+        SET NOCOUNT ON;
+        THROW 51002, N''ویرایش یا حذف گردش انبار (stock_movements) ممنوع است؛ فقط سند اصلاحی مجاز است.'', 1;
+      END;');`,
+
+      // SQL Trigger: block physical delete of non-draft invoices
+      `IF OBJECT_ID(N'dbo.TR_invoices_no_delete', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_invoices_no_delete ON dbo.invoices
+      AFTER DELETE AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (SELECT 1 FROM deleted WHERE document_status <> N''draft'')
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51003, N''حذف فیزیکی فاکتور قطعی یا ابطال‌شده ممنوع است.'', 1;
+        END
+      END;');`,
+
+      // SQL Trigger: block renumbering or direct monetary mutation on posted invoices
+      `IF OBJECT_ID(N'dbo.TR_invoices_immutable', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_invoices_immutable ON dbo.invoices
+      AFTER UPDATE AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (
+          SELECT 1
+          FROM deleted d
+          INNER JOIN inserted i ON i.id = d.id
+          WHERE d.document_status <> N''draft''
+            AND (
+              i.invoice_number <> d.invoice_number
+              OR i.invoice_date <> d.invoice_date
+              OR i.subtotal <> d.subtotal
+              OR i.discount <> d.discount
+              OR i.tax_amount <> d.tax_amount
+              OR i.total_amount <> d.total_amount
+              OR i.document_status = N''draft''
+            )
+        )
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51004, N''ویرایش مستقیم یا تغییر شماره فاکتور قطعی ممنوع است؛ از سند اصلاحی یا معکوس استفاده کنید.'', 1;
+        END
+      END;');`,
+
+      // SQL Trigger: block physical delete of non-draft journal_vouchers
+      `IF OBJECT_ID(N'dbo.TR_journal_vouchers_no_delete', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_journal_vouchers_no_delete ON dbo.journal_vouchers
+      AFTER DELETE AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (SELECT 1 FROM deleted WHERE document_status <> N''draft'')
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51005, N''حذف فیزیکی سند حسابداری قطعی ممنوع است.'', 1;
+        END
+      END;');`,
+
+      // SQL Trigger: block renumbering or amount mutation on posted journal_vouchers
+      `IF OBJECT_ID(N'dbo.TR_journal_vouchers_immutable', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_journal_vouchers_immutable ON dbo.journal_vouchers
+      AFTER UPDATE AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (
+          SELECT 1
+          FROM deleted d
+          INNER JOIN inserted i ON i.id = d.id
+          WHERE d.document_status <> N''draft''
+            AND (
+              i.voucher_number <> d.voucher_number
+              OR i.voucher_date <> d.voucher_date
+              OR i.total_debit <> d.total_debit
+              OR i.total_credit <> d.total_credit
+              OR i.document_status = N''draft''
+            )
+        )
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51006, N''ویرایش مستقیم یا تغییر شماره سند حسابداری قطعی ممنوع است؛ فقط سند معکوس یا اصلاحی مجاز است.'', 1;
+        END
+      END;');`,
+
+      // SQL Trigger: block physical delete of non-draft inventory_vouchers
+      `IF OBJECT_ID(N'dbo.TR_inventory_vouchers_no_delete', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_inventory_vouchers_no_delete ON dbo.inventory_vouchers
+      AFTER DELETE AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (SELECT 1 FROM deleted WHERE document_status <> N''draft'')
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51007, N''حذف فیزیکی حواله یا رسید انبار قطعی ممنوع است.'', 1;
+        END
+      END;');`,
+
+      // SQL Trigger: block posting journal_vouchers into a closed fiscal period
+      `IF OBJECT_ID(N'dbo.TR_journal_vouchers_period_lock', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_journal_vouchers_period_lock ON dbo.journal_vouchers
+      AFTER INSERT AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (
+          SELECT 1
+          FROM inserted i
+          INNER JOIN dbo.fiscal_periods fp
+            ON (i.fiscal_period_id = fp.id OR (i.voucher_date BETWEEN fp.start_date AND fp.end_date))
+          WHERE fp.status = N''closed''
+        )
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51008, N''دوره مالی به‌صورت قطعی بسته شده و ثبت سند در آن مجاز نیست.'', 1;
+        END
+      END;');`,
+
+      // SQL Trigger: block posting invoices into a closed fiscal period
+      `IF OBJECT_ID(N'dbo.TR_invoices_period_lock', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_invoices_period_lock ON dbo.invoices
+      AFTER INSERT AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (
+          SELECT 1
+          FROM inserted i
+          INNER JOIN dbo.fiscal_periods fp
+            ON (i.fiscal_period_id = fp.id OR (i.invoice_date BETWEEN fp.start_date AND fp.end_date))
+          WHERE fp.status = N''closed''
+        )
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51009, N''دوره مالی به‌صورت قطعی بسته شده و ثبت فاکتور در آن مجاز نیست.'', 1;
+        END
+      END;');`,
+    ],
+  },
 ];
 
 export function computeMigrationChecksum(migration: SqlMigrationDefinition): string {

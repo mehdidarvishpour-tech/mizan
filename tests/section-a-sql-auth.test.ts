@@ -290,8 +290,8 @@ describe('الف-۱. اعتبارسنجی و ذخیره امن تنظیمات SQ
 
 describe('الف-۲. ساختار رابطه‌ای و Migration نسخه‌بندی‌شده', () => {
   it('تمام جداول رابطه‌ای واقعی هستند، JSON payload ندارند و مبالغ DECIMAL(19,0) و کنترل هم‌زمانی ROWVERSION دارند', () => {
-    assert.ok(SQL_MIGRATIONS.length >= 5);
-    assert.equal(getLatestSchemaVersion(), 5);
+    assert.ok(SQL_MIGRATIONS.length >= 6);
+    assert.equal(getLatestSchemaVersion(), 6);
 
     const allSql = SQL_MIGRATIONS.flatMap((m) => m.statements).join('\n');
     // هیچ ستون JSON payload نباید در جداول رابطه‌ای باشد

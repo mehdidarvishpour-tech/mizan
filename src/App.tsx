@@ -112,6 +112,7 @@ import { IndustryModulesView } from './components/IndustryModulesView';
 import { VoucherCodingSettingsView } from './components/VoucherCodingSettingsView';
 import { WordPressStoreView } from './components/WordPressStoreView';
 import { BotIntegrationView } from './components/BotIntegrationView';
+import { EnterpriseGovernanceView } from './components/EnterpriseGovernanceView';
 import {
   type AdminCommandEvent,
   type NetworkControlClientState,
@@ -154,6 +155,7 @@ const MASTER_DATA_ITEMS: NavItem[] = [
   { id: 'opening_balances', label: 'اطلاعات اول دوره', icon: Scale },
   { id: 'users', label: 'کاربران و دسترسی‌ها', icon: ShieldCheck },
   { id: 'settings', label: 'تنظیمات نرم‌افزار', icon: Settings },
+  { id: 'enterprise_governance', label: 'حاکمیت سازمانی و مالی', icon: Landmark },
   { id: 'system_control', label: 'اتاق کنترل نرم‌افزار', icon: Activity },
 ];
 
@@ -261,6 +263,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   voucher_coding: 'تنظیمات سند حسابداری و اتصال کدینگ به عملیات',
   wordpress_store: 'فروشگاه اینترنتی وردپرس / ووکامرس (ارسال کالا و دریافت سفارش)',
   bot_integration: 'ورود اطلاعات با ربات بله و تلگرام (پیش‌نویس و تأیید)',
+  enterprise_governance: 'حاکمیت سازمانی (دوره‌های مالی، نرخ‌های مالیات، زنجیره ممیزی و چندشرکتی)',
 };
 
 const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
@@ -289,6 +292,7 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   voucher_coding: { label: 'تنظیمات سند', icon: GitBranch },
   wordpress_store: { label: 'فروشگاه وردپرس', icon: Globe },
   bot_integration: { label: 'ربات پیام‌رسان', icon: Bot },
+  enterprise_governance: { label: 'حاکمیت سازمانی', icon: Landmark },
 };
 
 const OPEN_TABS_STORAGE_PREFIX = 'mizan_open_tabs_v2_';
@@ -2308,6 +2312,9 @@ const StoreWorkspace: React.FC = () => {
                 break;
               case 'bot_integration':
                 content = <BotIntegrationView isAdmin={effectiveIsAdmin} />;
+                break;
+              case 'enterprise_governance':
+                content = <EnterpriseGovernanceView isAdmin={effectiveIsAdmin} />;
                 break;
               default:
                 break;

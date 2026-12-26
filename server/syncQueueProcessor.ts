@@ -1,6 +1,17 @@
 import crypto from 'node:crypto';
 import type sql from 'mssql';
 import type { PublicUserDto } from './authService.ts';
+import {
+  Decimal,
+  calculateExactInvoiceTotals,
+  sumDecimals,
+} from '../shared/decimal.ts';
+import {
+  checkFiscalPeriodInTx,
+  loadActiveTaxRulesInTx,
+  resolveAndSnapshotTaxContext,
+  toIsoDateOnly,
+} from './documentSettingsSnapshot.ts';
 
 export type OfflineAllowedOpType =
   | 'invoice_create'
@@ -236,16 +247,82 @@ function bufferToHex(val: unknown): string {
   return '';
 }
 
-function safeMoneyInt(raw: unknown): number {
-  const n = Math.round(Number(raw));
-  if (!Number.isFinite(n) || n < 0) return 0;
-  return n;
+function safeMoneyDecimal(raw: unknown): Decimal {
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return Decimal.ZERO;
+  }
+  try {
+    const d = Decimal.from(raw as string | number | bigint).round(0, 'HALF_UP');
+    return d.isNegative() ? Decimal.ZERO : d;
+  } catch {
+    return Decimal.ZERO;
+  }
 }
 
-function safeQty(raw: unknown): number {
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  return Math.round(n * 10000) / 10000;
+function safeMoneyInt(raw: unknown): number {
+  return Number(safeMoneyDecimal(raw).toSQLDecimal19_0());
+}
+
+function safeQtyDecimal(raw: unknown): Decimal {
+  if (raw === null || raw === undefined || String(raw).trim() === '') {
+    return Decimal.ZERO;
+  }
+  try {
+    const d = Decimal.from(raw as string | number | bigint).round(4, 'HALF_UP');
+    return d.isPositive() ? d : Decimal.ZERO;
+  } catch {
+    return Decimal.ZERO;
+  }
+}
+
+/**
+ * Pure exact Decimal calculation helper for synced offline invoices (Rule 15).
+ */
+export function computeExactSyncInvoiceTotals(params: {
+  items: Array<{
+    quantity: string | number;
+    unitPrice: string | number;
+    lineDiscount?: string | number;
+  }>;
+  orderDiscount?: string | number;
+  taxPercent?: string | number;
+  paidAmount?: string | number;
+}) {
+  const normalizedItems = params.items.map((it) => {
+    const qty = Decimal.from(it.quantity).round(4, 'HALF_UP');
+    const unitPrice = Decimal.from(it.unitPrice).round(0, 'HALF_UP');
+    const gross = qty.mul(unitPrice).round(0, 'HALF_UP');
+    const disc = safeMoneyDecimal(it.lineDiscount);
+    return {
+      quantity: qty.toSQLDecimal19_4(),
+      unitPrice: unitPrice.toSQLDecimal19_0(),
+      lineDiscount: (disc.gt(gross) ? gross : disc).toSQLDecimal19_0(),
+    };
+  });
+
+  const netAfterLine = sumDecimals(
+    normalizedItems.map((it) =>
+      Decimal.from(it.quantity).mul(it.unitPrice).round(0, 'HALF_UP').sub(it.lineDiscount)
+    )
+  );
+  const rawOrderDisc = safeMoneyDecimal(params.orderDiscount);
+  const orderDisc = rawOrderDisc.gt(netAfterLine) ? netAfterLine : rawOrderDisc;
+
+  const exact = calculateExactInvoiceTotals({
+    items: normalizedItems,
+    orderDiscount: orderDisc.toSQLDecimal19_0(),
+    taxPercent: params.taxPercent ?? '0',
+    paidAmount: safeMoneyDecimal(params.paidAmount).toSQLDecimal19_0(),
+    roundingMode: 'HALF_UP',
+  });
+  const clampedPaid = Decimal.from(exact.paidAmount).gt(exact.totalAmount)
+    ? exact.totalAmount
+    : exact.paidAmount;
+  return {
+    ...exact,
+    paidAmount: clampedPaid,
+    remainingAmount: Decimal.from(exact.totalAmount).sub(clampedPaid).toSQLDecimal19_0(),
+  };
 }
 
 export class MssqlSyncDataStore implements SyncDataStore {
@@ -380,6 +457,21 @@ export class MssqlSyncDataStore implements SyncDataStore {
           };
         }
 
+        // Check fiscal period lock BEFORE accepting synced invoice (Rule 10)
+        const docDateIso = toIsoDateOnly(p.date ? String(p.date) : new Date().toISOString());
+        const periodCheck = await checkFiscalPeriodInTx(tx, this.sqlLib, docDateIso);
+        if (!periodCheck.ok) {
+          await tx.rollback();
+          return {
+            operationId: input.operationId,
+            status: 'rejected',
+            tempNumber: input.tempNumber,
+            committedAt: new Date().toISOString(),
+            errorCode: periodCheck.code || 'FISCAL_PERIOD_CLOSED',
+            error: periodCheck.error || 'دوره مالی بسته شده و ثبت فاکتور در آن مجاز نیست.',
+          };
+        }
+
         // Verify allowNegativeStock setting from dbo.app_settings
         const settingRes = await new this.sqlLib.Request(tx).query(
           "SELECT setting_value FROM dbo.app_settings WHERE setting_key = N'allowNegativeStock'"
@@ -387,23 +479,23 @@ export class MssqlSyncDataStore implements SyncDataStore {
         const allowNegativeStock =
           String(settingRes.recordset[0]?.setting_value ?? '').toLowerCase() === 'true';
 
-        // Validate & compute line totals on server
-        let subtotal = 0;
+        const taxRules = await loadActiveTaxRulesInTx(tx, this.sqlLib);
+
+        // Validate & compute line totals strictly with exact Decimal arithmetic (Rule 15)
         const builtItems: Array<{
           productId: string;
-          quantity: number;
-          unitPrice: number;
-          unitCost: number;
-          lineDiscount: number;
-          lineTotal: number;
+          quantityExact: string;
+          unitPriceExact: string;
+          unitCostExact: string;
+          lineDiscountExact: string;
+          lineTotalExact: string;
           name: string;
-          stock: number;
         }> = [];
 
         for (const item of rawItems) {
           const productId = String(item.productId || '').trim();
-          const qty = safeQty(item.quantity);
-          if (!productId || qty <= 0) {
+          const qtyDec = safeQtyDecimal(item.quantity);
+          if (!productId || !qtyDec.isPositive()) {
             await tx.rollback();
             return {
               operationId: input.operationId,
@@ -433,12 +525,12 @@ export class MssqlSyncDataStore implements SyncDataStore {
           const prod = prodRes.recordset[0] as {
             id: string;
             name: string;
-            stock: number;
-            purchase_price: number;
-            sale_price: number;
+            stock: number | string;
+            purchase_price: number | string;
+            sale_price: number | string;
           };
-          const currentStock = Number(prod.stock);
-          if (invoiceType === 'sale' && !allowNegativeStock && currentStock < qty) {
+          const currentStockDec = Decimal.from(String(prod.stock ?? '0')).round(4, 'HALF_UP');
+          if (invoiceType === 'sale' && !allowNegativeStock && currentStockDec.lt(qtyDec)) {
             await tx.rollback();
             return {
               operationId: input.operationId,
@@ -446,34 +538,50 @@ export class MssqlSyncDataStore implements SyncDataStore {
               tempNumber: input.tempNumber,
               committedAt: new Date().toISOString(),
               errorCode: 'INSUFFICIENT_STOCK',
-              error: `موجودی کالای «${prod.name}» کافی نیست (موجودی: ${currentStock}، درخواست: ${qty}).`,
+              error: `موجودی کالای «${prod.name}» کافی نیست (موجودی: ${currentStockDec.toString()}، درخواست: ${qtyDec.toString()}).`,
             };
           }
-          const unitPrice =
-            item.unitPrice !== undefined ? safeMoneyInt(item.unitPrice) : Number(prod.sale_price);
-          const unitCost = Number(prod.purchase_price);
-          const rawLine = Math.round(qty * unitPrice);
-          const lineDiscount = Math.min(safeMoneyInt(item.lineDiscount), rawLine);
-          const lineTotal = rawLine - lineDiscount;
-          subtotal += lineTotal;
+          const unitPriceDec =
+            item.unitPrice !== undefined
+              ? safeMoneyDecimal(item.unitPrice)
+              : Decimal.from(String(prod.sale_price ?? '0')).round(0, 'HALF_UP');
+          const unitCostDec = Decimal.from(String(prod.purchase_price ?? '0')).round(0, 'HALF_UP');
+          const grossDec = qtyDec.mul(unitPriceDec).round(0, 'HALF_UP');
+          const rawLineDisc = safeMoneyDecimal(item.lineDiscount);
+          const lineDiscDec = rawLineDisc.gt(grossDec) ? grossDec : rawLineDisc;
+          const lineTotalDec = grossDec.sub(lineDiscDec);
+
           builtItems.push({
             productId: prod.id,
-            quantity: qty,
-            unitPrice,
-            unitCost,
-            lineDiscount,
-            lineTotal,
+            quantityExact: qtyDec.toSQLDecimal19_4(),
+            unitPriceExact: unitPriceDec.toSQLDecimal19_0(),
+            unitCostExact: unitCostDec.toSQLDecimal19_0(),
+            lineDiscountExact: lineDiscDec.toSQLDecimal19_0(),
+            lineTotalExact: lineTotalDec.toSQLDecimal19_0(),
             name: prod.name,
-            stock: currentStock,
           });
         }
 
-        const discount = Math.min(safeMoneyInt(p.discount), subtotal);
-        const taxPercent = Math.max(0, Math.min(100, Number(p.taxPercent) || 0));
-        const taxableBase = subtotal - discount;
-        const taxAmount = Math.round((taxableBase * taxPercent) / 100);
-        const totalAmount = taxableBase + taxAmount;
-        const paidAmount = Math.min(safeMoneyInt(p.paidAmount), totalAmount);
+        const taxSnapshot = resolveAndSnapshotTaxContext({
+          documentDateIso: docDateIso,
+          taxRules,
+          explicitTaxPercent:
+            p.taxPercent !== undefined && p.taxPercent !== null ? String(p.taxPercent) : null,
+          allowNegativeStock,
+          roundingMode: 'HALF_UP',
+        });
+
+        const exactTotals = computeExactSyncInvoiceTotals({
+          items: builtItems.map((it) => ({
+            quantity: it.quantityExact,
+            unitPrice: it.unitPriceExact,
+            lineDiscount: it.lineDiscountExact,
+          })),
+          orderDiscount: safeMoneyDecimal(p.discount).toSQLDecimal19_0(),
+          taxPercent: taxSnapshot.taxPercent.toString(),
+          paidAmount: safeMoneyDecimal(p.paidAmount).toSQLDecimal19_0(),
+        });
+        const subtotalExact = sumDecimals(builtItems.map((it) => it.lineTotalExact)).toSQLDecimal19_0();
 
         const officialNumber = await this.allocateCounterInTx(
           tx,
@@ -487,26 +595,32 @@ export class MssqlSyncDataStore implements SyncDataStore {
         invReq.input('id', this.sqlLib.NVarChar(64), invoiceId);
         invReq.input('invoice_number', this.sqlLib.NVarChar(64), officialNumber);
         invReq.input('invoice_type', this.sqlLib.NVarChar(16), invoiceType);
-        invReq.input('invoice_date', this.sqlLib.Date, new Date(String(p.date || new Date().toISOString())));
+        invReq.input('invoice_date', this.sqlLib.Date, new Date(`${docDateIso}T00:00:00.000Z`));
         invReq.input('contact_id', this.sqlLib.NVarChar(64), contactId);
         invReq.input('branch_id', this.sqlLib.NVarChar(64), p.branchId ? String(p.branchId) : null);
         invReq.input('warehouse_id', this.sqlLib.NVarChar(64), p.warehouseId ? String(p.warehouseId) : null);
-        invReq.input('subtotal', this.sqlLib.Decimal(19, 0), subtotal);
-        invReq.input('discount', this.sqlLib.Decimal(19, 0), discount);
-        invReq.input('tax_percent', this.sqlLib.Decimal(5, 2), taxPercent);
-        invReq.input('tax_amount', this.sqlLib.Decimal(19, 0), taxAmount);
-        invReq.input('total_amount', this.sqlLib.Decimal(19, 0), totalAmount);
-        invReq.input('paid_amount', this.sqlLib.Decimal(19, 0), paidAmount);
+        invReq.input('subtotal', this.sqlLib.Decimal(19, 0), subtotalExact);
+        invReq.input('discount', this.sqlLib.Decimal(19, 0), exactTotals.orderDiscount);
+        invReq.input('tax_percent', this.sqlLib.Decimal(5, 2), taxSnapshot.taxPercent.toString());
+        invReq.input('tax_amount', this.sqlLib.Decimal(19, 0), exactTotals.taxAmount);
+        invReq.input('total_amount', this.sqlLib.Decimal(19, 0), exactTotals.totalAmount);
+        invReq.input('paid_amount', this.sqlLib.Decimal(19, 0), exactTotals.paidAmount);
         invReq.input('notes', this.sqlLib.NVarChar(600), p.notes ? String(p.notes).slice(0, 600) : null);
+        invReq.input('fiscal_period_id', this.sqlLib.NVarChar(64), periodCheck.fiscalPeriodId ?? null);
+        invReq.input('settings_snapshot_json', this.sqlLib.NVarChar(this.sqlLib.MAX), taxSnapshot.snapshotJson);
+        invReq.input('correlation_id', this.sqlLib.NVarChar(120), input.operationId);
+        invReq.input('client_id', this.sqlLib.NVarChar(100), input.clientId);
         invReq.input('created_by', this.sqlLib.NVarChar(64), actor.id);
         await invReq.query(`
           INSERT INTO dbo.invoices (
             id, invoice_number, invoice_type, invoice_date, contact_id, branch_id, warehouse_id,
-            subtotal, discount, tax_percent, tax_amount, total_amount, paid_amount, notes, created_by
+            subtotal, discount, tax_percent, tax_amount, total_amount, paid_amount, notes,
+            document_status, fiscal_period_id, settings_snapshot_json, correlation_id, client_id, created_by
           )
           VALUES (
             @id, @invoice_number, @invoice_type, @invoice_date, @contact_id, @branch_id, @warehouse_id,
-            @subtotal, @discount, @tax_percent, @tax_amount, @total_amount, @paid_amount, @notes, @created_by
+            @subtotal, @discount, @tax_percent, @tax_amount, @total_amount, @paid_amount, @notes,
+            N'posted', @fiscal_period_id, @settings_snapshot_json, @correlation_id, @client_id, @created_by
           );
         `);
 
@@ -515,20 +629,23 @@ export class MssqlSyncDataStore implements SyncDataStore {
           itemReq.input('id', this.sqlLib.NVarChar(64), `ii-${crypto.randomUUID()}`);
           itemReq.input('invoice_id', this.sqlLib.NVarChar(64), invoiceId);
           itemReq.input('product_id', this.sqlLib.NVarChar(64), it.productId);
-          itemReq.input('quantity', this.sqlLib.Decimal(19, 4), it.quantity);
-          itemReq.input('unit_price', this.sqlLib.Decimal(19, 0), it.unitPrice);
-          itemReq.input('unit_cost', this.sqlLib.Decimal(19, 0), it.unitCost);
-          itemReq.input('line_discount', this.sqlLib.Decimal(19, 0), it.lineDiscount);
-          itemReq.input('line_total', this.sqlLib.Decimal(19, 0), it.lineTotal);
+          itemReq.input('quantity', this.sqlLib.Decimal(19, 4), it.quantityExact);
+          itemReq.input('unit_price', this.sqlLib.Decimal(19, 0), it.unitPriceExact);
+          itemReq.input('unit_cost', this.sqlLib.Decimal(19, 0), it.unitCostExact);
+          itemReq.input('line_discount', this.sqlLib.Decimal(19, 0), it.lineDiscountExact);
+          itemReq.input('line_total', this.sqlLib.Decimal(19, 0), it.lineTotalExact);
           await itemReq.query(`
             INSERT INTO dbo.invoice_items (id, invoice_id, product_id, quantity, unit_price, unit_cost, line_discount, line_total)
             VALUES (@id, @invoice_id, @product_id, @quantity, @unit_price, @unit_cost, @line_discount, @line_total);
           `);
 
-          const delta = invoiceType === 'sale' ? -it.quantity : it.quantity;
+          const deltaExact =
+            invoiceType === 'sale'
+              ? Decimal.from(it.quantityExact).neg().toSQLDecimal19_4()
+              : it.quantityExact;
           const stkReq = new this.sqlLib.Request(tx);
           stkReq.input('pid', this.sqlLib.NVarChar(64), it.productId);
-          stkReq.input('delta', this.sqlLib.Decimal(19, 4), delta);
+          stkReq.input('delta', this.sqlLib.Decimal(19, 4), deltaExact);
           await stkReq.query(
             'UPDATE dbo.products SET stock = stock + @delta, updated_at = SYSUTCDATETIME() WHERE id = @pid'
           );
@@ -537,8 +654,8 @@ export class MssqlSyncDataStore implements SyncDataStore {
           movReq.input('id', this.sqlLib.NVarChar(64), `sm-${crypto.randomUUID()}`);
           movReq.input('product_id', this.sqlLib.NVarChar(64), it.productId);
           movReq.input('movement_type', this.sqlLib.NVarChar(24), invoiceType === 'sale' ? 'out' : 'in');
-          movReq.input('quantity', this.sqlLib.Decimal(19, 4), it.quantity);
-          movReq.input('unit_cost', this.sqlLib.Decimal(19, 0), it.unitCost);
+          movReq.input('quantity', this.sqlLib.Decimal(19, 4), it.quantityExact);
+          movReq.input('unit_cost', this.sqlLib.Decimal(19, 0), it.unitCostExact);
           movReq.input('source_document_type', this.sqlLib.NVarChar(32), 'invoice');
           movReq.input('source_document_id', this.sqlLib.NVarChar(64), invoiceId);
           movReq.input('reference_number', this.sqlLib.NVarChar(64), officialNumber);

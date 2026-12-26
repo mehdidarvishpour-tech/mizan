@@ -23,6 +23,26 @@ import {
   DocumentCommitService,
   MssqlDocumentCommitStore,
 } from './documentCommitService.ts';
+import {
+  DocumentReversalService,
+  MssqlDocumentReversalStore,
+} from './documentReversalService.ts';
+import {
+  GovernanceService,
+  MssqlGovernanceStore,
+} from './governanceService.ts';
+import { runMasterMigrations } from './masterRegistry.ts';
+import {
+  CompanyProvisioningService,
+  MssqlCompanyRegistryStore,
+  MssqlDatabaseProvisioner,
+} from './companyProvisioningService.ts';
+import {
+  ExactFinancialReportsService,
+  MssqlExactReportDataSource,
+} from './exactFinancialReportsService.ts';
+import { MoadianService, MssqlMoadianStore } from './moadianService.ts';
+import { BackupDrillService, MssqlBackupDrillExecutor } from './backupDrillService.ts';
 
 export interface SqlConnectionTestResult {
   ok: boolean;
@@ -51,6 +71,12 @@ let activeAuthService: AuthService | null = null;
 let activeClientRegistry: ClientRegistryService | null = null;
 let activeSyncProcessor: SyncQueueProcessor | null = null;
 let activeDocumentCommitService: DocumentCommitService | null = null;
+let activeDocumentReversalService: DocumentReversalService | null = null;
+let activeGovernanceService: GovernanceService | null = null;
+let activeCompanyProvisioningService: CompanyProvisioningService | null = null;
+let activeExactReportsService: ExactFinancialReportsService | null = null;
+let activeMoadianService: MoadianService | null = null;
+let activeBackupDrillService: BackupDrillService | null = null;
 let lastSchemaVersion = 0;
 let lastMigrations: AppliedMigrationRecord[] = [];
 let lastError: string | undefined;
@@ -248,6 +274,26 @@ export async function initializeSqlServerAndMigrate(
     activeDocumentCommitService = new DocumentCommitService(
       new MssqlDocumentCommitStore(nextPool, sql)
     );
+    activeDocumentReversalService = new DocumentReversalService(
+      new MssqlDocumentReversalStore(nextPool, sql)
+    );
+    activeGovernanceService = new GovernanceService(
+      new MssqlGovernanceStore(nextPool, sql)
+    );
+    await runMasterMigrations(nextPool, sql).catch(() => undefined);
+    activeCompanyProvisioningService = new CompanyProvisioningService({
+      store: new MssqlCompanyRegistryStore(nextPool, sql),
+      provisioner: new MssqlDatabaseProvisioner(sql),
+    });
+    activeExactReportsService = new ExactFinancialReportsService(
+      new MssqlExactReportDataSource(nextPool, sql)
+    );
+    activeMoadianService = new MoadianService({
+      store: new MssqlMoadianStore(nextPool, sql),
+    });
+    activeBackupDrillService = new BackupDrillService(
+      new MssqlBackupDrillExecutor(nextPool, sql)
+    );
     lastSchemaVersion = migResult.currentVersion;
     lastMigrations = migResult.allApplied;
     lastError = undefined;
@@ -288,6 +334,26 @@ export async function bootSqlServerFromSavedConfig(): Promise<void> {
     activeDocumentCommitService = new DocumentCommitService(
       new MssqlDocumentCommitStore(pool, sql)
     );
+    activeDocumentReversalService = new DocumentReversalService(
+      new MssqlDocumentReversalStore(pool, sql)
+    );
+    activeGovernanceService = new GovernanceService(
+      new MssqlGovernanceStore(pool, sql)
+    );
+    await runMasterMigrations(pool, sql).catch(() => undefined);
+    activeCompanyProvisioningService = new CompanyProvisioningService({
+      store: new MssqlCompanyRegistryStore(pool, sql),
+      provisioner: new MssqlDatabaseProvisioner(sql),
+    });
+    activeExactReportsService = new ExactFinancialReportsService(
+      new MssqlExactReportDataSource(pool, sql)
+    );
+    activeMoadianService = new MoadianService({
+      store: new MssqlMoadianStore(pool, sql),
+    });
+    activeBackupDrillService = new BackupDrillService(
+      new MssqlBackupDrillExecutor(pool, sql)
+    );
     lastSchemaVersion = migResult.currentVersion;
     lastMigrations = migResult.allApplied;
     lastError = undefined;
@@ -320,6 +386,30 @@ export function getActiveDocumentCommitService(): DocumentCommitService | null {
   return activeDocumentCommitService;
 }
 
+export function getActiveDocumentReversalService(): DocumentReversalService | null {
+  return activeDocumentReversalService;
+}
+
+export function getActiveGovernanceService(): GovernanceService | null {
+  return activeGovernanceService;
+}
+
+export function getActiveCompanyProvisioningService(): CompanyProvisioningService | null {
+  return activeCompanyProvisioningService;
+}
+
+export function getActiveExactReportsService(): ExactFinancialReportsService | null {
+  return activeExactReportsService;
+}
+
+export function getActiveMoadianService(): MoadianService | null {
+  return activeMoadianService;
+}
+
+export function getActiveBackupDrillService(): BackupDrillService | null {
+  return activeBackupDrillService;
+}
+
 export async function getSqlServerStatus(): Promise<SqlServerStatusDto> {
   const publicCfg = loadPublicSqlServerConfig();
   let hasAdmin = false;
@@ -350,6 +440,12 @@ export async function closeActiveSqlPool(): Promise<void> {
   activeClientRegistry = null;
   activeSyncProcessor = null;
   activeDocumentCommitService = null;
+  activeDocumentReversalService = null;
+  activeGovernanceService = null;
+  activeCompanyProvisioningService = null;
+  activeExactReportsService = null;
+  activeMoadianService = null;
+  activeBackupDrillService = null;
   if (p) {
     await p.close().catch(() => {});
   }

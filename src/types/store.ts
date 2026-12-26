@@ -1236,6 +1236,7 @@ export type ViewTab =
   | 'users'
   | 'wordpress_store'
   | 'bot_integration'
+  | 'enterprise_governance'
   | 'system_control';
 
 export interface NetworkAuditLogItem {
