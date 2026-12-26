@@ -17,17 +17,21 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import type { AppUser, UserGroup } from '../types/store';
-import type { SqlConnectionStatus } from '../../shared/sqlSchema';
 import {
   type ActiveAuthSession,
   hasUserPassword,
   setUserPassword,
   verifyUserPassword,
 } from '../utils/authSession';
+import {
+  type SqlSetupStatusDto,
+  fetchSqlSetupStatus,
+  loginServerApi,
+} from '../utils/sqlApiClient';
 import { getUserGroupName } from '../utils/accessControl';
 import { formatJalaliDate, todayISODate } from '../utils/format';
 import { Modal } from './Modal';
-import { SqlSetupPanel } from './SqlSetupPanel';
+import { SqlFirstRunWizard } from './SqlFirstRunWizard';
 import loginShowcaseImg from '../assets/images/mizan_login_showcase_1798122485399.jpg';
 
 interface LoginViewProps {
@@ -78,14 +82,13 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [heroError, setHeroError] = useState(false);
   const [sqlModalOpen, setSqlModalOpen] = useState(false);
-  const [sqlStatus, setSqlStatus] = useState<SqlConnectionStatus>({ connected: false });
+  const [sqlSetupStatus, setSqlSetupStatus] = useState<SqlSetupStatusDto | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    fetch('/api/sql/status', { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: SqlConnectionStatus | null) => {
-        if (!cancelled && data) setSqlStatus(data);
+    fetchSqlSetupStatus()
+      .then((data) => {
+        if (!cancelled) setSqlSetupStatus(data);
       })
       .catch(() => {
         // Ignore offline status probe on login screen
@@ -101,9 +104,11 @@ export const LoginView: React.FC<LoginViewProps> = ({
     return activeUsers.find((u) => u.username.toLowerCase() === clean) ?? null;
   }, [activeUsers, username]);
 
+  const sqlAuthActive = Boolean(sqlSetupStatus?.connected && sqlSetupStatus.hasAdmin);
+
   const needsInitialPassword = useMemo(
-    () => (matchedUser ? !hasUserPassword(matchedUser.id) : false),
-    [matchedUser]
+    () => (sqlAuthActive ? false : matchedUser ? !hasUserPassword(matchedUser.id) : false),
+    [sqlAuthActive, matchedUser]
   );
 
   const strength = useMemo(() => getPasswordStrength(password), [password]);
@@ -125,6 +130,34 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     if (!username.trim()) {
       setError('لطفاً نام کاربری خود را وارد کنید.');
+      return;
+    }
+
+    if (sqlAuthActive) {
+      if (password.length < 6) {
+        setError('رمز عبور باید حداقل ۶ کاراکتر باشد.');
+        return;
+      }
+      setBusy(true);
+      try {
+        await loginServerApi({
+          username: username.trim(),
+          password,
+        });
+        onAuthenticated({
+          userId: matchedUser?.id ?? activeUsers[0]?.id ?? 'usr-sql-admin',
+          authMethod: 'local',
+          signedInAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        setError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'نام کاربری یا رمز عبور اشتباه است.'
+        );
+      } finally {
+        setBusy(false);
+      }
       return;
     }
 
@@ -159,8 +192,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
         authMethod: 'local',
         signedInAt: new Date().toISOString(),
       });
-    } catch {
-      setError('خطایی در بررسی اطلاعات ورود رخ داد. لطفاً دوباره تلاش کنید.');
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : 'خطایی در بررسی اطلاعات ورود رخ داد. لطفاً دوباره تلاش کنید.'
+      );
     } finally {
       setBusy(false);
     }
@@ -395,7 +432,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               type="button"
               onClick={() => setSqlModalOpen(true)}
               className={`w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs transition-all ${
-                sqlStatus.connected
+                sqlSetupStatus?.connected
                   ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950 hover:bg-emerald-50'
                   : 'bg-slate-50/90 border-slate-200 text-slate-700 hover:bg-slate-100 hover:border-slate-300'
               }`}
@@ -403,12 +440,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <div className="flex items-center gap-3 min-w-0">
                 <div
                   className={`w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
-                    sqlStatus.connected
+                    sqlSetupStatus?.connected
                       ? 'bg-emerald-100 text-emerald-700'
                       : 'bg-white border border-slate-200 text-teal-700'
                   }`}
                 >
-                  {sqlStatus.connected ? (
+                  {sqlSetupStatus?.connected ? (
                     <CheckCircle2 className="w-4 h-4" />
                   ) : (
                     <Database className="w-4 h-4" />
@@ -416,14 +453,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 </div>
                 <div className="text-right min-w-0">
                   <div className="font-bold truncate">
-                    {sqlStatus.connected
-                      ? `متصل به سرور SQL (${sqlStatus.databaseName})`
-                      : 'اتصال به سرور SQL و تنظیمات اولیه'}
+                    {sqlSetupStatus?.connected
+                      ? `متصل به SQL Server (${sqlSetupStatus.config?.database || ''})`
+                      : 'راهنمای اولین اجرا و اتصال SQL Server'}
                   </div>
                   <div className="text-[11px] opacity-80 truncate mt-0.5">
-                    {sqlStatus.connected
-                      ? `سرور: ${sqlStatus.serverName} · ذخیره خودکار فعال است`
-                      : 'اتصال، اجرای اسکریپت ساخت دیتابیس و عیب‌یابی خطاها'}
+                    {sqlSetupStatus?.connected
+                      ? `سرور: ${sqlSetupStatus.config?.server || ''} · ساختار نسخه ${sqlSetupStatus.schemaVersion}`
+                      : 'تست اتصال، ساخت دیتابیس، Migration و تنظیم کاربر مدیر'}
                   </div>
                 </div>
               </div>
@@ -528,11 +565,21 @@ export const LoginView: React.FC<LoginViewProps> = ({
       <Modal
         open={sqlModalOpen}
         onClose={() => setSqlModalOpen(false)}
-        title="اتصال به سرور SQL و تنظیمات اولیه"
-        subtitle="اتصال به SQL Server / PostgreSQL / MySQL، اجرای اسکریپت ساخت دیتابیس و جداول، و نمایش علت و راه‌حل خطاها"
+        title="راهنمای اولین اجرا — SQL Server / Express"
+        subtitle="اتصال امن بدون کاربر sa، ذخیره تنظیمات رمزشده در سرور (%PROGRAMDATA%\\Mizan) و اجرای Migrationهای رابطه‌ای"
         size="xl"
       >
-        <SqlSetupPanel mode="login" onConnectionChange={setSqlStatus} />
+        <SqlFirstRunWizard
+          onStatusChange={setSqlSetupStatus}
+          onAdminCreated={() => {
+            setSqlModalOpen(false);
+            onAuthenticated({
+              userId: matchedUser?.id ?? activeUsers[0]?.id ?? 'usr-sql-admin',
+              authMethod: 'local',
+              signedInAt: new Date().toISOString(),
+            });
+          }}
+        />
       </Modal>
     </div>
   );

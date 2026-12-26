@@ -52,6 +52,15 @@ import {
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
 import { HypermarketSaleBuilder, RestaurantSaleBuilder } from './SalesModeBuilders';
 import { AttachmentManager } from './AttachmentManager';
+import { DocumentCommitModal } from './DocumentCommitModal';
+import { UnifiedErrorCard } from './UnifiedErrorCard';
+import { classifyAndBuildMizanError } from '../../shared/mizanErrors';
+import {
+  type DocumentCommitPayload,
+  createBrowserDocumentCommitTransport,
+  createOperationIdForDocument,
+} from '../utils/documentCommitClient';
+import type { OfflineSyncCoordinator } from '../utils/offlineQueueDb';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -72,6 +81,7 @@ interface InvoicesViewProps {
   preselectedProductId?: string | null;
   onExternalCreateHandled?: () => void;
   onQuickTransaction: (contactId: string, type: TransactionType, suggestedAmount?: number) => void;
+  offlineCoordinator?: OfflineSyncCoordinator;
 }
 
 function normalizeSearchDigits(value: string | number | undefined): string {
@@ -93,6 +103,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   preselectedProductId,
   onExternalCreateHandled,
   onQuickTransaction,
+  offlineCoordinator,
 }) => {
   const { state, createInvoice, updateInvoice, deleteInvoice, addContact } = useStore();
   const isSale = invoiceType === 'sale';
@@ -107,6 +118,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [settlementModalOpen, setSettlementModalOpen] = useState(false);
   const [pendingDraft, setPendingDraft] = useState<PendingInvoiceDraft | null>(null);
   const [settlementError, setSettlementError] = useState('');
+  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  const [commitPayload, setCommitPayload] = useState<DocumentCommitPayload | null>(null);
+  const pendingSettlementRef = useRef<{
+    settlementLines: InvoiceSettlementLine[];
+    primaryPaymentMethod: PaymentMethod;
+    totalPaid: number;
+  } | null>(null);
+  const commitTransport = useMemo(
+    () => createBrowserDocumentCommitTransport(offlineCoordinator),
+    [offlineCoordinator]
+  );
 
   // Invoice builder state
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -781,6 +803,36 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     totalPaid: number;
   }) => {
     setSettlementError('');
+    pendingSettlementRef.current = payload;
+
+    const opPayload: DocumentCommitPayload = {
+      operationId: createOperationIdForDocument(),
+      docType: invoiceType === 'sale' ? 'sale_invoice' : 'purchase_invoice',
+      date,
+      contactId,
+      financialAccountId: payload.settlementLines.find((l) => l.financialAccountId)?.financialAccountId,
+      paymentMethod: payload.primaryPaymentMethod,
+      discount: calc.invDiscount,
+      taxPercent,
+      paidAmount: payload.totalPaid,
+      notes,
+      items: lines.map((l) => ({
+        productId: l.productId,
+        quantity: l.quantity,
+        unitPrice: l.unitPrice,
+        lineDiscount: l.lineDiscount,
+      })),
+    };
+
+    setSettlementModalOpen(false);
+    setCommitPayload(opPayload);
+    setCommitModalOpen(true);
+  };
+
+  const handleCommitSucceeded = () => {
+    const settlement = pendingSettlementRef.current;
+    if (!settlement) return;
+    pendingSettlementRef.current = null;
     const result = createInvoice({
       type: invoiceType,
       date,
@@ -796,22 +848,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       })),
       discount: calc.invDiscount,
       taxPercent,
-      paidAmount: payload.totalPaid,
-      paymentMethod: payload.primaryPaymentMethod,
-      settlementLines: payload.settlementLines,
+      paidAmount: settlement.totalPaid,
+      paymentMethod: settlement.primaryPaymentMethod,
+      settlementLines: settlement.settlementLines,
       notes,
       attachments: draftAttachments,
     });
-
-    if (!result.ok) {
-      setSettlementError(result.error ?? 'خطا در ثبت فاکتور و صدور سند حسابداری.');
-      return;
-    }
-
-    setSettlementModalOpen(false);
-    setPendingDraft(null);
-    setBuilderOpen(false);
-    if (result.invoice) {
+    if (result.ok && result.invoice) {
+      setPendingDraft(null);
+      setBuilderOpen(false);
       setPreviewInvoice(result.invoice);
     }
   };
@@ -1193,9 +1238,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         ) : (
         <form onSubmit={handleSubmitInvoice} className="space-y-5">
           {builderError && (
-            <div className="p-3 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg">
-              {builderError}
-            </div>
+            <UnifiedErrorCard
+              error={classifyAndBuildMizanError(builderError, {
+                stage: 'اعتبارسنجی فرم فاکتور',
+                documentId: editingInvoiceId || undefined,
+              })}
+              onEditDocument={() => setBuilderError('')}
+              editLabel="اصلاح سند"
+              showFormPreservedNotice
+            />
           )}
 
           {/* Header fields: Searchable Customer + Quick Create Icon + Date */}
@@ -2217,6 +2268,25 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       <JournalVoucherPreviewModal
         voucher={previewVoucher}
         onClose={() => setPreviewVoucher(null)}
+      />
+
+      {/* Real 8-step Atomic SQL Document Commit Modal */}
+      <DocumentCommitModal
+        open={commitModalOpen}
+        title={isSale ? 'ثبت فاکتور فروش' : 'ثبت فاکتور خرید'}
+        payload={commitPayload}
+        transport={commitTransport}
+        onCommitted={() => {
+          handleCommitSucceeded();
+        }}
+        onQueuedOffline={() => {
+          setPendingDraft(null);
+          setBuilderOpen(false);
+        }}
+        onClose={() => {
+          setCommitModalOpen(false);
+          setCommitPayload(null);
+        }}
       />
     </div>
   );

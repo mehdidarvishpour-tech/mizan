@@ -245,7 +245,7 @@ export const AppUpdateBannerAndModal: React.FC = () => {
               }}
               className="px-3 py-1 bg-white text-teal-900 font-bold rounded-md hover:bg-teal-50 transition-colors whitespace-nowrap"
             >
-              مشاهده تغییرات و به‌روزرسانی
+              اطلاع از نسخه جدید
             </button>
             <button
               type="button"
@@ -476,7 +476,7 @@ export const AppUpdateBannerAndModal: React.FC = () => {
                   ) : (
                     <Download className="w-4 h-4" />
                   )}
-                  <span>تأیید: پشتیبان‌گیری و به‌روزرسانی</span>
+                  <span>اطلاع از نسخه جدید</span>
                 </button>
               </div>
             </div>

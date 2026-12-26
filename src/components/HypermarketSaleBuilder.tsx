@@ -3,6 +3,7 @@ import {
   Banknote,
   Barcode,
   Calculator,
+  Camera,
   Check,
   CreditCard,
   Delete,
@@ -32,6 +33,7 @@ import { formatToman, todayISODate, toPersianDigits } from '../utils/format';
 import { normalizeDigits } from '../utils/restaurant';
 import { Modal } from './Modal';
 import { InvoiceSettlementModal, type PendingInvoiceDraft } from './InvoiceSettlementModal';
+import { CameraBarcodeScanner, type CameraScanHitResult } from './CameraBarcodeScanner';
 
 const QUICK_PIN_STORAGE_KEY = 'mizan_hyper_quick_products_v1';
 const PARKED_CARTS_STORAGE_KEY = 'mizan_hyper_parked_carts_v1';
@@ -194,6 +196,7 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
   const [numpadTarget, setNumpadTarget] = useState<'cash' | 'qty' | 'discount'>('cash');
   const [numpadBuffer, setNumpadBuffer] = useState('');
   const [settlementOpen, setSettlementOpen] = useState(false);
+  const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [lastInvoice, setLastInvoice] = useState<Invoice | null>(null);
 
@@ -310,16 +313,22 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
   }, []);
 
   const addProduct = useCallback(
-    (product: Product, qty = 1, priceOverride?: number) => {
+    (
+      product: Product,
+      qty = 1,
+      priceOverride?: number,
+      options?: { silent?: boolean }
+    ): boolean => {
       setError('');
+      const playSound = !options?.silent && s.hyperBeepOnScan !== false;
       if (!s.allowNegativeStock && product.stock <= 0) {
-        if (s.hyperBeepOnScan !== false) playTone('error');
+        if (playSound) playTone('error');
         setError(`موجودی «${product.name}» به اتمام رسیده است.`);
-        return;
+        return false;
       }
 
       const unitPrice = typeof priceOverride === 'number' ? priceOverride : product.salePrice;
-      if (s.hyperBeepOnScan !== false) playTone('ok');
+      if (playSound) playTone('ok');
 
       setCart((prev) => {
         if (s.hyperMergeDuplicates !== false && typeof priceOverride !== 'number') {
@@ -351,6 +360,7 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
           ...prev,
         ];
       });
+      return true;
     },
     [s.allowNegativeStock, s.hyperBeepOnScan, s.hyperMergeDuplicates]
   );
@@ -364,60 +374,152 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
     });
   };
 
+  const resolveAndAddCode = useCallback(
+    (
+      rawInput: string,
+      multiplierOverride?: number,
+      options?: { allowNameFallback?: boolean; silent?: boolean }
+    ): CameraScanHitResult => {
+      const parsed = parseScanInput(rawInput);
+      const code = parsed.code.trim();
+      const multiplier =
+        typeof multiplierOverride === 'number' && multiplierOverride > 0
+          ? multiplierOverride
+          : parsed.multiplier;
+      const silent = Boolean(options?.silent);
+      const playSound = !silent && s.hyperBeepOnScan !== false;
+
+      if (!code) {
+        return { ok: false, code: '', label: 'بارکد خالی است.' };
+      }
+
+      const lowerCode = code.toLowerCase();
+
+      // 1. Check weighted scale barcode format (e.g. 20PPPPWWWWW[C])
+      if (s.scaleEnabled && /^\d{12,13}$/.test(code)) {
+        const prefix = normalizeDigits(s.scaleBarcodePrefix || '20');
+        if (prefix && code.startsWith(prefix)) {
+          const valueDigits = Math.max(3, Math.min(7, s.scaleWeightDigits ?? 5));
+          const pluStart = prefix.length;
+          const pluEnd = Math.max(pluStart + 1, code.length - 1 - valueDigits);
+          const pluCode = code.slice(pluStart, pluEnd);
+          const rawValStr = code.slice(pluEnd, pluEnd + valueDigits);
+          const rawVal = Number(rawValStr) || 0;
+          const scaleProd = activeProducts.find(
+            (p) =>
+              p.pluCode &&
+              normalizeDigits(p.pluCode).padStart(pluCode.length, '0') === pluCode
+          );
+          if (scaleProd) {
+            if ((s.scaleBarcodeMode ?? 'weight') === 'price') {
+              const added = addProduct(scaleProd, 1, rawVal, { silent });
+              return added
+                ? {
+                    ok: true,
+                    code,
+                    label: scaleProd.name,
+                    sublabel: formatToman(rawVal),
+                  }
+                : {
+                    ok: false,
+                    code,
+                    label: scaleProd.name,
+                    sublabel: 'ناموجود',
+                  };
+            }
+            const weightKg = Math.max(0.01, Number((rawVal / 1000).toFixed(3)));
+            const added = addProduct(scaleProd, weightKg, undefined, { silent });
+            return added
+              ? {
+                  ok: true,
+                  code,
+                  label: scaleProd.name,
+                  sublabel: `${toPersianDigits(weightKg)} ${scaleProd.unit} · ${formatToman(scaleProd.salePrice)}`,
+                }
+              : {
+                  ok: false,
+                  code,
+                  label: scaleProd.name,
+                  sublabel: 'ناموجود',
+                };
+          }
+        }
+      }
+
+      // 2. Exact SKU / Barcode / Alternate Barcode / PLU (+ optional name fallback for manual typing)
+      const matched =
+        activeProducts.find((p) => p.sku.toLowerCase() === lowerCode) ??
+        activeProducts.find((p) => normalizeDigits(p.barcode) === code) ??
+        activeProducts.find((p) =>
+          p.alternateBarcodes?.some((alt) => normalizeDigits(alt) === code)
+        ) ??
+        activeProducts.find((p) => p.pluCode && normalizeDigits(p.pluCode) === code) ??
+        (options?.allowNameFallback
+          ? activeProducts.find((p) => normalizeDigits(p.name).toLowerCase().includes(lowerCode))
+          : undefined);
+
+      if (!matched) {
+        if (playSound) playTone('error');
+        if (!silent) {
+          setError(`کالایی با بارکد، کد یا نام «${rawInput}» یافت نشد.`);
+        }
+        return {
+          ok: false,
+          code,
+          label: 'کالا با این بارکد یافت نشد',
+        };
+      }
+
+      const added = addProduct(matched, multiplier, undefined, { silent });
+      if (!added) {
+        return {
+          ok: false,
+          code,
+          label: matched.name,
+          sublabel: 'ناموجود',
+        };
+      }
+      const qtyTag = multiplier !== 1 ? ` · ${toPersianDigits(multiplier)}×` : '';
+      return {
+        ok: true,
+        code,
+        label: matched.name,
+        sublabel: `${formatToman(matched.salePrice)}${qtyTag}`,
+      };
+    },
+    [
+      activeProducts,
+      addProduct,
+      s.hyperBeepOnScan,
+      s.scaleBarcodeMode,
+      s.scaleBarcodePrefix,
+      s.scaleEnabled,
+      s.scaleWeightDigits,
+    ]
+  );
+
+  const handleCameraScan = useCallback(
+    (code: string, scanMultiplier: number): CameraScanHitResult => {
+      return resolveAndAddCode(code, scanMultiplier, {
+        allowNameFallback: false,
+        silent: true,
+      });
+    },
+    [resolveAndAddCode]
+  );
+
   // Barcode / Scale / Multiplier Submit
   const handleScanSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const { multiplier, code } = parseScanInput(scanText);
-    if (!code) return;
-
-    // 1. Check weighted scale barcode format (e.g. 20PPPPWWWWW[C])
-    if (s.scaleEnabled && /^\d{12,13}$/.test(code)) {
-      const prefix = normalizeDigits(s.scaleBarcodePrefix || '20');
-      if (prefix && code.startsWith(prefix)) {
-        const valueDigits = Math.max(3, Math.min(7, s.scaleWeightDigits ?? 5));
-        const pluStart = prefix.length;
-        const pluEnd = Math.max(pluStart + 1, code.length - 1 - valueDigits);
-        const pluCode = code.slice(pluStart, pluEnd);
-        const rawValStr = code.slice(pluEnd, pluEnd + valueDigits);
-        const rawVal = Number(rawValStr) || 0;
-        const scaleProd = activeProducts.find(
-          (p) =>
-            p.pluCode &&
-            normalizeDigits(p.pluCode).padStart(pluCode.length, '0') === pluCode
-        );
-        if (scaleProd) {
-          if ((s.scaleBarcodeMode ?? 'weight') === 'price') {
-            addProduct(scaleProd, 1, rawVal);
-          } else {
-            const weightKg = Math.max(0.01, Number((rawVal / 1000).toFixed(3)));
-            addProduct(scaleProd, weightKg);
-          }
-          setScanText('');
-          focusBarcode();
-          return;
-        }
-      }
+    if (!scanText.trim()) return;
+    const res = resolveAndAddCode(scanText, undefined, {
+      allowNameFallback: true,
+      silent: false,
+    });
+    if (res.ok) {
+      setScanText('');
+      focusBarcode();
     }
-
-    // 2. Exact SKU / Barcode / Alternate Barcode / PLU
-    const matched =
-      activeProducts.find((p) => p.sku.toLowerCase() === code) ??
-      activeProducts.find((p) => normalizeDigits(p.barcode) === code) ??
-      activeProducts.find((p) =>
-        p.alternateBarcodes?.some((alt) => normalizeDigits(alt) === code)
-      ) ??
-      activeProducts.find((p) => p.pluCode && normalizeDigits(p.pluCode) === code) ??
-      activeProducts.find((p) => normalizeDigits(p.name).includes(code));
-
-    if (!matched) {
-      if (s.hyperBeepOnScan !== false) playTone('error');
-      setError(`کالایی با بارکد، کد یا نام «${scanText}» یافت نشد.`);
-      return;
-    }
-
-    addProduct(matched, multiplier);
-    setScanText('');
-    focusBarcode();
   };
 
   const updateItemQty = (uid: string, delta: number) => {
@@ -680,6 +782,19 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (settlementOpen || quickCustomerOpen) return;
+      if (e.key === 'F3') {
+        e.preventDefault();
+        setCameraScannerOpen((v) => !v);
+        return;
+      }
+      if (cameraScannerOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setCameraScannerOpen(false);
+          focusBarcode();
+        }
+        return;
+      }
       if (e.key === 'F2') {
         e.preventDefault();
         barcodeInputRef.current?.focus();
@@ -700,7 +815,15 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cart, contactId, totalAmount, settlementOpen, quickCustomerOpen, handleExpressCheckout]);
+  }, [
+    cart,
+    contactId,
+    totalAmount,
+    settlementOpen,
+    quickCustomerOpen,
+    cameraScannerOpen,
+    handleExpressCheckout,
+  ]);
 
   const roundedMillion = (Math.ceil(totalAmount / 1_000_000) || 1) * 1_000_000;
   const rounded500k = (Math.ceil(totalAmount / 500_000) || 1) * 500_000;
@@ -897,9 +1020,19 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
               </div>
               <button
                 type="submit"
-                className="px-5 py-3 text-xs font-extrabold text-white bg-slate-900 hover:bg-slate-800 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap"
+                className="px-4 sm:px-5 py-3 text-xs font-extrabold text-white bg-slate-900 hover:bg-slate-800 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap"
               >
                 افزودن
+              </button>
+              <button
+                type="button"
+                onClick={() => setCameraScannerOpen(true)}
+                title="اسکن سریع بارکد با دوربین [F3]"
+                aria-label="اسکن سریع بارکد با دوربین"
+                className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-3 text-xs font-extrabold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap shrink-0"
+              >
+                <Camera className="w-4 h-4" />
+                <span className="hidden sm:inline">اسکن دوربین (F3)</span>
               </button>
             </form>
 
@@ -1543,6 +1676,17 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
         onClose={() => setSettlementOpen(false)}
         draft={pendingDraft}
         onConfirm={handleConfirmSettlement}
+      />
+
+      {/* High-Speed Camera Barcode Scanner Modal */}
+      <CameraBarcodeScanner
+        open={cameraScannerOpen}
+        onClose={() => {
+          setCameraScannerOpen(false);
+          focusBarcode();
+        }}
+        onScanCode={handleCameraScan}
+        soundEnabled={s.hyperBeepOnScan !== false}
       />
     </div>
   );

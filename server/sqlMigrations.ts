@@ -1,0 +1,781 @@
+import crypto from 'node:crypto';
+import type sql from 'mssql';
+
+export interface SqlMigrationDefinition {
+  version: number;
+  name: string;
+  description: string;
+  statements: string[];
+}
+
+export interface AppliedMigrationRecord {
+  version: number;
+  name: string;
+  checksum: string;
+  appliedAt: string;
+}
+
+/**
+ * Versioned relational SQL Server schema migrations.
+ * Rules enforced:
+ * - Pure relational tables (NO JSON `payload` column)
+ * - Monetary amounts use DECIMAL(19,0)
+ * - Optimistic concurrency uses ROWVERSION
+ * - Foreign keys, indexes, and UNIQUE constraints on document numbers
+ */
+export const SQL_MIGRATIONS: SqlMigrationDefinition[] = [
+  {
+    version: 1,
+    name: '001_core_auth_and_master',
+    description: 'ایجاد جداول شعبه، انبار، گروه‌ها، کاربران scrypt، نشست‌ها، تنظیمات، شمارنده‌ها و گزارش ممیزی',
+    statements: [
+      `IF OBJECT_ID(N'dbo.branches', N'U') IS NULL
+      CREATE TABLE dbo.branches (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(32) NOT NULL,
+        name NVARCHAR(160) NOT NULL,
+        address NVARCHAR(400) NULL,
+        phone NVARCHAR(64) NULL,
+        is_default BIT NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_branches_code UNIQUE (code)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.warehouses', N'U') IS NULL
+      CREATE TABLE dbo.warehouses (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        branch_id NVARCHAR(64) NOT NULL,
+        code NVARCHAR(32) NOT NULL,
+        name NVARCHAR(160) NOT NULL,
+        warehouse_type NVARCHAR(32) NOT NULL DEFAULT N'main',
+        is_default BIT NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_warehouses_code UNIQUE (code),
+        CONSTRAINT FK_warehouses_branch FOREIGN KEY (branch_id) REFERENCES dbo.branches(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_warehouses_branch' AND object_id = OBJECT_ID(N'dbo.warehouses'))
+      CREATE INDEX IX_warehouses_branch ON dbo.warehouses(branch_id);`,
+
+      `IF OBJECT_ID(N'dbo.user_groups', N'U') IS NULL
+      CREATE TABLE dbo.user_groups (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        name NVARCHAR(120) NOT NULL,
+        description NVARCHAR(300) NULL,
+        is_system BIT NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_user_groups_name UNIQUE (name)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.user_group_permissions', N'U') IS NULL
+      CREATE TABLE dbo.user_group_permissions (
+        group_id NVARCHAR(64) NOT NULL,
+        permission_key NVARCHAR(80) NOT NULL,
+        is_allowed BIT NOT NULL DEFAULT 1,
+        CONSTRAINT PK_user_group_permissions PRIMARY KEY (group_id, permission_key),
+        CONSTRAINT FK_ugp_group FOREIGN KEY (group_id) REFERENCES dbo.user_groups(id) ON DELETE CASCADE
+      );`,
+
+      `IF OBJECT_ID(N'dbo.users', N'U') IS NULL
+      CREATE TABLE dbo.users (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        username NVARCHAR(80) NOT NULL,
+        full_name NVARCHAR(160) NOT NULL,
+        email NVARCHAR(160) NULL,
+        phone NVARCHAR(64) NULL,
+        group_id NVARCHAR(64) NOT NULL,
+        default_branch_id NVARCHAR(64) NULL,
+        device_mode NVARCHAR(16) NOT NULL DEFAULT N'desktop',
+        permission_mode NVARCHAR(16) NOT NULL DEFAULT N'group',
+        password_hash NVARCHAR(256) NOT NULL,
+        password_salt NVARCHAR(128) NOT NULL,
+        password_algo NVARCHAR(32) NOT NULL DEFAULT N'scrypt',
+        password_params NVARCHAR(80) NOT NULL DEFAULT N'N=16384,r=8,p=1,k=64',
+        is_admin BIT NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        must_change_password BIT NOT NULL DEFAULT 0,
+        failed_login_count INT NOT NULL DEFAULT 0,
+        locked_until DATETIME2 NULL,
+        last_login_at DATETIME2 NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_users_username UNIQUE (username),
+        CONSTRAINT CK_users_device_mode CHECK (device_mode IN (N'desktop', N'mobile')),
+        CONSTRAINT CK_users_permission_mode CHECK (permission_mode IN (N'group', N'custom')),
+        CONSTRAINT FK_users_group FOREIGN KEY (group_id) REFERENCES dbo.user_groups(id),
+        CONSTRAINT FK_users_branch FOREIGN KEY (default_branch_id) REFERENCES dbo.branches(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.user_custom_permissions', N'U') IS NULL
+      CREATE TABLE dbo.user_custom_permissions (
+        user_id NVARCHAR(64) NOT NULL,
+        permission_key NVARCHAR(80) NOT NULL,
+        is_allowed BIT NOT NULL DEFAULT 1,
+        CONSTRAINT PK_user_custom_permissions PRIMARY KEY (user_id, permission_key),
+        CONSTRAINT FK_ucp_user FOREIGN KEY (user_id) REFERENCES dbo.users(id) ON DELETE CASCADE
+      );`,
+
+      `IF OBJECT_ID(N'dbo.user_sessions', N'U') IS NULL
+      CREATE TABLE dbo.user_sessions (
+        token_hash CHAR(64) NOT NULL PRIMARY KEY,
+        user_id NVARCHAR(64) NOT NULL,
+        station_client_id NVARCHAR(100) NULL,
+        ip_address NVARCHAR(64) NULL,
+        user_agent NVARCHAR(256) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        expires_at DATETIME2 NOT NULL,
+        revoked_at DATETIME2 NULL,
+        CONSTRAINT FK_user_sessions_user FOREIGN KEY (user_id) REFERENCES dbo.users(id) ON DELETE CASCADE
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_user_sessions_user' AND object_id = OBJECT_ID(N'dbo.user_sessions'))
+      CREATE INDEX IX_user_sessions_user ON dbo.user_sessions(user_id, expires_at);`,
+
+      `IF OBJECT_ID(N'dbo.app_settings', N'U') IS NULL
+      CREATE TABLE dbo.app_settings (
+        setting_key NVARCHAR(100) NOT NULL PRIMARY KEY,
+        setting_value NVARCHAR(1000) NULL,
+        value_type NVARCHAR(24) NOT NULL DEFAULT N'string',
+        updated_by NVARCHAR(64) NULL,
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT FK_app_settings_user FOREIGN KEY (updated_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.document_counters', N'U') IS NULL
+      CREATE TABLE dbo.document_counters (
+        counter_key NVARCHAR(64) NOT NULL PRIMARY KEY,
+        prefix NVARCHAR(16) NOT NULL,
+        next_value BIGINT NOT NULL,
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT CK_document_counters_positive CHECK (next_value >= 1)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.audit_logs', N'U') IS NULL
+      CREATE TABLE dbo.audit_logs (
+        id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        actor_user_id NVARCHAR(64) NULL,
+        action NVARCHAR(80) NOT NULL,
+        entity_type NVARCHAR(64) NOT NULL,
+        entity_id NVARCHAR(128) NULL,
+        summary NVARCHAR(500) NOT NULL,
+        ip_address NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT FK_audit_logs_actor FOREIGN KEY (actor_user_id) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_audit_logs_created' AND object_id = OBJECT_ID(N'dbo.audit_logs'))
+      CREATE INDEX IX_audit_logs_created ON dbo.audit_logs(created_at DESC);`,
+    ],
+  },
+  {
+    version: 2,
+    name: '002_relational_domain_core',
+    description: 'ساخت جداول رابطه‌ای کالا، طرف‌حساب، فاکتور، انبار، خزانه، چک و اسناد حسابداری با مبالغ DECIMAL(19,0) و rowversion',
+    statements: [
+      `IF OBJECT_ID(N'dbo.contacts', N'U') IS NULL
+      CREATE TABLE dbo.contacts (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(32) NOT NULL,
+        full_name NVARCHAR(200) NOT NULL,
+        contact_type NVARCHAR(24) NOT NULL,
+        phone NVARCHAR(64) NULL,
+        mobile NVARCHAR(64) NULL,
+        national_id NVARCHAR(32) NULL,
+        economic_code NVARCHAR(32) NULL,
+        address NVARCHAR(500) NULL,
+        opening_balance DECIMAL(19,0) NOT NULL DEFAULT 0,
+        credit_limit DECIMAL(19,0) NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_contacts_code UNIQUE (code),
+        CONSTRAINT CK_contacts_type CHECK (contact_type IN (N'customer', N'supplier', N'both', N'staff'))
+      );`,
+
+      `IF OBJECT_ID(N'dbo.products', N'U') IS NULL
+      CREATE TABLE dbo.products (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        sku NVARCHAR(64) NOT NULL,
+        barcode NVARCHAR(64) NULL,
+        name NVARCHAR(220) NOT NULL,
+        category NVARCHAR(120) NOT NULL DEFAULT N'عمومی',
+        unit NVARCHAR(40) NOT NULL DEFAULT N'عدد',
+        purchase_price DECIMAL(19,0) NOT NULL DEFAULT 0,
+        sale_price DECIMAL(19,0) NOT NULL DEFAULT 0,
+        wholesale_price DECIMAL(19,0) NULL,
+        stock DECIMAL(19,4) NOT NULL DEFAULT 0,
+        min_stock DECIMAL(19,4) NOT NULL DEFAULT 0,
+        default_warehouse_id NVARCHAR(64) NULL,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_products_sku UNIQUE (sku),
+        CONSTRAINT FK_products_warehouse FOREIGN KEY (default_warehouse_id) REFERENCES dbo.warehouses(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_products_barcode' AND object_id = OBJECT_ID(N'dbo.products'))
+      CREATE INDEX IX_products_barcode ON dbo.products(barcode) WHERE barcode IS NOT NULL;`,
+
+      `IF OBJECT_ID(N'dbo.warehouse_stock', N'U') IS NULL
+      CREATE TABLE dbo.warehouse_stock (
+        warehouse_id NVARCHAR(64) NOT NULL,
+        product_id NVARCHAR(64) NOT NULL,
+        quantity DECIMAL(19,4) NOT NULL DEFAULT 0,
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT PK_warehouse_stock PRIMARY KEY (warehouse_id, product_id),
+        CONSTRAINT FK_whstock_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_whstock_product FOREIGN KEY (product_id) REFERENCES dbo.products(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.financial_accounts', N'U') IS NULL
+      CREATE TABLE dbo.financial_accounts (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(32) NOT NULL,
+        name NVARCHAR(160) NOT NULL,
+        account_type NVARCHAR(32) NOT NULL,
+        bank_name NVARCHAR(120) NULL,
+        account_number NVARCHAR(80) NULL,
+        opening_balance DECIMAL(19,0) NOT NULL DEFAULT 0,
+        current_balance DECIMAL(19,0) NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_financial_accounts_code UNIQUE (code),
+        CONSTRAINT CK_financial_accounts_type CHECK (account_type IN (N'cash', N'pos_bank', N'card_to_card_bank'))
+      );`,
+
+      `IF OBJECT_ID(N'dbo.invoices', N'U') IS NULL
+      CREATE TABLE dbo.invoices (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        invoice_number NVARCHAR(64) NOT NULL,
+        invoice_type NVARCHAR(16) NOT NULL,
+        invoice_date DATE NOT NULL,
+        contact_id NVARCHAR(64) NOT NULL,
+        branch_id NVARCHAR(64) NULL,
+        warehouse_id NVARCHAR(64) NULL,
+        subtotal DECIMAL(19,0) NOT NULL DEFAULT 0,
+        discount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        tax_percent DECIMAL(5,2) NOT NULL DEFAULT 0,
+        tax_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        total_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        paid_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        notes NVARCHAR(600) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_invoices_number UNIQUE (invoice_number),
+        CONSTRAINT CK_invoices_type CHECK (invoice_type IN (N'sale', N'purchase')),
+        CONSTRAINT FK_invoices_contact FOREIGN KEY (contact_id) REFERENCES dbo.contacts(id),
+        CONSTRAINT FK_invoices_branch FOREIGN KEY (branch_id) REFERENCES dbo.branches(id),
+        CONSTRAINT FK_invoices_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_invoices_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_invoices_date_type' AND object_id = OBJECT_ID(N'dbo.invoices'))
+      CREATE INDEX IX_invoices_date_type ON dbo.invoices(invoice_date DESC, invoice_type);`,
+
+      `IF OBJECT_ID(N'dbo.invoice_items', N'U') IS NULL
+      CREATE TABLE dbo.invoice_items (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        invoice_id NVARCHAR(64) NOT NULL,
+        product_id NVARCHAR(64) NOT NULL,
+        warehouse_id NVARCHAR(64) NULL,
+        quantity DECIMAL(19,4) NOT NULL,
+        unit_price DECIMAL(19,0) NOT NULL,
+        unit_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        line_discount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        line_total DECIMAL(19,0) NOT NULL,
+        CONSTRAINT FK_invoice_items_invoice FOREIGN KEY (invoice_id) REFERENCES dbo.invoices(id) ON DELETE CASCADE,
+        CONSTRAINT FK_invoice_items_product FOREIGN KEY (product_id) REFERENCES dbo.products(id),
+        CONSTRAINT FK_invoice_items_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_invoice_items_invoice' AND object_id = OBJECT_ID(N'dbo.invoice_items'))
+      CREATE INDEX IX_invoice_items_invoice ON dbo.invoice_items(invoice_id);`,
+
+      `IF OBJECT_ID(N'dbo.inventory_vouchers', N'U') IS NULL
+      CREATE TABLE dbo.inventory_vouchers (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        voucher_number NVARCHAR(64) NOT NULL,
+        voucher_kind NVARCHAR(32) NOT NULL,
+        voucher_date DATE NOT NULL,
+        warehouse_id NVARCHAR(64) NOT NULL,
+        total_value DECIMAL(19,0) NOT NULL DEFAULT 0,
+        description NVARCHAR(500) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_inventory_vouchers_number UNIQUE (voucher_number),
+        CONSTRAINT FK_inv_vouchers_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_inv_vouchers_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.inventory_voucher_items', N'U') IS NULL
+      CREATE TABLE dbo.inventory_voucher_items (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        voucher_id NVARCHAR(64) NOT NULL,
+        product_id NVARCHAR(64) NOT NULL,
+        quantity DECIMAL(19,4) NOT NULL,
+        unit_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        line_value DECIMAL(19,0) NOT NULL DEFAULT 0,
+        CONSTRAINT FK_ivi_voucher FOREIGN KEY (voucher_id) REFERENCES dbo.inventory_vouchers(id) ON DELETE CASCADE,
+        CONSTRAINT FK_ivi_product FOREIGN KEY (product_id) REFERENCES dbo.products(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.warehouse_transfers', N'U') IS NULL
+      CREATE TABLE dbo.warehouse_transfers (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        transfer_number NVARCHAR(64) NOT NULL,
+        transfer_date DATE NOT NULL,
+        from_warehouse_id NVARCHAR(64) NOT NULL,
+        to_warehouse_id NVARCHAR(64) NOT NULL,
+        status NVARCHAR(24) NOT NULL DEFAULT N'completed',
+        total_value DECIMAL(19,0) NOT NULL DEFAULT 0,
+        notes NVARCHAR(500) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_warehouse_transfers_number UNIQUE (transfer_number),
+        CONSTRAINT FK_wt_from FOREIGN KEY (from_warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_wt_to FOREIGN KEY (to_warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_wt_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.warehouse_transfer_items', N'U') IS NULL
+      CREATE TABLE dbo.warehouse_transfer_items (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        transfer_id NVARCHAR(64) NOT NULL,
+        product_id NVARCHAR(64) NOT NULL,
+        quantity DECIMAL(19,4) NOT NULL,
+        unit_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        line_value DECIMAL(19,0) NOT NULL DEFAULT 0,
+        CONSTRAINT FK_wti_transfer FOREIGN KEY (transfer_id) REFERENCES dbo.warehouse_transfers(id) ON DELETE CASCADE,
+        CONSTRAINT FK_wti_product FOREIGN KEY (product_id) REFERENCES dbo.products(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.stock_movements', N'U') IS NULL
+      CREATE TABLE dbo.stock_movements (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        product_id NVARCHAR(64) NOT NULL,
+        warehouse_id NVARCHAR(64) NULL,
+        movement_type NVARCHAR(24) NOT NULL,
+        quantity DECIMAL(19,4) NOT NULL,
+        unit_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        source_document_type NVARCHAR(32) NOT NULL,
+        source_document_id NVARCHAR(64) NOT NULL,
+        reference_number NVARCHAR(64) NULL,
+        description NVARCHAR(300) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT FK_sm_product FOREIGN KEY (product_id) REFERENCES dbo.products(id),
+        CONSTRAINT FK_sm_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_sm_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_stock_movements_source' AND object_id = OBJECT_ID(N'dbo.stock_movements'))
+      CREATE INDEX IX_stock_movements_source ON dbo.stock_movements(source_document_type, source_document_id);`,
+
+      `IF OBJECT_ID(N'dbo.treasury_transactions', N'U') IS NULL
+      CREATE TABLE dbo.treasury_transactions (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        transaction_number NVARCHAR(64) NOT NULL,
+        tx_type NVARCHAR(24) NOT NULL,
+        tx_date DATE NOT NULL,
+        amount DECIMAL(19,0) NOT NULL,
+        contact_id NVARCHAR(64) NULL,
+        financial_account_id NVARCHAR(64) NULL,
+        invoice_id NVARCHAR(64) NULL,
+        description NVARCHAR(400) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_treasury_tx_number UNIQUE (transaction_number),
+        CONSTRAINT FK_tt_contact FOREIGN KEY (contact_id) REFERENCES dbo.contacts(id),
+        CONSTRAINT FK_tt_account FOREIGN KEY (financial_account_id) REFERENCES dbo.financial_accounts(id),
+        CONSTRAINT FK_tt_invoice FOREIGN KEY (invoice_id) REFERENCES dbo.invoices(id),
+        CONSTRAINT FK_tt_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.checks', N'U') IS NULL
+      CREATE TABLE dbo.checks (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        check_number NVARCHAR(64) NOT NULL,
+        check_type NVARCHAR(24) NOT NULL,
+        amount DECIMAL(19,0) NOT NULL,
+        issue_date DATE NULL,
+        due_date DATE NOT NULL,
+        contact_id NVARCHAR(64) NULL,
+        bank_name NVARCHAR(120) NOT NULL DEFAULT N'',
+        branch_name NVARCHAR(120) NULL,
+        status NVARCHAR(24) NOT NULL,
+        description NVARCHAR(400) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_checks_identity UNIQUE (check_type, check_number, bank_name),
+        CONSTRAINT FK_checks_contact FOREIGN KEY (contact_id) REFERENCES dbo.contacts(id),
+        CONSTRAINT FK_checks_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.journal_vouchers', N'U') IS NULL
+      CREATE TABLE dbo.journal_vouchers (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        voucher_number NVARCHAR(64) NOT NULL,
+        voucher_date DATE NOT NULL,
+        description NVARCHAR(500) NULL,
+        total_debit DECIMAL(19,0) NOT NULL DEFAULT 0,
+        total_credit DECIMAL(19,0) NOT NULL DEFAULT 0,
+        source_document_type NVARCHAR(32) NULL,
+        source_document_id NVARCHAR(64) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_journal_vouchers_number UNIQUE (voucher_number),
+        CONSTRAINT CK_journal_balanced CHECK (total_debit = total_credit),
+        CONSTRAINT FK_jv_user FOREIGN KEY (created_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.journal_voucher_lines', N'U') IS NULL
+      CREATE TABLE dbo.journal_voucher_lines (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        voucher_id NVARCHAR(64) NOT NULL,
+        account_code NVARCHAR(40) NOT NULL,
+        account_name NVARCHAR(160) NOT NULL,
+        description NVARCHAR(400) NULL,
+        debit DECIMAL(19,0) NOT NULL DEFAULT 0,
+        credit DECIMAL(19,0) NOT NULL DEFAULT 0,
+        CONSTRAINT FK_jvl_voucher FOREIGN KEY (voucher_id) REFERENCES dbo.journal_vouchers(id) ON DELETE CASCADE
+      );`,
+    ],
+  },
+  {
+    version: 3,
+    name: '003_client_server_and_sync_queue',
+    description: 'ایجاد جداول ثبت و تأیید کلاینت‌ها، رهگیری یکتای عملیات صف آفلاین و گزارش حذف موارد ردشده',
+    statements: [
+      `IF OBJECT_ID(N'dbo.registered_clients', N'U') IS NULL
+      CREATE TABLE dbo.registered_clients (
+        client_id NVARCHAR(100) NOT NULL PRIMARY KEY,
+        station_name NVARCHAR(160) NOT NULL,
+        device_mode NVARCHAR(16) NOT NULL DEFAULT N'desktop',
+        app_version NVARCHAR(40) NULL,
+        ip_address NVARCHAR(64) NULL,
+        user_agent NVARCHAR(256) NULL,
+        approval_status NVARCHAR(24) NOT NULL DEFAULT N'pending',
+        approved_by NVARCHAR(64) NULL,
+        approved_at DATETIME2 NULL,
+        rejection_reason NVARCHAR(300) NULL,
+        last_seen_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT CK_reg_clients_device CHECK (device_mode IN (N'desktop', N'mobile')),
+        CONSTRAINT CK_reg_clients_status CHECK (approval_status IN (N'pending', N'approved', N'rejected', N'blocked')),
+        CONSTRAINT FK_reg_clients_approver FOREIGN KEY (approved_by) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_registered_clients_status' AND object_id = OBJECT_ID(N'dbo.registered_clients'))
+      CREATE INDEX IX_registered_clients_status ON dbo.registered_clients(approval_status, last_seen_at DESC);`,
+
+      `IF OBJECT_ID(N'dbo.sync_operations', N'U') IS NULL
+      CREATE TABLE dbo.sync_operations (
+        operation_id NVARCHAR(120) NOT NULL PRIMARY KEY,
+        client_id NVARCHAR(100) NOT NULL,
+        actor_user_id NVARCHAR(64) NULL,
+        op_type NVARCHAR(40) NOT NULL,
+        temp_number NVARCHAR(80) NULL,
+        official_number NVARCHAR(80) NULL,
+        entity_type NVARCHAR(40) NULL,
+        entity_id NVARCHAR(80) NULL,
+        status NVARCHAR(24) NOT NULL,
+        rejection_reason NVARCHAR(500) NULL,
+        committed_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT CK_sync_ops_status CHECK (status IN (N'committed', N'rejected')),
+        CONSTRAINT FK_sync_ops_client FOREIGN KEY (client_id) REFERENCES dbo.registered_clients(client_id),
+        CONSTRAINT FK_sync_ops_user FOREIGN KEY (actor_user_id) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_sync_operations_client' AND object_id = OBJECT_ID(N'dbo.sync_operations'))
+      CREATE INDEX IX_sync_operations_client ON dbo.sync_operations(client_id, committed_at DESC);`,
+
+      `IF OBJECT_ID(N'dbo.rejected_queue_deletions', N'U') IS NULL
+      CREATE TABLE dbo.rejected_queue_deletions (
+        id BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+        operation_id NVARCHAR(120) NOT NULL,
+        client_id NVARCHAR(100) NOT NULL,
+        temp_number NVARCHAR(80) NULL,
+        op_type NVARCHAR(40) NOT NULL,
+        rejection_reason NVARCHAR(500) NULL,
+        deleted_by_user_id NVARCHAR(64) NOT NULL,
+        deleted_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT FK_rqd_deleted_by FOREIGN KEY (deleted_by_user_id) REFERENCES dbo.users(id)
+      );`,
+    ],
+  },
+  {
+    version: 4,
+    name: '004_document_commit_receipts',
+    description: 'ایجاد جدول رسید تراکنشی ثبت اسناد برای تأیید نهایی SQL و جلوگیری از ثبت تکراری و اتصال حواله انبار به سند مبدأ',
+    statements: [
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'source_document_type') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD source_document_type NVARCHAR(32) NULL;`,
+
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'source_document_id') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD source_document_id NVARCHAR(64) NULL;`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_inventory_vouchers_source' AND object_id = OBJECT_ID(N'dbo.inventory_vouchers'))
+      CREATE INDEX IX_inventory_vouchers_source ON dbo.inventory_vouchers(source_document_type, source_document_id);`,
+
+      `IF OBJECT_ID(N'dbo.document_commit_receipts', N'U') IS NULL
+      CREATE TABLE dbo.document_commit_receipts (
+        operation_id NVARCHAR(120) NOT NULL PRIMARY KEY,
+        doc_type NVARCHAR(32) NOT NULL,
+        invoice_id NVARCHAR(64) NULL,
+        invoice_number NVARCHAR(64) NULL,
+        inventory_voucher_id NVARCHAR(64) NULL,
+        inventory_voucher_number NVARCHAR(64) NULL,
+        journal_voucher_id NVARCHAR(64) NULL,
+        journal_voucher_number NVARCHAR(64) NULL,
+        payment_tx_id NVARCHAR(64) NULL,
+        payment_number NVARCHAR(64) NULL,
+        total_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        paid_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        committed_by_user_id NVARCHAR(64) NOT NULL,
+        committed_by_name NVARCHAR(160) NOT NULL,
+        committed_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT CK_dcr_doc_type CHECK (doc_type IN (N'sale_invoice', N'purchase_invoice', N'inventory_voucher', N'journal_voucher')),
+        CONSTRAINT FK_dcr_invoice FOREIGN KEY (invoice_id) REFERENCES dbo.invoices(id),
+        CONSTRAINT FK_dcr_inv_voucher FOREIGN KEY (inventory_voucher_id) REFERENCES dbo.inventory_vouchers(id),
+        CONSTRAINT FK_dcr_journal FOREIGN KEY (journal_voucher_id) REFERENCES dbo.journal_vouchers(id),
+        CONSTRAINT FK_dcr_payment FOREIGN KEY (payment_tx_id) REFERENCES dbo.treasury_transactions(id),
+        CONSTRAINT FK_dcr_user FOREIGN KEY (committed_by_user_id) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_dcr_committed_at' AND object_id = OBJECT_ID(N'dbo.document_commit_receipts'))
+      CREATE INDEX IX_dcr_committed_at ON dbo.document_commit_receipts(committed_at DESC);`,
+    ],
+  },
+  {
+    version: 5,
+    name: '005_unified_error_logs',
+    description: 'ایجاد جدول ثبت یکپارچه خطاها با زمان، کاربر، کلاینت، شناسه سند و جزئیات فنی پاک‌سازی‌شده',
+    statements: [
+      `IF OBJECT_ID(N'dbo.error_logs', N'U') IS NULL
+      CREATE TABLE dbo.error_logs (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        error_code NVARCHAR(40) NOT NULL,
+        display_code NVARCHAR(24) NOT NULL,
+        stage NVARCHAR(120) NOT NULL,
+        cause NVARCHAR(500) NOT NULL,
+        technical_detail NVARCHAR(1000) NULL,
+        source NVARCHAR(24) NOT NULL DEFAULT N'server',
+        user_id NVARCHAR(64) NULL,
+        user_name NVARCHAR(160) NULL,
+        client_id NVARCHAR(100) NULL,
+        document_id NVARCHAR(120) NULL,
+        operation_id NVARCHAR(120) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT CK_error_logs_source CHECK (source IN (N'server', N'client')),
+        CONSTRAINT FK_error_logs_user FOREIGN KEY (user_id) REFERENCES dbo.users(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_error_logs_created' AND object_id = OBJECT_ID(N'dbo.error_logs'))
+      CREATE INDEX IX_error_logs_created ON dbo.error_logs(created_at DESC);`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_error_logs_code' AND object_id = OBJECT_ID(N'dbo.error_logs'))
+      CREATE INDEX IX_error_logs_code ON dbo.error_logs(error_code, created_at DESC);`,
+    ],
+  },
+];
+
+export function computeMigrationChecksum(migration: SqlMigrationDefinition): string {
+  return crypto
+    .createHash('sha256')
+    .update(migration.statements.join('\n---\n'), 'utf8')
+    .digest('hex');
+}
+
+export function getLatestSchemaVersion(): number {
+  return SQL_MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 0);
+}
+
+export async function runSqlMigrations(
+  pool: sql.ConnectionPool,
+  sqlLib: typeof sql
+): Promise<{
+  currentVersion: number;
+  appliedNow: AppliedMigrationRecord[];
+  allApplied: AppliedMigrationRecord[];
+}> {
+  // Ensure migration history table exists first
+  await pool.request().query(`
+    IF OBJECT_ID(N'dbo.schema_migrations', N'U') IS NULL
+    CREATE TABLE dbo.schema_migrations (
+      version INT NOT NULL PRIMARY KEY,
+      name NVARCHAR(160) NOT NULL,
+      checksum CHAR(64) NOT NULL,
+      applied_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+    );
+  `);
+
+  const existingRes = await pool.request().query(`
+    SELECT version, name, checksum, applied_at
+    FROM dbo.schema_migrations
+    ORDER BY version ASC;
+  `);
+
+  const existingMap = new Map<number, AppliedMigrationRecord>();
+  for (const row of existingRes.recordset as Array<{
+    version: number;
+    name: string;
+    checksum: string;
+    applied_at: Date | string;
+  }>) {
+    existingMap.set(Number(row.version), {
+      version: Number(row.version),
+      name: String(row.name),
+      checksum: String(row.checksum).trim(),
+      appliedAt:
+        row.applied_at instanceof Date ? row.applied_at.toISOString() : String(row.applied_at),
+    });
+  }
+
+  const appliedNow: AppliedMigrationRecord[] = [];
+  const ordered = [...SQL_MIGRATIONS].sort((a, b) => a.version - b.version);
+
+  for (const mig of ordered) {
+    const checksum = computeMigrationChecksum(mig);
+    const already = existingMap.get(mig.version);
+    if (already) {
+      if (already.checksum !== checksum) {
+        throw new Error(
+          `تغییر غیرمجاز در migration شماره ${mig.version} (${mig.name}) شناسایی شد؛ برای حفظ سلامت دیتابیس اجرا متوقف شد.`
+        );
+      }
+      continue;
+    }
+
+    const tx = new sqlLib.Transaction(pool);
+    await tx.begin();
+    try {
+      for (const stmt of mig.statements) {
+        await new sqlLib.Request(tx).query(stmt);
+      }
+      const recReq = new sqlLib.Request(tx);
+      recReq.input('version', sqlLib.Int, mig.version);
+      recReq.input('name', sqlLib.NVarChar(160), mig.name);
+      recReq.input('checksum', sqlLib.Char(64), checksum);
+      await recReq.query(`
+        INSERT INTO dbo.schema_migrations (version, name, checksum)
+        VALUES (@version, @name, @checksum);
+      `);
+      await tx.commit();
+
+      const appliedRec: AppliedMigrationRecord = {
+        version: mig.version,
+        name: mig.name,
+        checksum,
+        appliedAt: new Date().toISOString(),
+      };
+      appliedNow.push(appliedRec);
+      existingMap.set(mig.version, appliedRec);
+    } catch (err) {
+      await tx.rollback().catch(() => {
+        // ignore rollback error after original failure
+      });
+      throw err;
+    }
+  }
+
+  const allApplied = Array.from(existingMap.values()).sort((a, b) => a.version - b.version);
+  const currentVersion = allApplied.length > 0 ? allApplied[allApplied.length - 1].version : 0;
+
+  // Seed default branch, warehouse, admin group, and monotonic document counters idempotently
+  await seedCoreDefaultsIfEmpty(pool, sqlLib);
+
+  return { currentVersion, appliedNow, allApplied };
+}
+
+async function seedCoreDefaultsIfEmpty(pool: sql.ConnectionPool, sqlLib: typeof sql): Promise<void> {
+  await pool.request().query(`
+    IF NOT EXISTS (SELECT 1 FROM dbo.branches WHERE id = N'br-main')
+      INSERT INTO dbo.branches (id, code, name, is_default, is_active)
+      VALUES (N'br-main', N'BR-01', N'شعبه مرکزی', 1, 1);
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.warehouses WHERE id = N'wh-main')
+      INSERT INTO dbo.warehouses (id, branch_id, code, name, warehouse_type, is_default, is_active)
+      VALUES (N'wh-main', N'br-main', N'WH-01', N'انبار مرکزی', N'main', 1, 1);
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.user_groups WHERE id = N'grp-admin')
+      INSERT INTO dbo.user_groups (id, name, description, is_system, is_active)
+      VALUES (N'grp-admin', N'مدیر سیستم', N'دسترسی کامل به تمام بخش‌های میزان', 1, 1);
+
+    IF NOT EXISTS (SELECT 1 FROM dbo.user_groups WHERE id = N'grp-cashier')
+      INSERT INTO dbo.user_groups (id, name, description, is_system, is_active)
+      VALUES (N'grp-cashier', N'صندوق‌دار', N'دسترسی محدود به فروش و دریافت', 1, 1);
+  `);
+
+  const defaults: Array<[string, string, number]> = [
+    ['sale_invoice', 'ف', 2001],
+    ['purchase_invoice', 'خ', 1001],
+    ['inventory_voucher_in', 'ر', 1001],
+    ['inventory_voucher_out', 'ح', 1001],
+    ['warehouse_transfer', 'ح', 1001],
+  ];
+  for (const [key, prefix, start] of defaults) {
+    const req = pool.request();
+    req.input('key', sqlLib.NVarChar(64), key);
+    req.input('prefix', sqlLib.NVarChar(16), prefix);
+    req.input('start', sqlLib.BigInt, start);
+    await req.query(`
+      IF NOT EXISTS (SELECT 1 FROM dbo.document_counters WHERE counter_key = @key)
+        INSERT INTO dbo.document_counters (counter_key, prefix, next_value)
+        VALUES (@key, @prefix, @start);
+    `);
+  }
+
+  const cashierPerms = [
+    'dashboard_view',
+    'sales_view',
+    'sales_create',
+    'inventory_view',
+    'treasury_view',
+    'treasury_receipt',
+    'contacts_view',
+  ];
+  for (const perm of cashierPerms) {
+    const req = pool.request();
+    req.input('groupId', sqlLib.NVarChar(64), 'grp-cashier');
+    req.input('perm', sqlLib.NVarChar(80), perm);
+    await req.query(`
+      IF NOT EXISTS (
+        SELECT 1 FROM dbo.user_group_permissions
+        WHERE group_id = @groupId AND permission_key = @perm
+      )
+        INSERT INTO dbo.user_group_permissions (group_id, permission_key, is_allowed)
+        VALUES (@groupId, @perm, 1);
+    `);
+  }
+}

@@ -1,4 +1,5 @@
 import type { NetworkAuditLogItem } from '../types/store';
+import { getAuthHeaders, getMemoryAuthToken } from './sqlApiClient';
 
 export type ClientStationStatus = 'active' | 'locked' | 'readonly' | 'blocked' | 'disconnected';
 
@@ -145,7 +146,7 @@ export async function flushBufferedNetworkEvents(): Promise<number> {
     const resp = await fetch('/api/network/events/batch', {
       method: 'POST',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAuthHeaders(),
       body: JSON.stringify({
         clientId: getOrCreateClientId(),
         events: buffered,
@@ -189,12 +190,22 @@ export interface HeartbeatPayload {
   lastSyncAt?: string;
 }
 
+export interface DataChangedNotification {
+  entityType: string;
+  entityId?: string;
+  action: 'create' | 'update' | 'delete' | 'approved' | 'sync';
+  officialNumber?: string;
+  actorName?: string;
+  timestamp: string;
+}
+
 export interface NetworkControlCallbacks {
   getHeartbeat: () => HeartbeatPayload;
   onStatusChange: (next: Partial<NetworkControlClientState>) => void;
   onCommand: (cmd: AdminCommandEvent) => void;
   onReconnect: () => void;
   onNetworkEvent?: (ev: NetworkAuditLogItem) => void;
+  onDataChanged?: (event: DataChangedNotification) => void;
 }
 
 export class NetworkControlClient {
@@ -287,7 +298,10 @@ export class NetworkControlClient {
     }
 
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws/control`;
+    const token = getMemoryAuthToken();
+    const wsUrl = token
+      ? `${proto}//${window.location.host}/ws/control?token=${encodeURIComponent(token)}`
+      : `${proto}//${window.location.host}/ws/control`;
 
     try {
       const ws = new WebSocket(wsUrl);
@@ -360,6 +374,17 @@ export class NetworkControlClient {
         }
         if (type === 'control:event' && msg.event) {
           this.callbacks.onNetworkEvent?.(msg.event as NetworkAuditLogItem);
+          return;
+        }
+        if (type === 'data:changed') {
+          this.callbacks.onDataChanged?.({
+            entityType: String(msg.entityType || 'document'),
+            entityId: typeof msg.entityId === 'string' ? msg.entityId : undefined,
+            action: (msg.action as DataChangedNotification['action']) || 'sync',
+            officialNumber: typeof msg.officialNumber === 'string' ? msg.officialNumber : undefined,
+            actorName: typeof msg.actorName === 'string' ? msg.actorName : undefined,
+            timestamp: typeof msg.timestamp === 'string' ? msg.timestamp : new Date().toISOString(),
+          });
         }
       };
 
@@ -441,7 +466,7 @@ export class NetworkControlClient {
       fetch('/api/network/heartbeat', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
+        headers: getAuthHeaders(),
         body: JSON.stringify({
           clientId: getOrCreateClientId(),
           stationName: getClientStationName(),
@@ -485,7 +510,10 @@ export async function fetchNetworkSnapshot(): Promise<{
   summary: NetworkControlSummary;
   events: NetworkAuditLogItem[];
 }> {
-  const resp = await fetch('/api/network/stations?limit=250', { credentials: 'include' });
+  const resp = await fetch('/api/network/stations?limit=250', {
+    credentials: 'include',
+    headers: getAuthHeaders(),
+  });
   if (!resp.ok) {
     throw new Error('خطا در دریافت وضعیت شبکه کلاینت‌ها');
   }
@@ -507,7 +535,7 @@ export async function sendAdminStationCommand(input: {
   const resp = await fetch('/api/network/command', {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: getAuthHeaders(),
     body: JSON.stringify(input),
   });
   return (await resp.json()) as {
@@ -522,6 +550,7 @@ export async function deleteOfflineStation(clientId: string): Promise<{ ok: bool
   const resp = await fetch(`/api/network/stations/${encodeURIComponent(clientId)}`, {
     method: 'DELETE',
     credentials: 'include',
+    headers: getAuthHeaders(),
   });
   return (await resp.json()) as { ok: boolean; error?: string };
 }

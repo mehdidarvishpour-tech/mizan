@@ -89,8 +89,19 @@ import { OfflineSalesView } from './components/OfflineSalesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
 import { ReportsView } from './components/ReportsView';
 import { LoginView } from './components/LoginView';
+import { getAuthHeaders, logoutServerApi } from './utils/sqlApiClient';
 import { BackupModal } from './components/BackupModal';
 import { ServerSyncModal } from './components/ServerSyncModal';
+import { OfflineQueueView } from './components/OfflineQueueView';
+import { ServerNetworkPanel } from './components/ServerNetworkPanel';
+import { ErrorLogsPanel } from './components/ErrorLogsPanel';
+import { DocumentFlowControlView } from './components/DocumentFlowControlView';
+import {
+  IndexedDbQueueBackend,
+  OfflineSyncCoordinator,
+  type SyncHealthStatus,
+  createBrowserOfflineTransport,
+} from './utils/offlineQueueDb';
 import { AppUpdateBannerAndModal } from './components/AppUpdateManager';
 import { CashierControlView } from './components/CashierControlView';
 import { SystemControlRoomView } from './components/SystemControlRoomView';
@@ -105,6 +116,7 @@ import {
   NetworkControlClient,
   bufferOfflineNetworkEvent,
   getClientStationName,
+  getOrCreateClientId,
 } from './utils/networkControlClient';
 import {
   type OpenWorkspaceTab,
@@ -215,6 +227,7 @@ const MASTER_DATA_IDS = new Set<ViewTab>(MASTER_DATA_ITEMS.map((i) => i.id));
 const FINANCE_IDS = new Set<ViewTab>([
   'treasury',
   'journal_vouchers',
+  'document_flow',
   'cashier_control',
   'checks',
 ]);
@@ -226,6 +239,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   purchases: 'خرید کالا و فاکتور تأمین‌کنندگان',
   treasury: 'خزانه‌داری، دریافت و پرداخت',
   journal_vouchers: 'دفتر اسناد حسابداری (صدور خودکار)',
+  document_flow: 'کنترل روند اسناد و مغایرت‌یابی',
   cashier_control: 'کنترل عملکرد صندوقدار و تحویل صندوق',
   reports: 'گزارشات جامع و گزارش‌ساز',
   master_overview: 'نمای جامع اطلاعات اولیه (کالا، کدینگ، اشخاص و چک‌ها)',
@@ -252,6 +266,7 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   purchases: { label: 'فاکتور خرید', icon: ShoppingCart },
   treasury: { label: 'دریافت و پرداخت', icon: ArrowLeftRight },
   journal_vouchers: { label: 'اسناد حسابداری', icon: BookOpen },
+  document_flow: { label: 'کنترل روند اسناد', icon: FileCheck2 },
   cashier_control: { label: 'تحویل صندوق', icon: UserCheck },
   reports: { label: 'گزارشات', icon: BarChart3 },
   master_overview: { label: 'اطلاعات اولیه', icon: Layers },
@@ -331,6 +346,7 @@ const StoreWorkspace: React.FC = () => {
     notify,
     flushCloudOutboxNow,
     flushSqlOutboxNow,
+    tabLock,
   } = useStore();
   const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
     loadActiveSession()
@@ -338,6 +354,39 @@ const StoreWorkspace: React.FC = () => {
   const [previewUserId, setPreviewUserId] = useState<string | null>(null);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [serverSyncModalOpen, setServerSyncModalOpen] = useState(false);
+  const [offlineModalOpen, setOfflineModalOpen] = useState(false);
+  const [offlineModalTab, setOfflineModalTab] = useState<'queue' | 'network' | 'errors'>('queue');
+  const [offlineHealth, setOfflineHealth] = useState<SyncHealthStatus>({
+    serverUp: true,
+    dbConnected: true,
+    connectivity: 'online',
+    checkedAt: '',
+  });
+  const [offlineQueueCounts, setOfflineQueueCounts] = useState({
+    pending: 0,
+    rejected: 0,
+    sent: 0,
+  });
+  const [logoutWarning, setLogoutWarning] = useState<{
+    open: boolean;
+    pendingCount: number;
+    rejectedCount: number;
+  }>({ open: false, pendingCount: 0, rejectedCount: 0 });
+  const prevOnlineRef = useRef<boolean>(false);
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
+
+  const offlineCoordinator = useMemo(() => {
+    const clientId = getOrCreateClientId();
+    return new OfflineSyncCoordinator({
+      backend: new IndexedDbQueueBackend(),
+      transport: createBrowserOfflineTransport(clientId, () => getAuthHeaders()),
+      clientId,
+      onSynced: (note) => {
+        notifyRef.current(note.message, 'success');
+      },
+    });
+  }, []);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('sales');
   const [settingsJumpKey, setSettingsJumpKey] = useState(0);
   const [layoutOverride, setLayoutOverride] = useState<'desktop' | 'mobile' | null>(null);
@@ -828,16 +877,40 @@ const StoreWorkspace: React.FC = () => {
   };
 
   const handleLogout = useCallback(async () => {
+    setLogoutWarning({ open: false, pendingCount: 0, rejectedCount: 0 });
     clearActiveSession();
     setAuthSession(null);
     setPreviewUserId(null);
     setAdminAlertModal(null);
+    try {
+      await logoutServerApi();
+    } catch {
+      // Ignore if SQL session not active
+    }
     try {
       await signOutGoogle();
     } catch {
       // Ignore if not signed into Google
     }
   }, []);
+
+  const requestLogout = useCallback(async () => {
+    try {
+      const counts = await offlineCoordinator.getCounts();
+      const pendingTotal = counts.pending + counts.syncing;
+      if (pendingTotal > 0 || counts.rejected > 0) {
+        setLogoutWarning({
+          open: true,
+          pendingCount: pendingTotal,
+          rejectedCount: counts.rejected,
+        });
+        return;
+      }
+    } catch {
+      // Proceed to logout if queue DB unavailable
+    }
+    await handleLogout();
+  }, [offlineCoordinator, handleLogout]);
 
   const networkBridgeRef = useRef({
     userId: signedInUser?.id ?? '',
@@ -980,16 +1053,78 @@ const StoreWorkspace: React.FC = () => {
       },
       onReconnect: () => {
         void flushAllQueues('ارسال خودکار صف آفلاین پس از اتصال مجدد');
+        void offlineCoordinator.flushPending().then(async () => {
+          const c = await offlineCoordinator.getCounts();
+          setOfflineQueueCounts({ pending: c.pending + c.syncing, rejected: c.rejected, sent: c.sent });
+        });
+      },
+      onDataChanged: (event) => {
+        const b = networkBridgeRef.current;
+        void offlineCoordinator.refreshCatalogCache().catch(() => undefined);
+        if (event.entityType === 'invoice') {
+          b.notify(
+            event.officialNumber
+              ? `به‌روزرسانی زنده: فاکتور ${event.officialNumber} توسط کاربر دیگر ثبت شد.`
+              : 'به‌روزرسانی زنده: اطلاعات از سرور همگام شد.',
+            'info'
+          );
+        }
       },
     });
 
     networkClientRef.current = client;
     client.start();
+
+    // Register client workstation on server & start periodic server+SQL health polling
+    const clientId = getOrCreateClientId();
+    const registerClient = () => {
+      void fetch('/api/clients/register', {
+        method: 'POST',
+        credentials: 'include',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          clientId,
+          stationName: getClientStationName(),
+          deviceMode: (layoutOverride ?? signedInUser?.deviceMode ?? 'desktop') as 'desktop' | 'mobile',
+        }),
+      }).catch(() => undefined);
+    };
+
+    const runHealthCheck = async () => {
+      const health = await offlineCoordinator.checkHealth();
+      setOfflineHealth(health);
+      const isOnlineNow = health.serverUp && health.dbConnected;
+      if (isOnlineNow && !prevOnlineRef.current) {
+        registerClient();
+        const res = await offlineCoordinator.flushPending();
+        if (res.sent.length > 0 || res.rejected.length > 0) {
+          void offlineCoordinator.refreshCatalogCache().catch(() => undefined);
+        } else {
+          void offlineCoordinator.refreshCatalogCache().catch(() => undefined);
+        }
+      }
+      prevOnlineRef.current = isOnlineNow;
+      const counts = await offlineCoordinator.getCounts().catch(() => null);
+      if (counts) {
+        setOfflineQueueCounts({
+          pending: counts.pending + counts.syncing,
+          rejected: counts.rejected,
+          sent: counts.sent,
+        });
+      }
+    };
+
+    void runHealthCheck();
+    const healthTimer = window.setInterval(() => {
+      void runHealthCheck();
+    }, 12_000);
+
     return () => {
+      window.clearInterval(healthTimer);
       client.stop();
       networkClientRef.current = null;
     };
-  }, [signedInUser?.id]);
+  }, [signedInUser?.id, offlineCoordinator]);
 
   const isMasterChildActive = MASTER_DATA_IDS.has(activeTab);
   const isFinanceChildActive = FINANCE_IDS.has(activeTab);
@@ -1012,10 +1147,11 @@ const StoreWorkspace: React.FC = () => {
     .filter((item): item is NavItem => Boolean(item) && canAccessTab(item!.id, effectivePermissions));
   const canSeeTreasury = canAccessTab('treasury', effectivePermissions);
   const canSeeJournal = canAccessTab('journal_vouchers', effectivePermissions);
+  const canSeeDocumentFlow = canAccessTab('document_flow', effectivePermissions);
   const canSeeCashierControl = canAccessTab('cashier_control', effectivePermissions);
   const canSeeChecks = canAccessTab('checks', effectivePermissions);
   const showFinanceGroup =
-    canSeeTreasury || canSeeJournal || canSeeCashierControl || canSeeChecks;
+    canSeeTreasury || canSeeJournal || canSeeDocumentFlow || canSeeCashierControl || canSeeChecks;
   const visibleReportItems = REPORT_SUB_ITEMS.filter((sub) =>
     allowedReportCategories.includes(sub.id)
   );
@@ -1350,6 +1486,28 @@ const StoreWorkspace: React.FC = () => {
                       </button>
                     )}
 
+                    {canSeeDocumentFlow && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigateToTab('document_flow');
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          activeTab === 'document_flow'
+                            ? 'bg-teal-50 text-teal-800 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <FileCheck2
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTab === 'document_flow' ? 'text-teal-700' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate">کنترل روند اسناد</span>
+                      </button>
+                    )}
+
                     {canSeeCashierControl && (
                       <button
                         type="button"
@@ -1623,7 +1781,7 @@ const StoreWorkspace: React.FC = () => {
         <PWAInstallButton variant="sidebar" />
         <button
           type="button"
-          onClick={handleLogout}
+          onClick={() => void requestLogout()}
           className="w-full flex items-center justify-center gap-2 py-2 px-3 text-xs font-semibold text-slate-600 hover:text-red-700 bg-slate-50 hover:bg-red-50 border border-slate-200 hover:border-red-200 rounded-lg transition-colors"
         >
           <LogOut className="w-3.5 h-3.5" />
@@ -1829,6 +1987,41 @@ const StoreWorkspace: React.FC = () => {
                 </span>
               )}
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOfflineModalTab('queue');
+                setOfflineModalOpen(true);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                offlineHealth.connectivity === 'syncing'
+                  ? 'bg-sky-50 text-sky-800 border-sky-200'
+                  : offlineHealth.connectivity === 'offline'
+                    ? 'bg-amber-50 text-amber-900 border-amber-200'
+                    : offlineQueueCounts.rejected > 0
+                      ? 'bg-rose-50 text-rose-800 border-rose-200'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+              }`}
+              title="صف آفلاین کلاینت و تنظیمات شبکه سرور"
+            >
+              {offlineHealth.connectivity === 'syncing' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              ) : offlineHealth.connectivity === 'offline' ? (
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Wifi className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+              )}
+              <span className="hidden lg:inline tabular-nums">
+                {offlineHealth.connectivity === 'syncing'
+                  ? 'در حال ارسال'
+                  : offlineHealth.connectivity === 'offline'
+                    ? 'آفلاین'
+                    : 'آنلاین'}
+                {offlineQueueCounts.pending + offlineQueueCounts.rejected > 0
+                  ? ` (${toPersianDigits(offlineQueueCounts.pending + offlineQueueCounts.rejected)})`
+                  : ''}
+              </span>
+            </button>
 
             {actionLabel && canRunPrimaryAction && (
               <button
@@ -1846,7 +2039,16 @@ const StoreWorkspace: React.FC = () => {
         <OfflineIndicator
           pendingCount={pendingOfflineCount}
           serverPendingCount={sqlSync.connected ? sqlSync.pendingCount : cloudSync.pendingCount}
+          connectivity={offlineHealth.connectivity}
+          serverUp={offlineHealth.serverUp}
+          dbConnected={offlineHealth.dbConnected}
+          queuePendingCount={offlineQueueCounts.pending}
+          queueRejectedCount={offlineQueueCounts.rejected}
           onOpenOfflineView={() => navigateToTab('offline_pos')}
+          onOpenOfflineQueue={() => {
+            setOfflineModalTab('queue');
+            setOfflineModalOpen(true);
+          }}
           onOpenServerSync={() => {
             if (sqlSync.connected && canAccessTab('settings', effectivePermissions)) {
               setSettingsInitialTab('sql_database');
@@ -1859,6 +2061,24 @@ const StoreWorkspace: React.FC = () => {
         />
 
         <AppUpdateBannerAndModal />
+
+        {!tabLock.isEditor && (
+          <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 no-print">
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+              <span className="font-semibold">
+                این برنامه هم‌زمان در یک تب دیگر باز است — این تب فقط‌خواندنی است تا اطلاعات تداخل نکنند.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={tabLock.takeOver}
+              className="px-3 py-1 bg-white border border-amber-300 rounded-md font-bold text-amber-900 hover:bg-amber-100 whitespace-nowrap shrink-0"
+            >
+              انتقال اجازه ویرایش به این تب
+            </button>
+          </div>
+        )}
 
         {networkState.stationStatus === 'readonly' && (
           <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex items-center justify-between gap-3 text-xs text-amber-900 no-print">
@@ -1916,6 +2136,7 @@ const StoreWorkspace: React.FC = () => {
                     externalOpenCreate={triggerSaleCreate}
                     onExternalCreateHandled={() => setTriggerSaleCreate(false)}
                     onQuickTransaction={handleQuickTransaction}
+                    offlineCoordinator={offlineCoordinator}
                   />
                 );
                 break;
@@ -1933,6 +2154,7 @@ const StoreWorkspace: React.FC = () => {
                       setRestockProductId(null);
                     }}
                     onQuickTransaction={handleQuickTransaction}
+                    offlineCoordinator={offlineCoordinator}
                   />
                 );
                 break;
@@ -1954,7 +2176,15 @@ const StoreWorkspace: React.FC = () => {
                 );
                 break;
               case 'journal_vouchers':
-                content = <JournalVouchersView />;
+                content = <JournalVouchersView offlineCoordinator={offlineCoordinator} />;
+                break;
+              case 'document_flow':
+                content = (
+                  <DocumentFlowControlView
+                    isAdmin={effectiveIsAdmin}
+                    currentUserName={effectiveUser.fullName}
+                  />
+                );
                 break;
               case 'cashier_control':
                 content = (
@@ -2352,10 +2582,154 @@ const StoreWorkspace: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={handleLogout}
+                onClick={() => void requestLogout()}
                 className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
               >
                 خروج از حساب
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Offline Queue & Server Network/Client Approval Modal */}
+      {offlineModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setOfflineModalOpen(false);
+          }}
+        >
+          <div className="bg-white border border-slate-200 rounded-2xl shadow-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOfflineModalTab('queue')}
+                  className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors ${
+                    offlineModalTab === 'queue'
+                      ? 'bg-teal-800 text-white'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  صف آفلاین ({toPersianDigits(offlineQueueCounts.pending + offlineQueueCounts.rejected)})
+                </button>
+                {isAdminUser(effectiveUser, effectivePermissions) && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setOfflineModalTab('network')}
+                      className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors ${
+                        offlineModalTab === 'network'
+                          ? 'bg-teal-800 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      حالت شبکه و تأیید کلاینت‌ها
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOfflineModalTab('errors')}
+                      className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-colors ${
+                        offlineModalTab === 'errors'
+                          ? 'bg-rose-700 text-white'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      }`}
+                    >
+                      گزارش خطاها
+                    </button>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setOfflineModalOpen(false)}
+                className="p-1.5 text-slate-400 hover:text-slate-800 rounded-lg"
+                aria-label="بستن"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto flex-1 bg-slate-50/60">
+              {offlineModalTab === 'queue' ? (
+                <OfflineQueueView
+                  coordinator={offlineCoordinator}
+                  isAdmin={isAdminUser(effectiveUser, effectivePermissions)}
+                  onQueueCountsChange={setOfflineQueueCounts}
+                  onNotify={(message, type) => notify(message, type)}
+                />
+              ) : offlineModalTab === 'errors' ? (
+                <ErrorLogsPanel />
+              ) : (
+                <ServerNetworkPanel />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Logout Warning Modal when Offline Queue has unsent/rejected items */}
+      {logoutWarning.open && (
+        <div
+          className="fixed inset-0 z-[70] bg-slate-900/60 backdrop-blur-[1px] flex items-center justify-center p-4"
+          role="alertdialog"
+          aria-modal="true"
+        >
+          <div className="bg-white border border-amber-200 rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-50 text-amber-700 flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="text-sm font-extrabold text-slate-900">
+                  هشدار خروج با صف آفلاین ارسال‌نشده
+                </h2>
+                <p className="text-xs text-slate-600 leading-6">
+                  در حال حاضر{' '}
+                  <strong className="tabular-nums">
+                    {toPersianDigits(logoutWarning.pendingCount)} مورد در انتظار ارسال
+                  </strong>
+                  {logoutWarning.rejectedCount > 0 && (
+                    <>
+                      {' '}و{' '}
+                      <strong className="tabular-nums text-rose-700">
+                        {toPersianDigits(logoutWarning.rejectedCount)} مورد ردشده
+                      </strong>
+                    </>
+                  )}{' '}
+                  در صف آفلاین این دستگاه وجود دارد. این موارد پس از خروج روی همین دستگاه محفوظ می‌مانند اما تا ورود و ارسال مجدد در دیتابیس سرور ثبت نمی‌شوند.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setLogoutWarning({ open: false, pendingCount: 0, rejectedCount: 0 });
+                  setOfflineModalTab('queue');
+                  setOfflineModalOpen(true);
+                }}
+                className="px-3.5 py-2 text-xs font-bold rounded-lg bg-teal-800 text-white hover:bg-teal-900"
+              >
+                مشاهده صف آفلاین
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setLogoutWarning({ open: false, pendingCount: 0, rejectedCount: 0 })
+                }
+                className="px-3.5 py-2 text-xs font-semibold rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="px-3.5 py-2 text-xs font-semibold rounded-lg bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100"
+              >
+                خروج با حفظ صف در دستگاه
               </button>
             </div>
           </div>

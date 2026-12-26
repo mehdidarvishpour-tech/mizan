@@ -1,7 +1,9 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
+  Loader2,
   Share,
   Smartphone,
   WifiOff,
@@ -162,49 +164,119 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 interface OfflineIndicatorProps {
   pendingCount: number;
   serverPendingCount?: number;
+  connectivity?: 'online' | 'offline' | 'syncing';
+  serverUp?: boolean;
+  dbConnected?: boolean;
+  queuePendingCount?: number;
+  queueRejectedCount?: number;
   onOpenOfflineView: () => void;
   onOpenServerSync?: () => void;
+  onOpenOfflineQueue?: () => void;
 }
 
 export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
   pendingCount,
   serverPendingCount = 0,
+  connectivity,
+  serverUp = true,
+  dbConnected = true,
+  queuePendingCount = 0,
+  queueRejectedCount = 0,
   onOpenOfflineView,
   onOpenServerSync,
+  onOpenOfflineQueue,
 }) => {
-  const isOnline = useOnlineStatus();
+  const browserOnline = useOnlineStatus();
+  const effectiveState: 'online' | 'offline' | 'syncing' =
+    connectivity ?? (browserOnline ? 'online' : 'offline');
 
-  if (isOnline && serverPendingCount <= 0) return null;
+  const isHealthyOnline =
+    effectiveState === 'online' &&
+    browserOnline &&
+    serverPendingCount <= 0 &&
+    queuePendingCount <= 0 &&
+    queueRejectedCount <= 0;
+
+  if (isHealthyOnline) return null;
+
+  const isSqlOnlyDown = browserOnline && serverUp && !dbConnected;
+  const isSyncing = effectiveState === 'syncing';
 
   return (
     <div
       role="status"
       aria-live="polite"
-      className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 no-print"
+      className={`border-b px-4 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs no-print ${
+        queueRejectedCount > 0 && !isSyncing
+          ? 'bg-rose-50 border-rose-200 text-rose-900'
+          : isSyncing
+            ? 'bg-sky-50 border-sky-200 text-sky-900'
+            : 'bg-amber-50 border-amber-200 text-amber-900'
+      }`}
     >
       <div className="flex flex-wrap items-center gap-2 min-w-0">
-        <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
-        {!isOnline ? (
+        {isSyncing ? (
+          <Loader2 className="w-4 h-4 text-sky-700 animate-spin shrink-0" />
+        ) : queueRejectedCount > 0 && effectiveState === 'online' ? (
+          <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
+        ) : (
+          <WifiOff className="w-4 h-4 text-amber-700 shrink-0" />
+        )}
+
+        {isSyncing ? (
           <span className="font-semibold">
-            حالت آفلاین فعال است — عملیات متوقف نمی‌شود و تغییرات پس از اتصال شبکه خودکار در سرور ثبت می‌شوند.
+            در حال ارسال عملیات صف آفلاین به سرور...
+          </span>
+        ) : isSqlOnlyDown ? (
+          <span className="font-semibold">
+            آفلاین — سرور در دسترس است اما ارتباط با SQL Server قطع است. عملیات در صف ماندگار ذخیره می‌شوند.
+          </span>
+        ) : effectiveState === 'offline' || !browserOnline ? (
+          <span className="font-semibold">
+            آفلاین — ارتباط با سرور برقرار نیست؛ ثبت و ویرایش در صف محلی ذخیره می‌شود.
+          </span>
+        ) : queueRejectedCount > 0 ? (
+          <span className="font-semibold">
+            موارد ردشده در صف آفلاین نیازمند بررسی و اصلاح هستند.
           </span>
         ) : (
           <span className="font-semibold">
             تغییرات آفلاین در صف انتظار انتقال به دیتابیس سرور قرار دارند.
           </span>
         )}
+
+        {queuePendingCount > 0 && (
+          <span className="font-bold tabular-nums">
+            ({toPersianDigits(queuePendingCount)} در انتظار ارسال)
+          </span>
+        )}
+        {queueRejectedCount > 0 && (
+          <span className="font-bold tabular-nums text-rose-800">
+            ({toPersianDigits(queueRejectedCount)} ردشده)
+          </span>
+        )}
         {pendingCount > 0 && (
-          <span className="font-bold tabular-nums text-amber-800">
+          <span className="font-bold tabular-nums">
             ({toPersianDigits(pendingCount)} فاکتور موبایل)
           </span>
         )}
         {serverPendingCount > 0 && (
-          <span className="font-bold tabular-nums text-amber-800">
-            ({toPersianDigits(serverPendingCount)} تغییر در صف سرور)
+          <span className="font-bold tabular-nums">
+            ({toPersianDigits(serverPendingCount)} در صف سرور)
           </span>
         )}
       </div>
+
       <div className="flex items-center gap-2 shrink-0">
+        {onOpenOfflineQueue && (
+          <button
+            type="button"
+            onClick={onOpenOfflineQueue}
+            className="px-2.5 py-1 rounded-md bg-slate-900 hover:bg-teal-900 text-white font-semibold transition-colors whitespace-nowrap"
+          >
+            مدیریت صف آفلاین
+          </button>
+        )}
         {onOpenServerSync && (
           <button
             type="button"
@@ -214,13 +286,13 @@ export const OfflineIndicator: React.FC<OfflineIndicatorProps> = ({
             وضعیت صف سرور
           </button>
         )}
-        {!isOnline && (
+        {(!browserOnline || effectiveState === 'offline') && (
           <button
             type="button"
             onClick={onOpenOfflineView}
             className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white font-semibold transition-colors whitespace-nowrap"
           >
-            مدیریت صف آفلاین
+            فروش آفلاین موبایل
           </button>
         )}
       </div>

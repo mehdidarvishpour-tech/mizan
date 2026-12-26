@@ -196,6 +196,8 @@ export interface InvoiceChangeLogEntry {
   action: 'created' | 'updated' | 'deleted';
   changedAt: string;
   changedBy: string;
+  clientId?: string;
+  stationName?: string;
   summary: string;
   diffs: InvoiceFieldDiff[];
 }
@@ -261,6 +263,8 @@ export interface StockMovement {
   quantityDelta: number; // + for in, - for out
   unitPrice: number;
   referenceNumber?: string;
+  sourceDocumentId?: string;
+  sourceDocumentType?: 'invoice' | 'inventory_voucher' | 'warehouse_transfer';
   journalVoucherId?: string;
   journalVoucherNumber?: string;
   serialNumbers?: string[];
@@ -850,6 +854,14 @@ export interface CashierShift {
   approvedAt?: string;
 }
 
+export interface DocumentCounters {
+  sale_invoice?: number;
+  purchase_invoice?: number;
+  inventory_voucher_in?: number;
+  inventory_voucher_out?: number;
+  warehouse_transfer?: number;
+}
+
 export interface StoreState {
   settings: StoreSettings;
   accounts: AccountNode[];
@@ -874,6 +886,7 @@ export interface StoreState {
   invoiceAuditLogs?: InvoiceChangeLogEntry[];
   networkEvents?: NetworkAuditLogItem[];
   wordpressOrders?: WordPressOrderRecord[];
+  documentCounters?: DocumentCounters;
 }
 
 // ==================== Inventory Valuation, Vouchers & Stocktaking ====================
@@ -1209,6 +1222,7 @@ export type ViewTab =
   | 'industry_modules'
   | 'treasury'
   | 'journal_vouchers'
+  | 'document_flow'
   | 'voucher_coding'
   | 'cashier_control'
   | 'reports'

@@ -43,6 +43,13 @@ import { JalaliDatePicker } from './JalaliDatePicker';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 import { Modal } from './Modal';
+import { DocumentCommitModal } from './DocumentCommitModal';
+import {
+  type DocumentCommitPayload,
+  createBrowserDocumentCommitTransport,
+  createOperationIdForDocument,
+} from '../utils/documentCommitClient';
+import type { OfflineSyncCoordinator } from '../utils/offlineQueueDb';
 
 const SOURCE_LABELS: Record<JournalVoucherSource, string> = {
   sale_invoice: 'فاکتور فروش',
@@ -84,7 +91,9 @@ const parseVoucherNumeric = (voucherNumber: string): number => {
   return m ? Number(m[1]) : 0;
 };
 
-export const JournalVouchersView: React.FC = () => {
+export const JournalVouchersView: React.FC<{
+  offlineCoordinator?: OfflineSyncCoordinator;
+}> = ({ offlineCoordinator }) => {
   const {
     state,
     addManualJournalVoucher,
@@ -100,6 +109,24 @@ export const JournalVouchersView: React.FC = () => {
   } = useStore();
 
   const [viewTab, setViewTab] = useState<ViewTab>('active');
+  const [commitModalOpen, setCommitModalOpen] = useState(false);
+  const [commitPayload, setCommitPayload] = useState<DocumentCommitPayload | null>(null);
+  const pendingVoucherRef = React.useRef<{
+    date: string;
+    description: string;
+    contactId?: string;
+    lines: Array<{
+      accountCode: string;
+      accountName: string;
+      description: string;
+      debit: number;
+      credit: number;
+    }>;
+  } | null>(null);
+  const commitTransport = useMemo(
+    () => createBrowserDocumentCommitTransport(offlineCoordinator),
+    [offlineCoordinator]
+  );
   const [search, setSearch] = useState('');
   const [sourceFilter, setSourceFilter] = useState<'all' | JournalVoucherSource>('all');
   const [dateFrom, setDateFrom] = useState('');
@@ -443,15 +470,27 @@ export const JournalVouchersView: React.FC = () => {
         credit: Number(l.credit) || 0,
       })),
     };
-    const res = editingVoucher
-      ? updateJournalVoucher(editingVoucher.id, payload)
-      : addManualJournalVoucher(payload);
-    if (!res.ok) {
-      setEditorError(res.error ?? 'خطا در ثبت تغییرات سند');
+    if (editingVoucher) {
+      const res = updateJournalVoucher(editingVoucher.id, payload);
+      if (!res.ok) {
+        setEditorError(res.error ?? 'خطا در ثبت تغییرات سند');
+        return;
+      }
+      setEditorOpen(false);
+      setEditingVoucher(null);
       return;
     }
-    setEditorOpen(false);
-    setEditingVoucher(null);
+
+    pendingVoucherRef.current = payload;
+    setCommitPayload({
+      operationId: createOperationIdForDocument(),
+      docType: 'journal_voucher',
+      date: payload.date,
+      contactId: payload.contactId,
+      notes: payload.description,
+      journalLines: payload.lines,
+    });
+    setCommitModalOpen(true);
   };
 
   // Coding transfer modal handlers
@@ -1920,6 +1959,31 @@ export const JournalVouchersView: React.FC = () => {
           </div>
         </div>
       </Modal>
+
+      <DocumentCommitModal
+        open={commitModalOpen}
+        title="ثبت سند حسابداری دستی"
+        payload={commitPayload}
+        transport={commitTransport}
+        onCommitted={() => {
+          const pv = pendingVoucherRef.current;
+          pendingVoucherRef.current = null;
+          if (pv) {
+            addManualJournalVoucher(pv);
+            setEditorOpen(false);
+            setEditingVoucher(null);
+          }
+        }}
+        onQueuedOffline={() => {
+          pendingVoucherRef.current = null;
+          setEditorOpen(false);
+          setEditingVoucher(null);
+        }}
+        onClose={() => {
+          setCommitModalOpen(false);
+          setCommitPayload(null);
+        }}
+      />
     </div>
   );
 };

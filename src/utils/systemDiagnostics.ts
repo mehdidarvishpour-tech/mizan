@@ -107,6 +107,8 @@ export interface IntegrityStats {
   belowCostProducts: number;
   duplicateInvoiceNumbers: number;
   duplicateVoucherNumbers: number;
+  duplicateInventoryVoucherNumbers: number;
+  duplicateTransferNumbers: number;
   duplicateAccountCodes: number;
   largeBase64Items: number;
   totalIssues: number;
@@ -584,6 +586,12 @@ function computeIntegrityStats(state: StoreState): IntegrityStats {
   const duplicateVoucherNumbers = findDuplicateCount(
     state.journalVouchers.filter((v) => !v.isHidden).map((v) => v.voucherNumber)
   );
+  const duplicateInventoryVoucherNumbers = findDuplicateCount(
+    (state.inventoryVouchers ?? []).map((v) => v.voucherNumber)
+  );
+  const duplicateTransferNumbers = findDuplicateCount(
+    (state.warehouseTransfers ?? []).map((t) => t.transferNumber)
+  );
   const duplicateAccountCodes = findDuplicateCount(state.accounts.map((a) => a.code));
 
   const largeBase64Items = state.products.filter(
@@ -601,6 +609,8 @@ function computeIntegrityStats(state: StoreState): IntegrityStats {
     belowCostProducts +
     duplicateInvoiceNumbers +
     duplicateVoucherNumbers +
+    duplicateInventoryVoucherNumbers +
+    duplicateTransferNumbers +
     duplicateAccountCodes +
     largeBase64Items;
 
@@ -616,6 +626,8 @@ function computeIntegrityStats(state: StoreState): IntegrityStats {
     belowCostProducts,
     duplicateInvoiceNumbers,
     duplicateVoucherNumbers,
+    duplicateInventoryVoucherNumbers,
+    duplicateTransferNumbers,
     duplicateAccountCodes,
     largeBase64Items,
     totalIssues,
@@ -900,15 +912,22 @@ export function runSystemDiagnostics(state: StoreState): SystemDiagnosticReport 
     });
   }
 
-  if (integrity.duplicateInvoiceNumbers + integrity.duplicateVoucherNumbers + integrity.duplicateAccountCodes > 0) {
+  if (
+    integrity.duplicateInvoiceNumbers +
+      integrity.duplicateVoucherNumbers +
+      integrity.duplicateInventoryVoucherNumbers +
+      integrity.duplicateTransferNumbers +
+      integrity.duplicateAccountCodes >
+    0
+  ) {
     score -= 8;
     issues.push({
       id: 'duplicates',
       severity: 'warning',
       category: 'integrity',
-      title: 'شماره فاکتور، شماره سند یا کد حساب تکراری یافت شد',
-      cause: 'واردسازی گروهی از اکسل یا ثبت هم‌زمان می‌تواند موجب ایجاد شماره‌های تکراری شود.',
-      solution: 'در دفتر اسناد از ابزار «شماره‌گذاری مجدد» استفاده کرده و کدینگ حسابداری را بازبینی کنید.',
+      title: 'شماره تکراری در فاکتورها، حواله‌ها، انتقال انبار، اسناد یا کدینگ شناسایی شد',
+      cause: 'وجود شماره‌های تکراری قبلی گزارش می‌شود تا پیش از تغییر دستی بررسی شوند؛ سیستم این شماره‌ها را خودکار بازنویسی نمی‌کند.',
+      solution: 'موارد تکراری را در بخش مربوطه بررسی کنید؛ اسناد جدید از این پس با شمارنده ماندگار و غیرتکراری صادر می‌شوند.',
       action: { label: 'مدیریت اسناد', kind: 'navigate', targetTab: 'journal_vouchers' },
     });
   }

@@ -1,0 +1,356 @@
+import sql from 'mssql';
+import {
+  type NormalizedSqlServerConfig,
+  type PublicSqlServerConfig,
+  type SqlServerConfigInput,
+  loadDecryptedSqlServerConfig,
+  loadPublicSqlServerConfig,
+  saveSqlServerConfig,
+  validateSqlServerConfigInput,
+} from './sqlConfigStore.ts';
+import {
+  type AppliedMigrationRecord,
+  getLatestSchemaVersion,
+  runSqlMigrations,
+} from './sqlMigrations.ts';
+import { AuthService, MssqlAuthRepository } from './authService.ts';
+import {
+  ClientRegistryService,
+  MssqlClientRegistryRepository,
+} from './clientRegistryService.ts';
+import { MssqlSyncDataStore, SyncQueueProcessor } from './syncQueueProcessor.ts';
+import {
+  DocumentCommitService,
+  MssqlDocumentCommitStore,
+} from './documentCommitService.ts';
+
+export interface SqlConnectionTestResult {
+  ok: boolean;
+  serverVersion?: string;
+  edition?: string;
+  databaseExists?: boolean;
+  canCreateDatabase?: boolean;
+  error?: string;
+  code?: string;
+}
+
+export interface SqlServerStatusDto {
+  configured: boolean;
+  connected: boolean;
+  config: PublicSqlServerConfig | null;
+  schemaVersion: number;
+  latestSchemaVersion: number;
+  migrations: AppliedMigrationRecord[];
+  hasAdmin: boolean;
+  lastError?: string;
+}
+
+let activePool: sql.ConnectionPool | null = null;
+let activeConfig: NormalizedSqlServerConfig | null = null;
+let activeAuthService: AuthService | null = null;
+let activeClientRegistry: ClientRegistryService | null = null;
+let activeSyncProcessor: SyncQueueProcessor | null = null;
+let activeDocumentCommitService: DocumentCommitService | null = null;
+let lastSchemaVersion = 0;
+let lastMigrations: AppliedMigrationRecord[] = [];
+let lastError: string | undefined;
+
+function buildMssqlConfig(cfg: NormalizedSqlServerConfig, databaseOverride?: string): sql.config {
+  return {
+    server: cfg.host,
+    user: cfg.username,
+    password: cfg.password,
+    database: databaseOverride ?? cfg.database,
+    port: cfg.instanceName ? undefined : cfg.port,
+    connectionTimeout: 10_000,
+    requestTimeout: 25_000,
+    pool: {
+      max: 12,
+      min: 1,
+      idleTimeoutMillis: 30_000,
+    },
+    options: {
+      encrypt: cfg.encrypt,
+      trustServerCertificate: cfg.trustServerCertificate,
+      instanceName: cfg.instanceName,
+      enableArithAbort: true,
+    },
+  };
+}
+
+function sanitizeSqlErrorMessage(err: unknown, password?: string): { code: string; message: string } {
+  const anyErr = err as {
+    code?: string;
+    number?: number;
+    originalError?: { code?: string; number?: number; message?: string };
+    message?: string;
+  };
+  const code = String(
+    anyErr?.code || anyErr?.originalError?.code || anyErr?.number || anyErr?.originalError?.number || 'SQL_ERROR'
+  );
+  let msg = String(anyErr?.originalError?.message || anyErr?.message || err || 'خطای ناشناخته SQL Server');
+  if (password && password.length >= 2) {
+    msg = msg.split(password).join('***');
+  }
+  msg = msg.replace(/[\r\n]+/g, ' ').trim().slice(0, 320);
+
+  const lower = `${code} ${msg}`.toLowerCase();
+  if (lower.includes('elogin') || lower.includes('18456') || lower.includes('login failed')) {
+    return {
+      code,
+      message: 'نام کاربری یا رمز عبور SQL Server نادرست است یا دسترسی ورود این کاربر فعال نیست.',
+    };
+  }
+  if (lower.includes('econnrefused')) {
+    return {
+      code,
+      message:
+        'اتصال به SQL Server رد شد. بررسی کنید سرویس SQL Server فعال باشد و پروتکل TCP/IP روی پورت تنظیم‌شده باز باشد.',
+    };
+  }
+  if (lower.includes('einstlookup')) {
+    return {
+      code,
+      message:
+        'Instance نام‌دار پیدا نشد. سرویس SQL Server Browser را فعال کنید یا پورت TCP را مستقیم وارد نمایید.',
+    };
+  }
+  if (lower.includes('etimedout') || lower.includes('esocket') || lower.includes('timeout')) {
+    return {
+      code,
+      message: 'مهلت اتصال به SQL Server به پایان رسید. آدرس سرور و فایروال شبکه را بررسی کنید.',
+    };
+  }
+  if (lower.includes('262') || lower.includes('create database permission')) {
+    return {
+      code,
+      message: 'این کاربر SQL مجوز CREATE DATABASE ندارد. یا دیتابیس را از قبل بسازید و مجوز db_owner بدهید.',
+    };
+  }
+  return { code, message: msg };
+}
+
+export async function testSqlServerConnection(
+  rawInput: Partial<SqlServerConfigInput>
+): Promise<SqlConnectionTestResult> {
+  const validated = validateSqlServerConfigInput(rawInput);
+  if (!validated.ok) {
+    return { ok: false, code: validated.code, error: validated.error };
+  }
+  const cfg = validated.config;
+
+  let testPool: sql.ConnectionPool | null = null;
+  try {
+    // First try connecting directly to target database; fall back to master if it doesn't exist yet
+    try {
+      testPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database)).connect();
+    } catch {
+      testPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master')).connect();
+    }
+
+    const verRes = await testPool.request().query(`
+      SELECT
+        CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(64)) AS product_version,
+        CAST(SERVERPROPERTY('Edition') AS NVARCHAR(128)) AS edition;
+    `);
+    const row = verRes.recordset[0] as { product_version?: string; edition?: string } | undefined;
+
+    const dbReq = testPool.request();
+    dbReq.input('dbName', sql.NVarChar(128), cfg.database);
+    const dbRes = await dbReq.query('SELECT database_id FROM sys.databases WHERE name = @dbName;');
+    const databaseExists = dbRes.recordset.length > 0;
+
+    let canCreateDatabase = false;
+    try {
+      const permRes = await testPool.request().query(`
+        SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE') AS can_create;
+      `);
+      canCreateDatabase = Number(permRes.recordset[0]?.can_create ?? 0) === 1;
+    } catch {
+      canCreateDatabase = false;
+    }
+
+    return {
+      ok: true,
+      serverVersion: row?.product_version || 'SQL Server',
+      edition: row?.edition || '',
+      databaseExists,
+      canCreateDatabase,
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, cfg.password);
+    return { ok: false, code: safe.code, error: safe.message };
+  } finally {
+    await testPool?.close().catch(() => {});
+  }
+}
+
+export async function initializeSqlServerAndMigrate(
+  rawInput: Partial<SqlServerConfigInput>
+): Promise<
+  | {
+      ok: true;
+      status: SqlServerStatusDto;
+      createdDatabase: boolean;
+      appliedMigrations: AppliedMigrationRecord[];
+    }
+  | { ok: false; code: string; error: string }
+> {
+  const validated = validateSqlServerConfigInput(rawInput);
+  if (!validated.ok) {
+    return { ok: false, code: validated.code, error: validated.error };
+  }
+  const cfg = validated.config;
+
+  let createdDatabase = false;
+  let adminPool: sql.ConnectionPool | null = null;
+  try {
+    // Check/create target database via master when possible
+    try {
+      adminPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master')).connect();
+      const checkReq = adminPool.request();
+      checkReq.input('dbName', sql.NVarChar(128), cfg.database);
+      const existsRes = await checkReq.query('SELECT name FROM sys.databases WHERE name = @dbName;');
+      if (existsRes.recordset.length === 0) {
+        // cfg.database strictly validated by /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
+        await adminPool.request().query(`CREATE DATABASE [${cfg.database}];`);
+        createdDatabase = true;
+      }
+    } catch (err) {
+      // If user only has access to an existing database (no master access), proceed to target db directly
+      const checkTarget = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database))
+        .connect()
+        .catch(() => null);
+      if (!checkTarget) {
+        throw err;
+      }
+      await checkTarget.close().catch(() => {});
+    } finally {
+      await adminPool?.close().catch(() => {});
+    }
+
+    // Connect target database pool and run versioned relational migrations
+    const nextPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database)).connect();
+    const migResult = await runSqlMigrations(nextPool, sql);
+
+    // Save encrypted configuration ONLY after connection + migration succeed
+    await saveSqlServerConfig(cfg);
+
+    // Swap active pool cleanly
+    const prevPool = activePool;
+    activePool = nextPool;
+    activeConfig = cfg;
+    activeAuthService = new AuthService(new MssqlAuthRepository(nextPool, sql));
+    activeClientRegistry = new ClientRegistryService(
+      new MssqlClientRegistryRepository(nextPool, sql)
+    );
+    activeSyncProcessor = new SyncQueueProcessor(new MssqlSyncDataStore(nextPool, sql));
+    activeDocumentCommitService = new DocumentCommitService(
+      new MssqlDocumentCommitStore(nextPool, sql)
+    );
+    lastSchemaVersion = migResult.currentVersion;
+    lastMigrations = migResult.allApplied;
+    lastError = undefined;
+    if (prevPool) {
+      await prevPool.close().catch(() => {});
+    }
+
+    return {
+      ok: true,
+      createdDatabase,
+      appliedMigrations: migResult.appliedNow,
+      status: await getSqlServerStatus(),
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, cfg.password);
+    lastError = safe.message;
+    return { ok: false, code: safe.code, error: safe.message };
+  }
+}
+
+export async function bootSqlServerFromSavedConfig(): Promise<void> {
+  const saved = await loadDecryptedSqlServerConfig().catch((err) => {
+    lastError = sanitizeSqlErrorMessage(err).message;
+    return null;
+  });
+  if (!saved) return;
+
+  try {
+    const pool = await new sql.ConnectionPool(buildMssqlConfig(saved, saved.database)).connect();
+    const migResult = await runSqlMigrations(pool, sql);
+    activePool = pool;
+    activeConfig = saved;
+    activeAuthService = new AuthService(new MssqlAuthRepository(pool, sql));
+    activeClientRegistry = new ClientRegistryService(
+      new MssqlClientRegistryRepository(pool, sql)
+    );
+    activeSyncProcessor = new SyncQueueProcessor(new MssqlSyncDataStore(pool, sql));
+    activeDocumentCommitService = new DocumentCommitService(
+      new MssqlDocumentCommitStore(pool, sql)
+    );
+    lastSchemaVersion = migResult.currentVersion;
+    lastMigrations = migResult.allApplied;
+    lastError = undefined;
+  } catch (err) {
+    lastError = sanitizeSqlErrorMessage(err, saved.password).message;
+  }
+}
+
+export function getActiveSqlPool(): sql.ConnectionPool | null {
+  return activePool;
+}
+
+export function getActiveSqlConfig(): NormalizedSqlServerConfig | null {
+  return activeConfig;
+}
+
+export function getActiveAuthService(): AuthService | null {
+  return activeAuthService;
+}
+
+export function getActiveClientRegistry(): ClientRegistryService | null {
+  return activeClientRegistry;
+}
+
+export function getActiveSyncProcessor(): SyncQueueProcessor | null {
+  return activeSyncProcessor;
+}
+
+export function getActiveDocumentCommitService(): DocumentCommitService | null {
+  return activeDocumentCommitService;
+}
+
+export async function getSqlServerStatus(): Promise<SqlServerStatusDto> {
+  const publicCfg = loadPublicSqlServerConfig();
+  let hasAdmin = false;
+  if (activeAuthService && activePool?.connected) {
+    try {
+      hasAdmin = await activeAuthService.hasAdminUser();
+    } catch {
+      hasAdmin = false;
+    }
+  }
+  return {
+    configured: Boolean(publicCfg),
+    connected: Boolean(activePool && activePool.connected),
+    config: publicCfg,
+    schemaVersion: lastSchemaVersion,
+    latestSchemaVersion: getLatestSchemaVersion(),
+    migrations: lastMigrations,
+    hasAdmin,
+    lastError,
+  };
+}
+
+export async function closeActiveSqlPool(): Promise<void> {
+  const p = activePool;
+  activePool = null;
+  activeConfig = null;
+  activeAuthService = null;
+  activeClientRegistry = null;
+  activeSyncProcessor = null;
+  activeDocumentCommitService = null;
+  if (p) {
+    await p.close().catch(() => {});
+  }
+}

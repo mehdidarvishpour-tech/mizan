@@ -177,6 +177,23 @@ function broadcastSnapshotSoon(): void {
   });
 }
 
+export interface DataChangedEvent {
+  entityType: string;
+  entityId?: string;
+  action: 'create' | 'update' | 'delete' | 'approved' | 'sync';
+  officialNumber?: string;
+  actorName?: string;
+  timestamp?: string;
+}
+
+export function broadcastDataChanged(event: DataChangedEvent): void {
+  broadcastToAll({
+    type: 'data:changed',
+    ...event,
+    timestamp: event.timestamp || nowIso(),
+  });
+}
+
 export function listStations(): ClientStationRecord[] {
   return Array.from(stations.values()).sort((a, b) => {
     if (a.online !== b.online) return a.online ? -1 : 1;
@@ -521,19 +538,78 @@ export function removeStationRecord(clientId: string): boolean {
   return true;
 }
 
-export function attachNetworkControlWebSocket(httpServer: http.Server): WebSocketServer {
+export interface NetworkWsAuthUser {
+  userId: string;
+  username: string;
+  fullName: string;
+  roleLabel: string;
+  isAdmin: boolean;
+}
+
+export interface AttachNetworkWsOptions {
+  verifyUpgrade?: (req: http.IncomingMessage) => Promise<NetworkWsAuthUser | null>;
+}
+
+export function attachNetworkControlWebSocket(
+  httpServer: http.Server,
+  options?: AttachNetworkWsOptions
+): WebSocketServer {
   if (wssInstance) return wssInstance;
 
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws/control' });
+  const wss = new WebSocketServer({ noServer: true });
   wssInstance = wss;
 
+  httpServer.on('upgrade', (req, socket, head) => {
+    let pathname = '';
+    try {
+      pathname = new URL(req.url || '/', 'http://localhost').pathname;
+    } catch {
+      return;
+    }
+    if (pathname !== '/ws/control') {
+      return;
+    }
+    socket.on('error', () => {
+      // ignore abrupt client socket resets during upgrade
+    });
+
+    const finalizeUpgrade = (authUser: NetworkWsAuthUser | null) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        (ws as WebSocket & { __mizanAuthUser?: NetworkWsAuthUser | null }).__mizanAuthUser = authUser;
+        wss.emit('connection', ws, req);
+      });
+    };
+
+    if (options?.verifyUpgrade) {
+      options
+        .verifyUpgrade(req)
+        .then((authUser) => {
+          if (!authUser) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          finalizeUpgrade(authUser);
+        })
+        .catch(() => {
+          socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+        });
+      return;
+    }
+
+    finalizeUpgrade(null);
+  });
+
   wss.on('connection', (ws, req) => {
+    const authUser = (ws as WebSocket & { __mizanAuthUser?: NetworkWsAuthUser | null }).__mizanAuthUser ?? null;
     const ipAddress = extractClientIp({
       headers: req.headers,
       socket: req.socket,
     });
     const userAgent = sanitizeText(String(req.headers['user-agent'] || ''), 220, 'Browser');
     let boundClientId: string | null = null;
+    void authUser;
 
     ws.on('message', (data) => {
       let msg: Record<string, unknown>;

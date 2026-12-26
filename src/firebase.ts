@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApps, initializeApp } from 'firebase/app';
 import { getAuth, GoogleAuthProvider } from 'firebase/auth';
 import {
   doc,
@@ -9,16 +9,18 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
+const app = getApps().length > 0 ? getApps()[0] : initializeApp(firebaseConfig);
 
 /**
  * Persistent multi-tab IndexedDB cache guarantees operations keep working seamlessly
  * when network connectivity drops and automatically queue/sync upon reconnection.
+ * `experimentalAutoDetectLongPolling` prevents 10s WebChannel stalls inside proxied/sandboxed iframes.
  * CRITICAL: Pass firestoreDatabaseId explicitly for non-default Enterprise databases.
  */
 export const db = initializeFirestore(
   app,
   {
+    experimentalAutoDetectLongPolling: true,
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager(),
     }),
@@ -84,15 +86,21 @@ export function handleFirestoreError(
 }
 
 export async function testConnection(): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return false;
+  }
+  if (!firebaseConfig?.projectId || !firebaseConfig?.firestoreDatabaseId) {
+    return false;
+  }
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
+      console.warn(
+        'Cloud Firestore optional sync backend is currently unreachable; operating in offline/SQL mode.'
+      );
     }
     return false;
   }
 }
-
-void testConnection();

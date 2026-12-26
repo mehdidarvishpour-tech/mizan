@@ -367,6 +367,20 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
       severity: 'warning' as const,
     },
     {
+      label: 'شماره حواله/رسید انبار تکراری',
+      count: report.integrity.duplicateInventoryVoucherNumbers,
+      hint: 'فقط گزارش می‌شود (داده‌های قبلی تغییر نمی‌کنند)',
+      tab: 'stocktaking' as ViewTab,
+      severity: 'warning' as const,
+    },
+    {
+      label: 'شماره انتقال بین انبار تکراری',
+      count: report.integrity.duplicateTransferNumbers,
+      hint: 'فقط گزارش می‌شود (داده‌های قبلی تغییر نمی‌کنند)',
+      tab: 'warehouses' as ViewTab,
+      severity: 'warning' as const,
+    },
+    {
       label: 'کد حساب تکراری در کدینگ',
       count: report.integrity.duplicateAccountCodes,
       hint: 'باعث ادغام ناخواسته در تراز و دفاتر می‌شود',

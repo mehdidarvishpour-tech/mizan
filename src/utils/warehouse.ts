@@ -231,8 +231,32 @@ export function getEffectiveLocationStocks(
   });
 }
 
-export function getNextTransferNumber(existingCount: number): string {
-  const num = 1001 + existingCount;
+export function getNextTransferNumber(
+  existingOrCount: number | Array<{ transferNumber?: string } | string>,
+  storedNext?: number
+): string {
+  let baseNext = 1001;
+  if (typeof existingOrCount === 'number') {
+    baseNext = 1001 + existingOrCount;
+  } else {
+    let maxExisting = 1000;
+    for (const item of existingOrCount) {
+      const raw = typeof item === 'string' ? item : item?.transferNumber ?? '';
+      const en = raw.replace(/[۰-۹٠-٩]/g, (ch) => {
+        const code = ch.charCodeAt(0);
+        return code >= 0x06f0 && code <= 0x06f9
+          ? String(code - 0x06f0)
+          : String(code - 0x0660);
+      });
+      const matches = en.match(/\d+/g);
+      if (matches && matches.length > 0) {
+        const n = Number(matches[matches.length - 1]);
+        if (Number.isSafeInteger(n) && n > maxExisting) maxExisting = n;
+      }
+    }
+    baseNext = maxExisting + 1;
+  }
+  const num = Math.max(baseNext, typeof storedNext === 'number' && storedNext > 0 ? storedNext : 0);
   return `ح-${String(num).replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)])}`;
 }
 

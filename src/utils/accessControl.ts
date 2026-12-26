@@ -45,6 +45,7 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
     case 'treasury':
       return perms.treasury_view || perms.treasury_receipt || perms.treasury_payment;
     case 'journal_vouchers':
+    case 'document_flow':
       return perms.reports_profit || perms.accounting_coding || perms.treasury_view;
     case 'cashier_control':
       return (

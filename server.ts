@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import path from 'node:path';
 import express from 'express';
 import cookieParser from 'cookie-parser';
@@ -33,6 +34,7 @@ import {
   type AdminRemoteCommandType,
   appendNetworkEvent,
   attachNetworkControlWebSocket,
+  broadcastDataChanged,
   getNetworkEvents,
   getNetworkSummary,
   ingestClientEventsBatch,
@@ -52,6 +54,41 @@ import {
   testAndSaveWordPressConnection,
   updateWordPressOrderStatus,
 } from './server/wordpressManager.ts';
+import {
+  AUTH_COOKIE_NAME,
+  type PublicUserDto,
+  extractAuthTokenFromRequest,
+  hasPermission,
+} from './server/authService.ts';
+import {
+  bootSqlServerFromSavedConfig,
+  getActiveAuthService,
+  getActiveClientRegistry,
+  getActiveDocumentCommitService,
+  getActiveSqlPool,
+  getActiveSyncProcessor,
+  getSqlServerStatus,
+  initializeSqlServerAndMigrate,
+  testSqlServerConnection,
+} from './server/sqlConnection.ts';
+import type { SqlServerConfigInput } from './server/sqlConfigStore.ts';
+import {
+  generateLocalTlsCertificate,
+  loadNetworkModeConfig,
+  loadTlsCredentialsIfAvailable,
+  saveNetworkModeConfig,
+} from './server/networkModeConfig.ts';
+import type { ClientApprovalStatus } from './server/clientRegistryService.ts';
+import type { SyncOperationInput } from './server/syncQueueProcessor.ts';
+import type { DocumentCommitInput } from './server/documentCommitService.ts';
+import sql from 'mssql';
+import { ErrorLogService } from './server/errorLogService.ts';
+import { classifyAndBuildMizanError } from './shared/mizanErrors.ts';
+
+const errorLogService = new ErrorLogService({
+  getPool: () => getActiveSqlPool(),
+  sqlLib: sql,
+});
 
 const DROPBOX_AUTHORIZE_URL = 'https://www.dropbox.com/oauth2/authorize';
 const DROPBOX_TOKEN_URL = 'https://api.dropboxapi.com/oauth2/token';
@@ -105,6 +142,897 @@ function sanitizeBackupFolderPath(raw: unknown): string {
     .slice(0, 5);
   return segments.length > 0 ? `/${segments.join('/')}` : '/MizanBackups';
 }
+
+interface AuthedRequest extends express.Request {
+  mizanUser?: PublicUserDto;
+  mizanToken?: string;
+}
+
+function getAuthCookieOptions(req: express.Request) {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  return {
+    httpOnly: true,
+    secure: isHttps,
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
+    ...(isHttps ? { partitioned: true } : {}),
+    path: '/',
+  };
+}
+
+function extractClientIpFromReq(req: express.Request): string {
+  return String(req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')
+    .split(',')[0]
+    .trim()
+    .replace(/^::ffff:/, '')
+    .slice(0, 64);
+}
+
+function parseCookieHeaderValue(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  const parts = header.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return undefined;
+}
+
+function extractWsAuthToken(req: http.IncomingMessage): string | undefined {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t) return t;
+  }
+  const cookieToken = parseCookieHeaderValue(
+    typeof req.headers.cookie === 'string' ? req.headers.cookie : undefined,
+    AUTH_COOKIE_NAME
+  );
+  if (cookieToken) return cookieToken;
+  try {
+    const parsedUrl = new URL(req.url || '/', 'http://localhost');
+    const qToken = parsedUrl.searchParams.get('token')?.trim();
+    if (qToken) return qToken;
+  } catch {
+    // ignore malformed URL
+  }
+  return undefined;
+}
+
+function verifyMutationCsrfIfCookieAuth(req: express.Request): boolean {
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    return true;
+  }
+  if (!req.cookies?.[AUTH_COOKIE_NAME]) {
+    return true;
+  }
+  return isAllowedSqlOrigin(req);
+}
+
+async function requireMizanAuth(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): Promise<void> {
+  const authService = getActiveAuthService();
+  if (!authService) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_NOT_READY',
+      error: 'اتصال SQL Server هنوز راه‌اندازی نشده است. ابتدا تنظیمات اولیه را انجام دهید.',
+    });
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD' && !verifyMutationCsrfIfCookieAuth(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const token = extractAuthTokenFromRequest(req);
+  const verified = await authService.verifyToken(token);
+  if (!verified) {
+    res.status(401).json({
+      ok: false,
+      code: 'UNAUTHORIZED',
+      error: 'برای دسترسی به این بخش ابتدا وارد سیستم شوید.',
+    });
+    return;
+  }
+  req.mizanUser = verified.user;
+  req.mizanToken = token;
+  next();
+}
+
+function requireMizanPermission(permissionKey: string) {
+  return (req: AuthedRequest, res: express.Response, next: express.NextFunction): void => {
+    const user = req.mizanUser;
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'ابتدا وارد سیستم شوید.' });
+      return;
+    }
+    if (!hasPermission(user, permissionKey)) {
+      res.status(403).json({
+        ok: false,
+        code: 'FORBIDDEN',
+        error: 'شما مجوز انجام این عملیات را ندارید.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+function requireMizanAdmin(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): void {
+  const user = req.mizanUser;
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'ابتدا وارد سیستم شوید.' });
+    return;
+  }
+  if (!user.isAdmin) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: 'این عملیات فقط برای مدیر اصلی سیستم مجاز است.',
+    });
+    return;
+  }
+  next();
+}
+
+async function allowIfUnconfiguredOrAdmin(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): Promise<void> {
+  const status = await getSqlServerStatus();
+  if (!status.configured || !status.connected || !status.hasAdmin) {
+    next();
+    return;
+  }
+  await requireMizanAuth(req, res, () => {
+    requireMizanAdmin(req, res, next);
+  });
+}
+
+// ==================== First-Run SQL Server Setup & Migrations ====================
+
+app.get('/api/setup/status', async (_req, res) => {
+  const status = await getSqlServerStatus();
+  res.json({ ok: true, ...status });
+});
+
+app.post('/api/setup/test-connection', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as Partial<SqlServerConfigInput>;
+  const result = await testSqlServerConnection(body);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/setup/initialize', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as Partial<SqlServerConfigInput>;
+  const result = await initializeSqlServerAndMigrate(body);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.get('/api/setup/migrations', requireMizanAuth, requireMizanAdmin, async (_req, res) => {
+  const status = await getSqlServerStatus();
+  res.json({
+    ok: true,
+    schemaVersion: status.schemaVersion,
+    latestSchemaVersion: status.latestSchemaVersion,
+    migrations: status.migrations,
+  });
+});
+
+// ==================== Server-Side Authentication (scrypt) & Users ====================
+
+app.get('/api/auth/status', async (req: AuthedRequest, res) => {
+  const sqlStatus = await getSqlServerStatus();
+  const authService = getActiveAuthService();
+  if (!authService || !sqlStatus.connected) {
+    res.json({
+      ok: true,
+      sqlReady: false,
+      hasAdmin: false,
+      authenticated: false,
+      user: null,
+    });
+    return;
+  }
+  const token = extractAuthTokenFromRequest(req);
+  const verified = await authService.verifyToken(token);
+  res.json({
+    ok: true,
+    sqlReady: true,
+    hasAdmin: sqlStatus.hasAdmin,
+    authenticated: Boolean(verified),
+    user: verified?.user ?? null,
+  });
+});
+
+app.post('/api/auth/bootstrap-admin', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const authService = getActiveAuthService();
+  if (!authService) {
+    res.status(503).json({
+      ok: false,
+      error: 'ابتدا اتصال SQL Server و ساخت دیتابیس را در راهنمای اولین اجرا تکمیل کنید.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as { username?: string; fullName?: string; password?: string };
+  const result = await authService.bootstrapFirstAdmin({
+    username: String(body.username || ''),
+    fullName: String(body.fullName || ''),
+    password: String(body.password || ''),
+    ipAddress: extractClientIpFromReq(req),
+    userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.cookie(AUTH_COOKIE_NAME, result.token, {
+    ...getAuthCookieOptions(req),
+    maxAge: 12 * 60 * 60 * 1000,
+  });
+  res.status(201).json({
+    ok: true,
+    user: result.user,
+    token: result.token,
+    expiresAt: result.expiresAt,
+  });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const authService = getActiveAuthService();
+  if (!authService) {
+    res.status(503).json({
+      ok: false,
+      error: 'اتصال SQL Server برقرار نیست. ابتدا تنظیمات سرور دیتابیس را بررسی کنید.',
+    });
+    return;
+  }
+  const body = (req.body || {}) as {
+    username?: string;
+    password?: string;
+    stationClientId?: string;
+  };
+  const result = await authService.login({
+    username: String(body.username || ''),
+    password: String(body.password || ''),
+    stationClientId: typeof body.stationClientId === 'string' ? body.stationClientId : undefined,
+    ipAddress: extractClientIpFromReq(req),
+    userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.cookie(AUTH_COOKIE_NAME, result.token, {
+    ...getAuthCookieOptions(req),
+    maxAge: 12 * 60 * 60 * 1000,
+  });
+  res.json({
+    ok: true,
+    user: result.user,
+    token: result.token,
+    expiresAt: result.expiresAt,
+  });
+});
+
+app.post('/api/auth/logout', async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const authService = getActiveAuthService();
+  const token = extractAuthTokenFromRequest(req);
+  if (authService && token) {
+    await authService.logout(token).catch(() => {});
+  }
+  res.clearCookie(AUTH_COOKIE_NAME, getAuthCookieOptions(req));
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', requireMizanAuth, (req: AuthedRequest, res) => {
+  res.json({ ok: true, user: req.mizanUser });
+});
+
+app.post('/api/auth/change-password', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const authService = getActiveAuthService();
+  if (!authService || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'سرویس احراز هویت در دسترس نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as { currentPassword?: string; newPassword?: string };
+  const result = await authService.changePassword(
+    req.mizanUser.id,
+    String(body.currentPassword || ''),
+    String(body.newPassword || ''),
+    extractClientIpFromReq(req)
+  );
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/users', requireMizanAuth, requireMizanPermission('users_manage'), async (_req, res) => {
+  const authService = getActiveAuthService();
+  if (!authService) {
+    res.status(503).json({ ok: false, error: 'سرویس احراز هویت در دسترس نیست.' });
+    return;
+  }
+  const users = await authService.listUsers();
+  res.json({ ok: true, users });
+});
+
+app.post('/api/auth/users', requireMizanAuth, requireMizanPermission('users_manage'), async (req: AuthedRequest, res) => {
+  const authService = getActiveAuthService();
+  if (!authService || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'سرویس احراز هویت در دسترس نیست.' });
+    return;
+  }
+  const result = await authService.createUser(
+    req.mizanUser,
+    req.body || {},
+    extractClientIpFromReq(req)
+  );
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.status(201).json({ ok: true, user: result.user });
+});
+
+app.put('/api/auth/users/:id', requireMizanAuth, requireMizanPermission('users_manage'), async (req: AuthedRequest, res) => {
+  const authService = getActiveAuthService();
+  if (!authService || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'سرویس احراز هویت در دسترس نیست.' });
+    return;
+  }
+  const result = await authService.updateUser(
+    req.mizanUser,
+    String(req.params.id || ''),
+    req.body || {},
+    extractClientIpFromReq(req)
+  );
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true, user: result.user });
+});
+
+// ==================== Health, Server/Client Edition & HTTPS Network Mode ====================
+
+app.get('/api/health', async (_req, res) => {
+  const netCfg = loadNetworkModeConfig();
+  const pool = getActiveSqlPool();
+  let dbConnected = false;
+  if (pool && pool.connected) {
+    try {
+      await pool.request().query('SELECT 1 AS ok');
+      dbConnected = true;
+    } catch {
+      dbConnected = false;
+    }
+  }
+  res.json({
+    ok: dbConnected,
+    serverUp: true,
+    dbConnected,
+    edition: netCfg.edition,
+    networkEnabled: netCfg.networkEnabled,
+    httpsEnabled: netCfg.httpsEnabled,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+app.get('/api/server/network-config', requireMizanAuth, requireMizanAdmin, (_req, res) => {
+  const cfg = loadNetworkModeConfig();
+  res.json({
+    ok: true,
+    config: {
+      edition: cfg.edition,
+      networkEnabled: cfg.networkEnabled,
+      listenHost: cfg.listenHost,
+      port: cfg.port,
+      httpsEnabled: cfg.httpsEnabled,
+      hasCertificate: Boolean(cfg.tlsCertPath && cfg.tlsKeyPath),
+      serverUrl: cfg.serverUrl,
+      updatedAt: cfg.updatedAt,
+    },
+  });
+});
+
+app.put('/api/server/network-config', requireMizanAuth, requireMizanAdmin, (req, res) => {
+  try {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const saved = saveNetworkModeConfig({
+      edition: body.edition === 'client' ? 'client' : 'server',
+      networkEnabled: body.networkEnabled !== undefined ? Boolean(body.networkEnabled) : undefined,
+      listenHost: typeof body.listenHost === 'string' ? body.listenHost : undefined,
+      port: body.port !== undefined ? Number(body.port) : undefined,
+      httpsEnabled: body.httpsEnabled !== undefined ? Boolean(body.httpsEnabled) : undefined,
+      serverUrl: typeof body.serverUrl === 'string' ? body.serverUrl : undefined,
+    });
+    res.json({
+      ok: true,
+      restartRequired: true,
+      config: {
+        edition: saved.edition,
+        networkEnabled: saved.networkEnabled,
+        listenHost: saved.listenHost,
+        port: saved.port,
+        httpsEnabled: saved.httpsEnabled,
+        hasCertificate: Boolean(saved.tlsCertPath && saved.tlsKeyPath),
+        serverUrl: saved.serverUrl,
+        updatedAt: saved.updatedAt,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات شبکه سرور.',
+    });
+  }
+});
+
+app.post('/api/server/tls/generate', requireMizanAuth, requireMizanAdmin, async (req, res) => {
+  try {
+    const body = (req.body || {}) as { commonName?: string; extraSanIps?: string[]; extraSanDns?: string[] };
+    const generated = await generateLocalTlsCertificate({
+      commonName: body.commonName,
+      extraSanIps: Array.isArray(body.extraSanIps) ? body.extraSanIps : undefined,
+      extraSanDns: Array.isArray(body.extraSanDns) ? body.extraSanDns : undefined,
+    });
+    res.json({
+      ok: true,
+      restartRequired: true,
+      certificate: {
+        subject: generated.subject,
+        validDays: generated.validDays,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'تولید گواهی محلی HTTPS ناموفق بود.',
+    });
+  }
+});
+
+// ==================== Client Registration & Admin Approval ====================
+
+app.post('/api/clients/register', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const registry = getActiveClientRegistry();
+  if (!registry || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'سرویس ثبت کلاینت در دسترس نیست.' });
+    return;
+  }
+  try {
+    const body = (req.body || {}) as {
+      clientId?: string;
+      stationName?: string;
+      deviceMode?: 'desktop' | 'mobile';
+      appVersion?: string;
+    };
+    const record = await registry.registerClient({
+      clientId: String(body.clientId || ''),
+      stationName: body.stationName,
+      deviceMode: body.deviceMode === 'mobile' ? 'mobile' : 'desktop',
+      appVersion: body.appVersion,
+      ipAddress: extractClientIpFromReq(req),
+      userAgent: String(req.headers['user-agent'] || '').slice(0, 250),
+      autoApproveIfAdmin: true,
+      actor: req.mizanUser,
+    });
+    broadcastDataChanged({
+      entityType: 'registered_clients',
+      entityId: record.clientId,
+      action: 'update',
+      actorName: req.mizanUser.fullName,
+    });
+    res.json({ ok: true, client: record });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در ثبت کلاینت.',
+    });
+  }
+});
+
+app.get('/api/clients', requireMizanAuth, requireMizanAdmin, async (_req, res) => {
+  const registry = getActiveClientRegistry();
+  if (!registry) {
+    res.status(503).json({ ok: false, error: 'سرویس مدیریت کلاینت‌ها در دسترس نیست.' });
+    return;
+  }
+  res.json({ ok: true, clients: await registry.listClients() });
+});
+
+app.post('/api/clients/:clientId/approve', requireMizanAuth, requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const registry = getActiveClientRegistry();
+  if (!registry || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'سرویس مدیریت کلاینت‌ها در دسترس نیست.' });
+    return;
+  }
+  const result = await registry.setClientStatus(req.mizanUser, String(req.params.clientId || ''), 'approved', {
+    expectedRowVersionHex: typeof req.body?.rowVersionHex === 'string' ? req.body.rowVersionHex : undefined,
+  });
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  broadcastDataChanged({
+    entityType: 'registered_clients',
+    entityId: result.client.clientId,
+    action: 'approved',
+    actorName: req.mizanUser.fullName,
+  });
+  res.json({ ok: true, client: result.client });
+});
+
+app.post('/api/clients/:clientId/status', requireMizanAuth, requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const registry = getActiveClientRegistry();
+  if (!registry || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'سرویس مدیریت کلاینت‌ها در دسترس نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    status?: ClientApprovalStatus;
+    reason?: string;
+    rowVersionHex?: string;
+  };
+  const result = await registry.setClientStatus(
+    req.mizanUser,
+    String(req.params.clientId || ''),
+    body.status as ClientApprovalStatus,
+    {
+      expectedRowVersionHex: body.rowVersionHex,
+      reason: body.reason,
+    }
+  );
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  broadcastDataChanged({
+    entityType: 'registered_clients',
+    entityId: result.client.clientId,
+    action: 'update',
+    actorName: req.mizanUser.fullName,
+  });
+  res.json({ ok: true, client: result.client });
+});
+
+// ==================== Idempotent Offline Queue Sync & Catalog ====================
+
+async function requireApprovedClient(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): Promise<void> {
+  const registry = getActiveClientRegistry();
+  if (!registry) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const clientId = String(
+    req.headers['x-mizan-client-id'] || req.body?.clientId || req.query?.clientId || ''
+  ).trim();
+  if (!clientId) {
+    res.status(400).json({ ok: false, error: 'شناسه کلاینت ارسال نشده است.' });
+    return;
+  }
+  const approval = await registry.isClientApproved(clientId);
+  if (!approval.approved) {
+    res.status(403).json({
+      ok: false,
+      code: approval.status === 'pending' ? 'CLIENT_PENDING_APPROVAL' : 'CLIENT_NOT_APPROVED',
+      error: approval.reason || 'این کلاینت توسط مدیر تأیید نشده است.',
+    });
+    return;
+  }
+  next();
+}
+
+app.get('/api/sync/catalog', requireMizanAuth, requireApprovedClient, async (_req, res) => {
+  const processor = getActiveSyncProcessor();
+  if (!processor) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const snapshot = await processor.getCatalogSnapshot();
+  res.json({ ok: true, ...snapshot });
+});
+
+app.post('/api/sync/operation', requireMizanAuth, requireApprovedClient, async (req: AuthedRequest, res) => {
+  const processor = getActiveSyncProcessor();
+  if (!processor || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const receipt = await processor.processOne(req.mizanUser, (req.body || {}) as Partial<SyncOperationInput>);
+  if (receipt.status === 'committed') {
+    broadcastDataChanged({
+      entityType: receipt.entityType || 'document',
+      entityId: receipt.entityId,
+      action: 'sync',
+      officialNumber: receipt.officialNumber,
+      actorName: req.mizanUser.fullName,
+    });
+  }
+  const statusCode =
+    receipt.status === 'committed' || receipt.status === 'duplicate'
+      ? 200
+      : receipt.errorCode === 'DB_ERROR'
+        ? 503
+        : 409;
+  res.status(statusCode).json({ ok: receipt.status !== 'rejected', receipt });
+});
+
+app.post('/api/sync/batch', requireMizanAuth, requireApprovedClient, async (req: AuthedRequest, res) => {
+  const processor = getActiveSyncProcessor();
+  if (!processor || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const ops = Array.isArray(req.body?.operations)
+    ? (req.body.operations as Array<Partial<SyncOperationInput>>)
+    : [];
+  const receipts = await processor.processBatch(req.mizanUser, ops);
+  const committed = receipts.filter((r) => r.status === 'committed');
+  for (const r of committed) {
+    broadcastDataChanged({
+      entityType: r.entityType || 'document',
+      entityId: r.entityId,
+      action: 'sync',
+      officialNumber: r.officialNumber,
+      actorName: req.mizanUser.fullName,
+    });
+  }
+  res.json({ ok: true, receipts });
+});
+
+app.post('/api/sync/rejected/delete-audit', requireMizanAuth, requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const processor = getActiveSyncProcessor();
+  if (!processor || !req.mizanUser) {
+    res.status(503).json({ ok: false, error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    operationId?: string;
+    clientId?: string;
+    tempNumber?: string;
+    opType?: string;
+    rejectionReason?: string;
+  };
+  const result = await processor.deleteRejectedWithAudit(req.mizanUser, {
+    operationId: String(body.operationId || ''),
+    clientId: String(body.clientId || ''),
+    tempNumber: body.tempNumber,
+    opType: String(body.opType || 'unknown'),
+    rejectionReason: body.rejectionReason,
+  });
+  res.status(result.ok ? 200 : result.status).json(result);
+});
+
+// ==================== Atomic Document Commit Pipeline (8 Real Steps) ====================
+
+app.get('/api/documents/commit-status/:operationId', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const service = getActiveDocumentCommitService();
+  if (!service) {
+    res.status(503).json({
+      ok: false,
+      found: false,
+      status: 'not_found',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const operationId = String(req.params.operationId || '').trim();
+  if (!operationId || operationId.length > 120) {
+    res.status(400).json({ ok: false, error: 'شناسه عملیات نامعتبر است.' });
+    return;
+  }
+  try {
+    const statusResult = await service.getCommitStatus(operationId);
+    res.json({ ok: true, ...statusResult });
+  } catch (err) {
+    res.status(503).json({
+      ok: false,
+      found: false,
+      error: err instanceof Error ? err.message : 'خطا در بررسی وضعیت ثبت سند در SQL Server.',
+    });
+  }
+});
+
+app.post('/api/documents/commit', requireMizanAuth, async (req: AuthedRequest, res) => {
+  const service = getActiveDocumentCommitService();
+  if (!service || !req.mizanUser) {
+    res.status(503).json({
+      ok: false,
+      status: 'failed',
+      rolledBack: false,
+      numbersFinalized: false,
+      errorCode: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+
+  // Enforce RBAC for sale/purchase invoices
+  const rawBody = (req.body || {}) as Partial<DocumentCommitInput>;
+  const docType = String(rawBody.docType || '');
+  if (docType === 'sale_invoice' && !hasPermission(req.mizanUser, 'sales_create') && !req.mizanUser.isAdmin) {
+    res.status(403).json({ ok: false, status: 'failed', rolledBack: false, numbersFinalized: false, error: 'مجوز ثبت فاکتور فروش را ندارید.' });
+    return;
+  }
+  if (docType === 'purchase_invoice' && !hasPermission(req.mizanUser, 'purchases_create') && !req.mizanUser.isAdmin) {
+    res.status(403).json({ ok: false, status: 'failed', rolledBack: false, numbersFinalized: false, error: 'مجوز ثبت فاکتور خرید را ندارید.' });
+    return;
+  }
+
+  // If client header is supplied, verify approval status in server registry
+  const clientId = String(req.headers['x-mizan-client-id'] || rawBody.clientId || '').trim();
+  if (clientId) {
+    const registry = getActiveClientRegistry();
+    if (registry) {
+      const approval = await registry.isClientApproved(clientId);
+      if (!approval.approved) {
+        res.status(403).json({
+          ok: false,
+          status: 'failed',
+          rolledBack: false,
+          numbersFinalized: false,
+          errorCode: approval.status === 'pending' ? 'CLIENT_PENDING_APPROVAL' : 'CLIENT_NOT_APPROVED',
+          error: approval.reason || 'این کلاینت هنوز توسط مدیر تأیید نشده است.',
+        });
+        return;
+      }
+    }
+  }
+
+  const result = await service.commitDocument(req.mizanUser, rawBody);
+  if (result.ok && result.status === 'committed' && result.verified) {
+    broadcastDataChanged({
+      entityType: result.verified.invoiceId
+        ? 'invoice'
+        : result.verified.journalVoucherId
+          ? 'journal_voucher'
+          : 'document',
+      entityId: result.verified.invoiceId || result.verified.journalVoucherId,
+      action: 'create',
+      officialNumber:
+        result.verified.invoiceNumber ||
+        result.verified.inventoryVoucherNumber ||
+        result.verified.journalVoucherNumber,
+      actorName: req.mizanUser.fullName,
+    });
+  } else if (!result.ok) {
+    const structured =
+      result.structuredError ??
+      classifyAndBuildMizanError(result.error || 'خطای ثبت سند', {
+        userId: req.mizanUser.id,
+        userName: req.mizanUser.fullName,
+        clientId: clientId || undefined,
+        documentId: result.operationId || undefined,
+        operationId: result.operationId || undefined,
+        errorCodeHint: result.errorCode,
+      });
+    void errorLogService.recordError(structured, 'server').catch(() => {});
+  }
+
+  const httpStatus = result.ok
+    ? 200
+    : result.errorCode === 'INVALID_OPERATION_ID' ||
+        result.errorCode === 'INVALID_DOC_TYPE' ||
+        result.errorCode === 'MISSING_CONTACT' ||
+        result.errorCode === 'EMPTY_ITEMS' ||
+        result.errorCode === 'INVALID_ITEM' ||
+        result.errorCode === 'INVALID_JOURNAL' ||
+        result.errorCode === 'UNBALANCED_JOURNAL'
+      ? 400
+      : 409;
+  res.status(httpStatus).json(result);
+});
+
+// ==================== Unified Error Management & Fallback File Logs ====================
+
+app.post('/api/errors/log', async (req: AuthedRequest, res) => {
+  try {
+    // Allow error logging even when SQL Server is disconnected (falls back to JSONL file).
+    // Resolve authenticated user optionally without blocking outage reporting.
+    let userId: string | undefined;
+    let userName: string | undefined;
+    const authService = getActiveAuthService();
+    if (authService) {
+      const token = extractAuthTokenFromRequest(req);
+      const verified = await authService.verifyToken(token).catch(() => null);
+      if (verified) {
+        userId = verified.user.id;
+        userName = verified.user.fullName;
+      }
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawDetail =
+      typeof body.technicalDetail === 'string'
+        ? body.technicalDetail
+        : typeof body.error === 'string'
+          ? body.error
+          : typeof body.cause === 'string'
+            ? body.cause
+            : 'خطای گزارش‌شده از کلاینت';
+
+    const structured = classifyAndBuildMizanError(rawDetail, {
+      stage: typeof body.stage === 'string' ? body.stage : undefined,
+      userId,
+      userName: userName || (typeof body.userName === 'string' ? body.userName : undefined),
+      clientId:
+        typeof body.clientId === 'string'
+          ? body.clientId
+          : String(req.headers['x-mizan-client-id'] || '').trim() || undefined,
+      documentId: typeof body.documentId === 'string' ? body.documentId : undefined,
+      operationId: typeof body.operationId === 'string' ? body.operationId : undefined,
+      errorCodeHint: typeof body.code === 'string' ? body.code : undefined,
+    });
+
+    const recorded = await errorLogService.recordError(structured, 'client');
+    res.json({
+      ok: true,
+      id: recorded.id,
+      persistedTo: recorded.persistedTo,
+      code: structured.code,
+      displayCode: structured.displayCode,
+    });
+  } catch {
+    res.status(500).json({ ok: false, error: 'ثبت گزارش خطا ناموفق بود.' });
+  }
+});
+
+app.get('/api/errors/logs', requireMizanAuth, requireMizanAdmin, async (req, res) => {
+  const limit = Number(req.query.limit) || 100;
+  const { logs, fallbackCount } = await errorLogService.listRecentErrors(limit);
+  res.json({ ok: true, logs, fallbackCount });
+});
+
+app.post('/api/errors/flush-fallback', requireMizanAuth, requireMizanAdmin, async (_req, res) => {
+  const result = await errorLogService.flushFallbackToSql();
+  res.status(result.ok ? 200 : 503).json(result);
+});
+
+// Protect all remaining /api/* endpoints with server-side authentication
+app.use('/api/dropbox', requireMizanAuth);
+app.use('/api/sql', requireMizanAuth);
+app.use('/api/updates', requireMizanAuth);
+app.use('/api/network', requireMizanAuth);
+app.use('/api/wordpress', requireMizanAuth);
 
 // 1. Get Dropbox authorization URL and set browser-bound nonce cookie
 app.get('/api/dropbox/auth/url', (_req, res) => {
@@ -650,7 +1578,7 @@ app.post('/api/network/events/batch', (req, res) => {
   res.json({ ok: true, accepted });
 });
 
-app.post('/api/network/command', (req, res) => {
+app.post('/api/network/command', requireMizanAdmin, (req, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
     return;
@@ -672,7 +1600,7 @@ app.post('/api/network/command', (req, res) => {
   res.status(result.ok ? 200 : 400).json(result);
 });
 
-app.delete('/api/network/stations/:clientId', (req, res) => {
+app.delete('/api/network/stations/:clientId', requireMizanAdmin, (req, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
     return;
@@ -816,10 +1744,39 @@ app.get('/api/wordpress/plugin.php', (req, res) => {
 });
 
 async function startServer() {
-  const port = Number(process.env['PORT'] || 3000);
-  const httpServer = http.createServer(app);
-  attachNetworkControlWebSocket(httpServer);
+  const netCfg = loadNetworkModeConfig();
+  const port = Number(process.env['PORT'] || netCfg.port || 3000);
+  if (netCfg.edition === 'server') {
+    await bootSqlServerFromSavedConfig().catch(() => {
+      // Server starts normally in first-run setup mode when SQL config is absent or unreachable
+    });
+  }
+  const tlsCreds = netCfg.edition === 'server' ? loadTlsCredentialsIfAvailable(netCfg) : null;
+  const httpServer: http.Server = tlsCreds
+    ? https.createServer({ cert: tlsCreds.cert, key: tlsCreds.key }, app)
+    : http.createServer(app);
+  attachNetworkControlWebSocket(httpServer, {
+    verifyUpgrade: async (req) => {
+      const authService = getActiveAuthService();
+      if (!authService) return null;
+      const token = extractWsAuthToken(req);
+      const verified = await authService.verifyToken(token);
+      if (!verified) return null;
+      return {
+        userId: verified.user.id,
+        username: verified.user.username,
+        fullName: verified.user.fullName,
+        roleLabel: verified.user.groupName,
+        isAdmin: verified.user.isAdmin,
+      };
+    },
+  });
   if (process.env['NODE_ENV'] !== 'production') {
+    app.get('/@vite-plugin-pwa/pwa-entry-point-loaded', (_req, res) => {
+      res.setHeader('Content-Type', 'text/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send('export default function registerDevSW() {}\n');
+    });
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
@@ -837,8 +1794,12 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
-  httpServer.listen(port, '0.0.0.0', () => {
-    console.log(`Server listening on http://0.0.0.0:${port}`);
+  const host =
+    process.env['HOST']?.trim() ||
+    (netCfg.edition === 'server' && netCfg.networkEnabled ? netCfg.listenHost : '127.0.0.1');
+  httpServer.listen(port, host, () => {
+    const proto = tlsCreds ? 'https' : 'http';
+    console.log(`Server listening on ${proto}://${host}:${port} (${netCfg.edition} edition)`);
   });
 }
 

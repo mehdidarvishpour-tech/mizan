@@ -66,7 +66,7 @@ import {
 } from '../utils/journal';
 import { resolvePrintSettings, resolveSharingSettings } from '../utils/printAndShare';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import { auth } from '../firebase';
+import { auth, testConnection } from '../firebase';
 import { loadActiveSession } from '../utils/authSession';
 import { computeShiftSummary } from '../utils/cashierShift';
 import {
@@ -83,7 +83,6 @@ import {
 } from '../utils/cloudSync';
 import { recordSaveFailure, recordSaveSuccess, recordTableSavesBatch } from '../utils/systemDiagnostics';
 import {
-  getNextTransferNumber,
   isNonSellableDestination,
   makeLocationKey,
   normalizeBranchesAndWarehouses,
@@ -120,6 +119,17 @@ import {
   resolveAccountingCodingSettings,
   resolveRuleAccounts,
 } from '../utils/accountingCoding';
+import {
+  allocateNextDocumentNumber,
+  ensureDocumentCounters,
+  findDuplicateValues,
+  isMovementLinkedToDocument,
+  toLatinDigits,
+} from '../utils/documentCounters';
+import { loadRawStoreStateSafely } from '../utils/storageGuard';
+import { createTabEditLock, type TabEditLockController } from '../utils/tabLock';
+import { computeInvoiceDeleteStockPlan } from '../utils/invoiceInventory';
+import { DataRecoveryScreen } from '../components/DataRecoveryScreen';
 
 const STORAGE_KEY = 'mizan_store_accounting_v1';
 
@@ -267,7 +277,7 @@ interface StoreContextValue {
     changeLog?: InvoiceChangeLogEntry | null;
   };
   updateInvoiceAttachments: (id: string, attachments: DocumentAttachment[]) => void;
-  deleteInvoice: (id: string) => void;
+  deleteInvoice: (id: string) => { ok: boolean; error?: string };
 
   // Inventory Vouchers & Stocktaking
   createInventoryVoucher: (input: {
@@ -517,6 +527,9 @@ interface StoreContextValue {
   pushAllToSqlNow: () => Promise<{ ok: boolean; queued: number; flushed: number; error?: string }>;
   flushSqlOutboxNow: () => Promise<{ flushed: number; remaining: number; error?: string }>;
 
+  // Single-Tab Editor Lock
+  tabLock: { isEditor: boolean; takeOver: () => void };
+
   // Backup / Reset
   exportBackup: () => void;
   exportNamedBackup: (filenamePrefix?: string) => { filename: string; bytes: number };
@@ -534,147 +547,189 @@ function resolveFund(method: PaymentMethod): AccountFund {
   return method === 'cash' ? 'cash_register' : 'bank_account';
 }
 
-function loadInitialState(): StoreState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as StoreState;
-      if (parsed && Array.isArray(parsed.contacts) && Array.isArray(parsed.products)) {
-        return {
-          ...parsed,
-          settings: {
-            ...DEFAULT_SETTINGS_EXTENDED,
-            ...parsed.settings,
-            printSettings: resolvePrintSettings({
-              ...DEFAULT_SETTINGS_EXTENDED,
-              ...parsed.settings,
-            }),
-            sharingSettings: resolveSharingSettings({
-              ...DEFAULT_SETTINGS_EXTENDED,
-              ...parsed.settings,
-            }),
-          },
-          ...(() => {
-            const rawWh =
-              Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0
-                ? parsed.warehouses
-                : createDefaultWarehouses();
-            const normalized = normalizeBranchesAndWarehouses(parsed.branches, rawWh);
+interface InitialLoadResult {
+  state: StoreState;
+  corrupted: { raw: string; reason: string } | null;
+}
+
+function hydrateParsedStoreState(parsed: StoreState): StoreState {
+  const hydrated: StoreState = {
+    ...parsed,
+    settings: {
+      ...DEFAULT_SETTINGS_EXTENDED,
+      ...parsed.settings,
+      printSettings: resolvePrintSettings({
+        ...DEFAULT_SETTINGS_EXTENDED,
+        ...parsed.settings,
+      }),
+      sharingSettings: resolveSharingSettings({
+        ...DEFAULT_SETTINGS_EXTENDED,
+        ...parsed.settings,
+      }),
+    },
+    ...(() => {
+      const rawWh =
+        Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0
+          ? parsed.warehouses
+          : createDefaultWarehouses();
+      const normalized = normalizeBranchesAndWarehouses(parsed.branches, rawWh);
+      return {
+        branches: normalized.branches,
+        warehouses: normalized.warehouses,
+        warehouseTransfers: Array.isArray(parsed.warehouseTransfers)
+          ? parsed.warehouseTransfers
+          : [],
+      };
+    })(),
+    checks: Array.isArray(parsed.checks) ? parsed.checks : createDefaultChecks(),
+    financialAccounts:
+      Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
+        ? parsed.financialAccounts
+        : createDefaultFinancialAccounts(),
+    userGroups:
+      Array.isArray(parsed.userGroups) && parsed.userGroups.length > 0
+        ? parsed.userGroups
+        : createDefaultUserGroups(),
+    users:
+      Array.isArray(parsed.users) && parsed.users.length > 0
+        ? parsed.users
+        : createDefaultUsers(),
+    cashierShifts: Array.isArray(parsed.cashierShifts) ? parsed.cashierShifts : [],
+    inventoryVouchers: Array.isArray(parsed.inventoryVouchers) ? parsed.inventoryVouchers : [],
+    stocktakingSessions: Array.isArray(parsed.stocktakingSessions)
+      ? parsed.stocktakingSessions
+      : [],
+    productionBoms: Array.isArray(parsed.productionBoms) ? parsed.productionBoms : [],
+    productionOrders: Array.isArray(parsed.productionOrders) ? parsed.productionOrders : [],
+    invoiceAuditLogs: Array.isArray(parsed.invoiceAuditLogs) ? parsed.invoiceAuditLogs : [],
+    ...(() => {
+      const finAccounts =
+        Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
+          ? parsed.financialAccounts
+          : createDefaultFinancialAccounts();
+      const baseVouchers =
+        Array.isArray(parsed.journalVouchers) && parsed.journalVouchers.length > 0
+          ? parsed.journalVouchers
+          : buildVouchersForExistingInvoices(parsed.invoices ?? [], finAccounts);
+      const { newVouchers, txLinks } = buildVouchersForUnlinkedTransactions(
+        parsed.transactions ?? [],
+        baseVouchers,
+        finAccounts
+      );
+      const allVouchers = [...newVouchers, ...baseVouchers];
+      const patchedInvoices = (parsed.invoices ?? []).map((inv) => {
+        if (inv.journalVoucherId) return inv;
+        const match = allVouchers.find((v) => v.linkedInvoiceId === inv.id);
+        return match
+          ? { ...inv, journalVoucherId: match.id, journalVoucherNumber: match.voucherNumber }
+          : inv;
+      });
+      const patchedTransactions = (parsed.transactions ?? []).map((tx) => {
+        if (tx.journalVoucherId) return tx;
+        const direct = txLinks.get(tx.id);
+        if (direct) {
+          return { ...tx, journalVoucherId: direct.id, journalVoucherNumber: direct.number };
+        }
+        if (tx.linkedInvoiceId) {
+          const invVoucher = allVouchers.find((v) => v.linkedInvoiceId === tx.linkedInvoiceId);
+          if (invVoucher) {
             return {
-              branches: normalized.branches,
-              warehouses: normalized.warehouses,
-              warehouseTransfers: Array.isArray(parsed.warehouseTransfers)
-                ? parsed.warehouseTransfers
-                : [],
+              ...tx,
+              journalVoucherId: invVoucher.id,
+              journalVoucherNumber: invVoucher.voucherNumber,
             };
-          })(),
-          checks: Array.isArray(parsed.checks) ? parsed.checks : createDefaultChecks(),
-          financialAccounts:
-            Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
-              ? parsed.financialAccounts
-              : createDefaultFinancialAccounts(),
-          userGroups:
-            Array.isArray(parsed.userGroups) && parsed.userGroups.length > 0
-              ? parsed.userGroups
-              : createDefaultUserGroups(),
-          users:
-            Array.isArray(parsed.users) && parsed.users.length > 0
-              ? parsed.users
-              : createDefaultUsers(),
-          cashierShifts: Array.isArray(parsed.cashierShifts) ? parsed.cashierShifts : [],
-          inventoryVouchers: Array.isArray(parsed.inventoryVouchers) ? parsed.inventoryVouchers : [],
-          stocktakingSessions: Array.isArray(parsed.stocktakingSessions)
-            ? parsed.stocktakingSessions
-            : [],
-          productionBoms: Array.isArray(parsed.productionBoms) ? parsed.productionBoms : [],
-          productionOrders: Array.isArray(parsed.productionOrders) ? parsed.productionOrders : [],
-          invoiceAuditLogs: Array.isArray(parsed.invoiceAuditLogs) ? parsed.invoiceAuditLogs : [],
-          ...(() => {
-            const finAccounts =
-              Array.isArray(parsed.financialAccounts) && parsed.financialAccounts.length > 0
-                ? parsed.financialAccounts
-                : createDefaultFinancialAccounts();
-            const baseVouchers =
-              Array.isArray(parsed.journalVouchers) && parsed.journalVouchers.length > 0
-                ? parsed.journalVouchers
-                : buildVouchersForExistingInvoices(parsed.invoices ?? [], finAccounts);
-            const { newVouchers, txLinks } = buildVouchersForUnlinkedTransactions(
-              parsed.transactions ?? [],
-              baseVouchers,
-              finAccounts
-            );
-            const allVouchers = [...newVouchers, ...baseVouchers];
-            const patchedInvoices = (parsed.invoices ?? []).map((inv) => {
-              if (inv.journalVoucherId) return inv;
-              const match = allVouchers.find((v) => v.linkedInvoiceId === inv.id);
-              return match
-                ? { ...inv, journalVoucherId: match.id, journalVoucherNumber: match.voucherNumber }
-                : inv;
-            });
-            const patchedTransactions = (parsed.transactions ?? []).map((tx) => {
-              if (tx.journalVoucherId) return tx;
-              const direct = txLinks.get(tx.id);
-              if (direct) {
-                return { ...tx, journalVoucherId: direct.id, journalVoucherNumber: direct.number };
-              }
-              if (tx.linkedInvoiceId) {
-                const invVoucher = allVouchers.find((v) => v.linkedInvoiceId === tx.linkedInvoiceId);
-                if (invVoucher) {
-                  return {
-                    ...tx,
-                    journalVoucherId: invVoucher.id,
-                    journalVoucherNumber: invVoucher.voucherNumber,
-                  };
-                }
-              }
-              return tx;
-            });
-            return {
-              invoices: patchedInvoices,
-              transactions: patchedTransactions,
-              journalVouchers: allVouchers,
-            };
-          })(),
-          accounts: (() => {
-            if (!Array.isArray(parsed.accounts) || parsed.accounts.length === 0) {
-              return createDefaultAccounts();
-            }
-            const migrated: AccountNode[] = parsed.accounts.map((acc) => {
-              const rawLevel = acc.level as string;
-              if (rawLevel === 'detail') {
-                return { ...acc, level: 'detail1' as const };
-              }
-              return acc;
-            });
-            const hasMultiDetail = migrated.some(
-              (a) => a.level === 'detail2' || a.level === 'detail3'
-            );
-            if (!hasMultiDetail) {
-              const existingIds = new Set(migrated.map((a) => a.id));
-              const extras = createDefaultAccounts().filter(
-                (a) =>
-                  (a.level === 'detail2' || a.level === 'detail3') &&
-                  !existingIds.has(a.id) &&
-                  (a.parentId === null ||
-                    existingIds.has(a.parentId) ||
-                    createDefaultAccounts().some((d) => d.id === a.parentId))
-              );
-              return [...migrated, ...extras];
-            }
-            return migrated;
-          })(),
-        };
+          }
+        }
+        return tx;
+      });
+      return {
+        invoices: patchedInvoices,
+        transactions: patchedTransactions,
+        journalVouchers: allVouchers,
+      };
+    })(),
+    accounts: (() => {
+      if (!Array.isArray(parsed.accounts) || parsed.accounts.length === 0) {
+        return createDefaultAccounts();
       }
-    }
-  } catch {
-    // Fallback to seed data if storage is unavailable or corrupted
+      const migrated: AccountNode[] = parsed.accounts.map((acc) => {
+        const rawLevel = acc.level as string;
+        if (rawLevel === 'detail') {
+          return { ...acc, level: 'detail1' as const };
+        }
+        return acc;
+      });
+      const hasMultiDetail = migrated.some(
+        (a) => a.level === 'detail2' || a.level === 'detail3'
+      );
+      if (!hasMultiDetail) {
+        const existingIds = new Set(migrated.map((a) => a.id));
+        const extras = createDefaultAccounts().filter(
+          (a) =>
+            (a.level === 'detail2' || a.level === 'detail3') &&
+            !existingIds.has(a.id) &&
+            (a.parentId === null ||
+              existingIds.has(a.parentId) ||
+              createDefaultAccounts().some((d) => d.id === a.parentId))
+        );
+        return [...migrated, ...extras];
+      }
+      return migrated;
+    })(),
+  };
+
+  return {
+    ...hydrated,
+    documentCounters: ensureDocumentCounters(hydrated),
+  };
+}
+
+function loadInitialStateResult(): InitialLoadResult {
+  const storage = typeof window !== 'undefined' ? window.localStorage : null;
+  const loaded = loadRawStoreStateSafely(storage, STORAGE_KEY);
+  if (loaded.status === 'ok') {
+    return {
+      state: hydrateParsedStoreState(loaded.parsed),
+      corrupted: null,
+    };
   }
-  return createSeedData();
+  if (loaded.status === 'corrupted') {
+    // Keep inert seed state in memory ONLY so hooks remain stable; persistence is strictly blocked until recovery.
+    return {
+      state: createSeedData(),
+      corrupted: { raw: loaded.raw, reason: loaded.reason },
+    };
+  }
+  const seeded = createSeedData();
+  return {
+    state: {
+      ...seeded,
+      documentCounters: ensureDocumentCounters(seeded),
+    },
+    corrupted: null,
+  };
 }
 
 export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<StoreState>(loadInitialState);
+  const [initialLoad] = useState<InitialLoadResult>(loadInitialStateResult);
+  const [state, setState] = useState<StoreState>(initialLoad.state);
+  const [corruptedData, setCorruptedData] = useState<{ raw: string; reason: string } | null>(
+    initialLoad.corrupted
+  );
+  const [isTabEditor, setIsTabEditor] = useState<boolean>(true);
+  const tabLockRef = React.useRef<TabEditLockController | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  useEffect(() => {
+    const controller = createTabEditLock((isEditor) => {
+      setIsTabEditor(isEditor);
+    });
+    tabLockRef.current = controller;
+    return () => {
+      controller.dispose();
+      tabLockRef.current = null;
+    };
+  }, []);
 
   const lastSaveErrorToastAt = React.useRef<number>(0);
   const stateRef = React.useRef<StoreState>(state);
@@ -857,6 +912,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   // Persist locally immediately AND enqueue diffs into durable offline outbox
   useEffect(() => {
+    // Never overwrite corrupted stored data or write from a secondary read-only tab
+    if (corruptedData || !isTabEditor) return;
     const t0 = performance.now();
     let payloadBytes = 0;
     try {
@@ -982,7 +1039,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     } else {
       prevSqlFpRef.current = nextBase;
     }
-  }, [state, firebaseUser, getOperatorName, scheduleFlush, scheduleSqlFlush]);
+  }, [state, firebaseUser, getOperatorName, scheduleFlush, scheduleSqlFlush, corruptedData, isTabEditor]);
 
   // Live multi-user listeners (active only when device has verified Firebase Auth session)
   useEffect(() => {
@@ -990,6 +1047,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setActiveListeners(0);
       return;
     }
+    void testConnection();
     const handleRemoteDelta = (delta: RemoteDelta) => {
       applyingRemoteRef.current = true;
       setRemoteUpdatesReceived((c) => c + delta.upserts.size + delta.deletes.length);
@@ -1405,16 +1463,13 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const paidAmount = normalizedSettlements.reduce((sum, s) => sum + s.amount, 0);
       const primarySettlement = normalizedSettlements[0];
 
-      const sameTypeCount = state.invoices.filter((i) => i.type === input.type).length;
       const prefix =
         input.type === 'sale'
           ? state.settings.salesPrefix?.trim() || 'ف-۱۴۰۵'
           : state.settings.purchasePrefix?.trim() || 'خ-۱۴۰۵';
-      const baseSeq =
-        input.type === 'sale'
-          ? state.settings.salesStartNumber || 2001
-          : state.settings.purchaseStartNumber || 1001;
-      const invoiceNumber = `${prefix}-${toPersianDigits(baseSeq + sameTypeCount)}`;
+      const counterKey = input.type === 'sale' ? 'sale_invoice' : 'purchase_invoice';
+      const allocatedInv = allocateNextDocumentNumber(state, counterKey, prefix);
+      const invoiceNumber = allocatedInv.number;
       const nowIso = new Date().toISOString();
       const invoiceId = generateId(input.type === 'sale' ? 'inv-s' : 'inv-p');
 
@@ -1530,6 +1585,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           quantityDelta: input.type === 'sale' ? -item.quantity : item.quantity,
           unitPrice: item.unitPrice,
           referenceNumber: invoiceNumber,
+          sourceDocumentId: invoiceId,
+          sourceDocumentType: 'invoice',
           serialNumbers: item.serialNumbers,
           size: item.size,
           color: item.color,
@@ -1601,10 +1658,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           );
           return {
             ...prod,
-            stock: Math.max(0, prod.stock + delta),
+            stock: prod.stock + delta,
             purchasePrice: latestPurchasePrice.get(prod.id) ?? prod.purchasePrice,
             ...variantPatch,
           };
+        });
+
+        const nextCounters = ensureDocumentCounters({
+          ...prev,
+          documentCounters: {
+            ...(prev.documentCounters ?? {}),
+            [counterKey]: Math.max(
+              prev.documentCounters?.[counterKey] ?? 0,
+              allocatedInv.nextCounters[counterKey]
+            ),
+          },
         });
 
         return {
@@ -1615,6 +1683,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           transactions: [...linkedTransactions, ...prev.transactions],
           journalVouchers: [voucher, ...prev.journalVouchers],
           invoiceAuditLogs: [createdAudit, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500),
+          documentCounters: nextCounters,
         };
       });
 
@@ -1627,6 +1696,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       state.contacts,
       state.products,
       state.invoices,
+      state.inventoryVouchers,
+      state.warehouseTransfers,
+      state.documentCounters,
       state.transactions,
       state.financialAccounts,
       state.journalVouchers.length,
@@ -1808,7 +1880,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           return {
             ...patched,
-            stock: Math.max(0, patched.stock + delta),
+            stock: patched.stock + delta,
           };
         });
 
@@ -1823,6 +1895,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             quantityDelta: updated.type === 'sale' ? -item.quantity : item.quantity,
             unitPrice: item.unitPrice,
             referenceNumber: updated.invoiceNumber,
+            sourceDocumentId: updated.id,
+            sourceDocumentType: 'invoice',
             serialNumbers: item.serialNumbers,
             size: item.size,
             color: item.color,
@@ -1846,12 +1920,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : jv
         );
 
+        const dupInvoiceNums = new Set(findDuplicateValues(prev.invoices.map((i) => i.invoiceNumber)));
+        const isExistingNumDup = dupInvoiceNums.has(toLatinDigits(existing.invoiceNumber.trim()));
+
         return {
           ...prev,
           products: updatedProducts,
           invoices: prev.invoices.map((inv) => (inv.id === id ? updated : inv)),
           stockMovements: [
-            ...prev.stockMovements.filter((m) => m.referenceNumber !== existing.invoiceNumber),
+            ...prev.stockMovements.filter(
+              (m) => !isMovementLinkedToDocument(m, existing.id, existing.invoiceNumber, isExistingNumDup)
+            ),
             ...nextMovements,
           ],
           journalVouchers: nextVouchers,
@@ -1900,9 +1979,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const deleteInvoice = useCallback(
-    (id: string) => {
+    (id: string): { ok: boolean; error?: string } => {
       const target = state.invoices.find((inv) => inv.id === id);
-      if (!target) return;
+      if (!target) return { ok: false, error: 'فاکتور مورد نظر یافت نشد.' };
+
+      const plan = computeInvoiceDeleteStockPlan({
+        invoice: target,
+        products: state.products,
+        allowNegativeStock: Boolean(state.settings.allowNegativeStock),
+      });
+      if (!plan.ok) {
+        notify(plan.error, 'error');
+        return { ok: false, error: plan.error };
+      }
+
       const sess = loadActiveSession();
       const operatorName =
         (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
@@ -1910,20 +2000,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const deletedLog = buildInvoiceDeletedLog(target, operatorName);
 
       setState((prev) => {
-        const reverseDelta = new Map<string, number>();
-        const itemsByProduct = new Map<string, InvoiceItem[]>();
-        for (const item of target.items) {
-          const delta = target.type === 'sale' ? item.quantity : -item.quantity;
-          reverseDelta.set(item.productId, (reverseDelta.get(item.productId) ?? 0) + delta);
-          const arr = itemsByProduct.get(item.productId) ?? [];
-          arr.push(item);
-          itemsByProduct.set(item.productId, arr);
-        }
+        const prevPlan = computeInvoiceDeleteStockPlan({
+          invoice: target,
+          products: prev.products,
+          allowNegativeStock: Boolean(prev.settings.allowNegativeStock),
+        });
+        if (!prevPlan.ok) return prev;
 
         const updatedProducts = prev.products.map((prod) => {
-          const delta = reverseDelta.get(prod.id);
-          if (delta === undefined) return prod;
-          const itemsForProd = itemsByProduct.get(prod.id) ?? [];
+          const nextStock = prevPlan.nextStockByProduct.get(prod.id);
+          if (nextStock === undefined) return prod;
+          const itemsForProd = prevPlan.itemsByProduct.get(prod.id) ?? [];
           const variantPatch = reverseInvoiceItemsFromProductVariants(
             prod,
             target.type,
@@ -1932,17 +2019,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           );
           return {
             ...prod,
-            stock: Math.max(0, prod.stock + delta),
+            stock: nextStock,
             ...variantPatch,
           };
         });
+
+        const dupInvoiceNums = new Set(findDuplicateValues(prev.invoices.map((i) => i.invoiceNumber)));
+        const isTargetNumDup = dupInvoiceNums.has(toLatinDigits(target.invoiceNumber.trim()));
 
         return {
           ...prev,
           products: updatedProducts,
           invoices: prev.invoices.filter((inv) => inv.id !== id),
           stockMovements: prev.stockMovements.filter(
-            (m) => m.referenceNumber !== target.invoiceNumber
+            (m) => !isMovementLinkedToDocument(m, id, target.invoiceNumber, isTargetNumDup)
           ),
           transactions: prev.transactions.filter((tx) => tx.linkedInvoiceId !== id),
           journalVouchers: prev.journalVouchers.filter((jv) => jv.linkedInvoiceId !== id),
@@ -1951,8 +2041,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       });
 
       notify(`فاکتور ${target.invoiceNumber} و سند حسابداری مرتبط ابطال و در لاگ ثبت شد.`, 'info');
+      return { ok: true };
     },
-    [state.invoices, state.users, notify]
+    [state.invoices, state.products, state.settings.allowNegativeStock, state.users, notify]
   );
 
   // ==================== Inventory Vouchers & Stocktaking ====================
@@ -1985,8 +2076,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const codingCfg = resolveAccountingCodingSettings(state.settings);
       const kindMeta = INVENTORY_VOUCHER_KIND_META[input.kind];
       const nowIso = new Date().toISOString();
-      const seq = (state.inventoryVouchers?.length ?? 0) + 1001;
-      const voucherNumber = `${kindMeta.direction === 'in' ? 'ر' : 'ح'}-${toPersianDigits(seq)}`;
+      const ivCounterKey =
+        kindMeta.direction === 'in' ? 'inventory_voucher_in' : 'inventory_voucher_out';
+      const ivPrefix = kindMeta.direction === 'in' ? 'ر' : 'ح';
+      const allocatedIv = allocateNextDocumentNumber(state, ivCounterKey, ivPrefix);
+      const voucherNumber = allocatedIv.number;
 
       const items: InventoryVoucherItem[] = [];
       let totalValue = 0;
@@ -2083,8 +2177,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         };
       }
 
+      const voucherId = generateId('iv');
       const voucher: InventoryVoucher = {
-        id: generateId('iv'),
+        id: voucherId,
         voucherNumber,
         kind: input.kind,
         date: input.date,
@@ -2122,6 +2217,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         quantityDelta: sign * it.quantity,
         unitPrice: it.unitCost,
         referenceNumber: voucherNumber,
+        sourceDocumentId: voucherId,
+        sourceDocumentType: 'inventory_voucher',
         journalVoucherId: jv?.id,
         journalVoucherNumber: jv?.voucherNumber,
         note: `${kindMeta.label} — ${wh.name}${input.notes ? ` (${input.notes})` : ''}`,
@@ -2134,6 +2231,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           deltaByProd.set(it.productId, (deltaByProd.get(it.productId) ?? 0) + sign * it.quantity);
         }
         const locKey = makeLocationKey(wh.id);
+        const nextCounters = ensureDocumentCounters({
+          ...prev,
+          documentCounters: {
+            ...(prev.documentCounters ?? {}),
+            [ivCounterKey]: Math.max(
+              prev.documentCounters?.[ivCounterKey] ?? 0,
+              allocatedIv.nextCounters[ivCounterKey]
+            ),
+          },
+        });
         return {
           ...prev,
           products: prev.products.map((p) => {
@@ -2149,6 +2256,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           inventoryVouchers: [voucher, ...(prev.inventoryVouchers ?? [])],
           stockMovements: [...prev.stockMovements, ...newMoves],
           journalVouchers: jv ? [jv, ...prev.journalVouchers] : prev.journalVouchers,
+          documentCounters: nextCounters,
         };
       });
 
@@ -2164,6 +2272,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       state.invoices,
       state.stockMovements,
       state.inventoryVouchers,
+      state.warehouseTransfers,
+      state.documentCounters,
       state.journalVouchers,
       state.accounts,
       state.users,
@@ -2184,6 +2294,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         for (const it of target.items) {
           revMap.set(it.productId, (revMap.get(it.productId) ?? 0) + reverseSign * it.quantity);
         }
+        const dupVoucherNums = new Set(
+          findDuplicateValues((prev.inventoryVouchers ?? []).map((v) => v.voucherNumber))
+        );
+        const isDup = dupVoucherNums.has(toLatinDigits(target.voucherNumber.trim()));
         return {
           ...prev,
           products: prev.products.map((p) => {
@@ -2198,7 +2312,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }),
           inventoryVouchers: (prev.inventoryVouchers ?? []).filter((v) => v.id !== id),
           stockMovements: prev.stockMovements.filter(
-            (m) => m.referenceNumber !== target.voucherNumber
+            (m) => !isMovementLinkedToDocument(m, id, target.voucherNumber, isDup)
           ),
           journalVouchers: target.journalVoucherId
             ? prev.journalVouchers.filter((jv) => jv.id !== target.journalVoucherId)
@@ -4301,7 +4415,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
       const transferId = generateId('trf');
       const nowIso = new Date().toISOString();
-      const transferNumber = getNextTransferNumber((state.warehouseTransfers ?? []).length);
+      const allocatedTrf = allocateNextDocumentNumber(state, 'warehouse_transfer', 'ح');
+      const transferNumber = allocatedTrf.number;
       const fromKey = makeLocationKey(fromWh.id, fromLoc?.id);
       const toKey = makeLocationKey(toWh.id, toLoc?.id);
 
@@ -4419,6 +4534,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         quantityDelta: shouldDeductSellable ? -it.quantity : it.quantity,
         unitPrice: it.unitCost,
         referenceNumber: transferNumber,
+        sourceDocumentId: transferId,
+        sourceDocumentType: 'warehouse_transfer',
         journalVoucherId: journalVoucher?.id,
         journalVoucherNumber: journalVoucher?.voucherNumber,
         note: `انتقال از ${fromWh.name}${fromLoc ? ` / ${fromLoc.name}` : ''} به ${toWh.name}${toLoc ? ` / ${toLoc.name}` : ''} (${WAREHOUSE_TRANSFER_REASON_LABELS[input.reason]})`,
@@ -4430,6 +4547,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         for (const it of builtItems) {
           qtyMap.set(it.productId, (qtyMap.get(it.productId) ?? 0) + it.quantity);
         }
+        const nextCounters = ensureDocumentCounters({
+          ...prev,
+          documentCounters: {
+            ...(prev.documentCounters ?? {}),
+            warehouse_transfer: Math.max(
+              prev.documentCounters?.warehouse_transfer ?? 0,
+              allocatedTrf.nextCounters.warehouse_transfer
+            ),
+          },
+        });
         return {
           ...prev,
           warehouseTransfers: [transfer, ...(prev.warehouseTransfers ?? [])],
@@ -4437,6 +4564,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           journalVouchers: journalVoucher
             ? [journalVoucher, ...prev.journalVouchers]
             : prev.journalVouchers,
+          documentCounters: nextCounters,
           products: prev.products.map((prod) => {
             const delta = qtyMap.get(prod.id);
             if (!delta) return prod;
@@ -4464,7 +4592,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       notify(`حواله انتقال ${transferNumber} با موفقیت ثبت شد.`);
       return { ok: true, transfer };
     },
-    [state.warehouses, state.products, state.warehouseTransfers, state.journalVouchers, notify]
+    [
+      state.warehouses,
+      state.products,
+      state.invoices,
+      state.inventoryVouchers,
+      state.warehouseTransfers,
+      state.documentCounters,
+      state.settings,
+      state.journalVouchers,
+      notify,
+    ]
   );
 
   const completeWarehouseTransfer = useCallback(
@@ -5407,21 +5545,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           notify('ساختار فایل پشتیبان نامعتبر است.', 'error');
           return false;
         }
-        const normalized = normalizeBranchesAndWarehouses(
-          parsed.branches,
-          Array.isArray(parsed.warehouses) && parsed.warehouses.length > 0
-            ? parsed.warehouses
-            : createDefaultWarehouses()
-        );
-        setState({
-          ...parsed,
-          branches: normalized.branches,
-          warehouses: normalized.warehouses,
-          warehouseTransfers: Array.isArray(parsed.warehouseTransfers)
-            ? parsed.warehouseTransfers
-            : [],
-          cashierShifts: Array.isArray(parsed.cashierShifts) ? parsed.cashierShifts : [],
-        });
+        const nextState = hydrateParsedStoreState(parsed);
+        setCorruptedData(null);
+        setState(nextState);
         notify('اطلاعات پشتیبان با موفقیت بازیابی شد.');
         return true;
       } catch {
@@ -5848,9 +5974,53 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
           return res;
         },
+        tabLock: {
+          isEditor: isTabEditor,
+          takeOver: () => {
+            tabLockRef.current?.takeOver();
+            notify('اجازه ویرایش به این تب منتقل شد.', 'info');
+          },
+        },
       }}
     >
-      {children}
+      {corruptedData ? (
+        <DataRecoveryScreen
+          rawData={corruptedData.raw}
+          reason={corruptedData.reason}
+          onRestoreBackup={(jsonText) => {
+            try {
+              const parsed = JSON.parse(jsonText) as StoreState;
+              if (
+                !parsed ||
+                !Array.isArray(parsed.contacts) ||
+                !Array.isArray(parsed.products) ||
+                !Array.isArray(parsed.invoices) ||
+                !Array.isArray(parsed.transactions)
+              ) {
+                return false;
+              }
+              const hydrated = hydrateParsedStoreState(parsed);
+              setCorruptedData(null);
+              setState(hydrated);
+              notify('اطلاعات پشتیبان با موفقیت بازیابی شد.');
+              return true;
+            } catch {
+              return false;
+            }
+          }}
+          onResetFresh={() => {
+            const seeded = createSeedData();
+            setCorruptedData(null);
+            setState({
+              ...seeded,
+              documentCounters: ensureDocumentCounters(seeded),
+            });
+            notify('برنامه با داده‌های تازه راه‌اندازی شد.', 'info');
+          }}
+        />
+      ) : (
+        children
+      )}
     </StoreContext.Provider>
   );
 };
