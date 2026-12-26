@@ -54,6 +54,9 @@ export interface CachedProductRow {
   id: string;
   sku: string;
   barcode?: string;
+  alternateBarcodes?: string[];
+  pluCode?: string;
+  isWeighted?: boolean;
   name: string;
   category: string;
   unit: string;
@@ -532,6 +535,22 @@ export class OfflineSyncCoordinator {
       contactsCount: snap.contacts.length,
       syncedAt: snap.fetchedAt,
     };
+  }
+
+  async saveCatalogCache(
+    products: CachedProductRow[],
+    contacts: CachedContactRow[],
+    syncedAt: string = new Date().toISOString()
+  ): Promise<void> {
+    await this.backend.replaceCatalog(products, contacts, syncedAt);
+  }
+
+  async getMeta<T = unknown>(key: string): Promise<T | undefined> {
+    return this.backend.getMeta<T>(key);
+  }
+
+  async setMeta<T = unknown>(key: string, value: T): Promise<void> {
+    await this.backend.setMeta<T>(key, value);
   }
 
   async getOfflineCatalog(): Promise<{

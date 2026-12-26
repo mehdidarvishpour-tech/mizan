@@ -82,6 +82,15 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
       return perms.opening_balances;
     case 'wordpress_store':
       return perms.settings_manage || perms.sales_view || perms.sales_create || perms.inventory_view;
+    case 'bot_integration':
+      return (
+        perms.settings_manage ||
+        perms.users_manage ||
+        perms.sales_create ||
+        perms.purchases_create ||
+        perms.treasury_receipt ||
+        perms.treasury_payment
+      );
     case 'system_control':
       return perms.settings_manage || perms.users_manage || perms.reports_profit || perms.accounting_coding;
   }

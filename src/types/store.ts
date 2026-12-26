@@ -1235,6 +1235,7 @@ export type ViewTab =
   | 'opening_balances'
   | 'users'
   | 'wordpress_store'
+  | 'bot_integration'
   | 'system_control';
 
 export interface NetworkAuditLogItem {

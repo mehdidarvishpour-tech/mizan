@@ -76,6 +76,8 @@ export interface OfflineCatalogSnapshot {
   }>;
 }
 
+export type OfflineCatalogProduct = OfflineCatalogSnapshot['products'][number];
+
 export interface OfflineTransferPackage {
   kind: 'mizan_offline_sales';
   version: 1;

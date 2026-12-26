@@ -84,10 +84,57 @@ import type { DocumentCommitInput } from './server/documentCommitService.ts';
 import sql from 'mssql';
 import { ErrorLogService } from './server/errorLogService.ts';
 import { classifyAndBuildMizanError } from './shared/mizanErrors.ts';
+import { parseSmartInvoiceInput } from './server/aiSmartEntry.ts';
+import { BotStore } from './server/botStore.ts';
+import { BotManager } from './server/botManager.ts';
+import { buildBotExcelTemplateBuffer } from './server/botExcel.ts';
+import {
+  BOT_PLATFORMS,
+  type BotPlatform,
+  canUserAccessDraftType,
+} from './shared/botTypes.ts';
 
 const errorLogService = new ErrorLogService({
   getPool: () => getActiveSqlPool(),
   sqlLib: sql,
+});
+
+const botStore = new BotStore();
+const botManager = new BotManager({
+  store: botStore,
+  resolveLiveUser: async (mizanUserId) => {
+    const authService = getActiveAuthService();
+    if (!authService) return null;
+    const users = await authService.listUsers();
+    const found = users.find((u) => u.id === mizanUserId);
+    if (!found) return null;
+    return {
+      isAdmin: found.isAdmin,
+      permissions: found.permissions,
+      active: found.isActive,
+      fullName: found.fullName,
+    };
+  },
+  onDraftCreated: (draft) => {
+    broadcastDataChanged({
+      entityType: 'bot_draft',
+      entityId: draft.id,
+      action: 'create',
+      officialNumber: draft.draftCode,
+      actorName: draft.mizanFullName,
+    });
+  },
+  onErrorHook: (platform, err) => {
+    void errorLogService.recordError(
+      {
+        code: 'NETWORK_DISCONNECTED',
+        stage: `دریافت پیام ربات (${platform})`,
+        cause: err.cause,
+        technicalDetail: `[${err.code}] ${err.title}: ${err.technicalDetail}`,
+      },
+      'server'
+    );
+  },
 });
 
 const DROPBOX_AUTHORIZE_URL = 'https://www.dropbox.com/oauth2/authorize';
@@ -1027,12 +1074,47 @@ app.post('/api/errors/flush-fallback', requireMizanAuth, requireMizanAdmin, asyn
   res.status(result.ok ? 200 : 503).json(result);
 });
 
+// ==================== Smart Voice & Photo Invoice Data Entry ====================
+
+app.post('/api/ai/parse-invoice-input', async (req: AuthedRequest, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+
+  // Require login when SQL Server authentication is configured and active;
+  // allow same-origin requests in standalone/preview mode before SQL setup.
+  const sqlStatus = await getSqlServerStatus().catch(() => null);
+  const authService = getActiveAuthService();
+  if (sqlStatus?.configured && sqlStatus?.connected && sqlStatus?.hasAdmin && authService) {
+    const token = extractAuthTokenFromRequest(req);
+    const verified = await authService.verifyToken(token).catch(() => null);
+    if (!verified) {
+      res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        error: 'برای استفاده از ورود هوشمند صدا و تصویر ابتدا وارد سیستم شوید.',
+      });
+      return;
+    }
+    req.mizanUser = verified.user;
+  }
+
+  const result = await parseSmartInvoiceInput(req.body || {});
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true, data: result.data });
+});
+
 // Protect all remaining /api/* endpoints with server-side authentication
 app.use('/api/dropbox', requireMizanAuth);
 app.use('/api/sql', requireMizanAuth);
 app.use('/api/updates', requireMizanAuth);
 app.use('/api/network', requireMizanAuth);
 app.use('/api/wordpress', requireMizanAuth);
+app.use('/api/bot', requireMizanAuth);
 
 // 1. Get Dropbox authorization URL and set browser-bound nonce cookie
 app.get('/api/dropbox/auth/url', (_req, res) => {
@@ -1743,6 +1825,357 @@ app.get('/api/wordpress/plugin.php', (req, res) => {
   res.send(php);
 });
 
+// ==================== Bale & Telegram Bot Data Entry ====================
+
+function parseBotPlatformParam(raw: string): BotPlatform | null {
+  return BOT_PLATFORMS.includes(raw as BotPlatform) ? (raw as BotPlatform) : null;
+}
+
+app.get('/api/bot/summary', (_req, res) => {
+  const summary = botStore.getSummary();
+  res.json({
+    ok: true,
+    platforms: botManager.getAllStatuses(),
+    counts: summary.counts,
+  });
+});
+
+app.get('/api/bot/config', requireMizanAdmin, (_req, res) => {
+  res.json({ ok: true, platforms: botManager.getAllStatuses() });
+});
+
+app.put('/api/bot/config/:platform', requireMizanAdmin, (req, res) => {
+  const platform = parseBotPlatformParam(req.params.platform);
+  if (!platform) {
+    res.status(400).json({ ok: false, error: 'پلتفرم ربات نامعتبر است.' });
+    return;
+  }
+  const body = (req.body || {}) as {
+    enabled?: boolean;
+    baseUrl?: string;
+    proxyUrl?: string;
+    pollTimeoutSec?: number;
+    token?: string;
+    clearToken?: boolean;
+  };
+  const updated = botStore.updatePlatformConfig(platform, {
+    enabled: body.enabled,
+    baseUrl: body.baseUrl,
+    proxyUrl: body.proxyUrl,
+    pollTimeoutSec: body.pollTimeoutSec,
+    token: body.token,
+    clearToken: body.clearToken,
+  });
+  if (!updated.ok) {
+    res.status(400).json({ ok: false, error: updated.error });
+    return;
+  }
+  botManager.syncPlatformLoop(platform);
+  res.json({ ok: true, config: botManager.getPublicPlatformStatus(platform) });
+});
+
+app.post('/api/bot/test/:platform', requireMizanAdmin, async (req, res) => {
+  const platform = parseBotPlatformParam(req.params.platform);
+  if (!platform) {
+    res.status(400).json({ ok: false, error: 'پلتفرم ربات نامعتبر است.' });
+    return;
+  }
+  const result = await botManager.testConnection(platform);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    config: botManager.getPublicPlatformStatus(platform),
+  });
+});
+
+app.post('/api/bot/poll/:platform', requireMizanAdmin, async (req, res) => {
+  const platform = parseBotPlatformParam(req.params.platform);
+  if (!platform) {
+    res.status(400).json({ ok: false, error: 'پلتفرم ربات نامعتبر است.' });
+    return;
+  }
+  const result = await botManager.pollOnce(platform, 0);
+  res.status(result.ok ? 200 : 400).json({
+    ...result,
+    config: botManager.getPublicPlatformStatus(platform),
+  });
+});
+
+app.post('/api/bot/catalog-sync', (req, res) => {
+  const body = (req.body || {}) as {
+    products?: Array<Record<string, unknown>>;
+    contacts?: Array<Record<string, unknown>>;
+  };
+  const products = (Array.isArray(body.products) ? body.products : []).slice(0, 5000).map((p) => ({
+    id: String(p.id || ''),
+    sku: String(p.sku || ''),
+    barcode: typeof p.barcode === 'string' ? p.barcode : undefined,
+    name: String(p.name || ''),
+    unit: String(p.unit || 'عدد'),
+    salePrice: Math.max(0, Number(p.salePrice) || 0),
+    purchasePrice: Math.max(0, Number(p.purchasePrice) || 0),
+    stock: Number(p.stock) || 0,
+  })).filter((p) => p.id && p.name);
+
+  const contacts = (Array.isArray(body.contacts) ? body.contacts : []).slice(0, 5000).map((c) => ({
+    id: String(c.id || ''),
+    code: String(c.code || ''),
+    name: String(c.name || ''),
+    role: String(c.role || 'customer'),
+    phone: typeof c.phone === 'string' ? c.phone : undefined,
+  })).filter((c) => c.id && c.name);
+
+  const updatedAt = new Date().toISOString();
+  botStore.updateCatalogSnapshot({ products, contacts, updatedAt });
+  res.json({ ok: true, productsCount: products.length, contactsCount: contacts.length, updatedAt });
+});
+
+app.get('/api/bot/excel-template', (_req, res) => {
+  const buf = buildBotExcelTemplateBuffer();
+  res.setHeader(
+    'Content-Type',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  );
+  res.setHeader('Content-Disposition', 'attachment; filename="mizan-bot-template.xlsx"');
+  res.send(buf);
+});
+
+app.get('/api/bot/pairing-codes', requireMizanAdmin, (_req, res) => {
+  res.json({ ok: true, codes: botStore.listPairingCodes() });
+});
+
+app.post('/api/bot/pairing-codes', requireMizanAdmin, async (req: AuthedRequest, res) => {
+  const admin = req.mizanUser!;
+  const body = (req.body || {}) as {
+    targetUserId?: string;
+    platformScope?: BotPlatform | 'any';
+    ttlMinutes?: number;
+  };
+  const authService = getActiveAuthService();
+  if (!authService) {
+    res.status(503).json({ ok: false, error: 'سرویس کاربران در دسترس نیست.' });
+    return;
+  }
+  const users = await authService.listUsers();
+  const target = users.find((u) => u.id === String(body.targetUserId || '').trim());
+  if (!target || !target.isActive) {
+    res.status(404).json({ ok: false, error: 'کاربر فعال انتخاب‌شده یافت نشد.' });
+    return;
+  }
+  const scope: BotPlatform | 'any' =
+    body.platformScope === 'bale' || body.platformScope === 'telegram'
+      ? body.platformScope
+      : 'any';
+  const created = botStore.createPairingCode({
+    targetUserId: target.id,
+    targetUsername: target.username,
+    targetFullName: target.fullName,
+    isAdmin: target.isAdmin,
+    permissions: target.permissions,
+    platformScope: scope,
+    ttlMinutes: Number(body.ttlMinutes) || 15,
+    createdByUserId: admin.id,
+    createdByName: admin.fullName,
+  });
+  res.json({ ok: true, code: created.code, record: created.record });
+});
+
+app.delete('/api/bot/pairing-codes/:id', requireMizanAdmin, (req, res) => {
+  const ok = botStore.revokePairingCode(req.params.id);
+  res.status(ok ? 200 : 404).json({ ok });
+});
+
+app.get('/api/bot/linked-users', requireMizanAdmin, (_req, res) => {
+  res.json({ ok: true, users: botStore.listLinkedUsers() });
+});
+
+app.patch('/api/bot/linked-users/:id', requireMizanAdmin, (req, res) => {
+  const body = (req.body || {}) as { active?: boolean };
+  const updated = botStore.setLinkedUserActive(req.params.id, Boolean(body.active));
+  if (!updated) {
+    res.status(404).json({ ok: false, error: 'کاربر متصل یافت نشد.' });
+    return;
+  }
+  res.json({ ok: true, user: updated });
+});
+
+app.delete('/api/bot/linked-users/:id', requireMizanAdmin, (req, res) => {
+  const ok = botStore.deleteLinkedUser(req.params.id);
+  res.status(ok ? 200 : 404).json({ ok });
+});
+
+app.get('/api/bot/drafts', (req: AuthedRequest, res) => {
+  const user = req.mizanUser!;
+  const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+  const type = typeof req.query.type === 'string' ? req.query.type : undefined;
+  const platform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
+  const all = botStore.listDrafts({ status, type, platform });
+  const visible = all.filter((d) => canUserAccessDraftType(user, d.type));
+  res.json({ ok: true, drafts: visible });
+});
+
+app.get('/api/bot/drafts/:id/attachment', (req: AuthedRequest, res) => {
+  const user = req.mizanUser!;
+  const draft = botStore.getDraftById(req.params.id);
+  if (!draft) {
+    res.status(404).json({ ok: false, error: 'پیش‌نویس یافت نشد.' });
+    return;
+  }
+  if (!canUserAccessDraftType(user, draft.type)) {
+    res.status(403).json({ ok: false, error: 'شما مجوز مشاهده این پیوست را ندارید.' });
+    return;
+  }
+  const att = botStore.getDraftAttachmentInfo(draft.id);
+  if (!att) {
+    res.status(404).json({ ok: false, error: 'فایل پیوست برای این پیش‌نویس موجود نیست.' });
+    return;
+  }
+  const safeMime = att.mimeType || 'application/octet-stream';
+  const isImage = ['image/jpeg', 'image/png', 'image/webp'].includes(safeMime.toLowerCase());
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Type', safeMime);
+  res.setHeader(
+    'Content-Disposition',
+    `${isImage ? 'inline' : 'attachment'}; filename="${att.fileName.replace(/["\r\n]/g, '_')}"`
+  );
+  res.sendFile(att.path);
+});
+
+app.patch('/api/bot/drafts/:id', (req: AuthedRequest, res) => {
+  const user = req.mizanUser!;
+  const existing = botStore.getDraftById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: 'پیش‌نویس یافت نشد.' });
+    return;
+  }
+  if (!canUserAccessDraftType(user, existing.type)) {
+    res.status(403).json({ ok: false, error: 'شما مجوز اصلاح این پیش‌نویس را ندارید.' });
+    return;
+  }
+  if (existing.status !== 'draft') {
+    res.status(400).json({ ok: false, error: 'فقط پیش‌نویس‌های در انتظار قابل اصلاح هستند.' });
+    return;
+  }
+  const body = (req.body || {}) as { summary?: string; payload?: Record<string, unknown> };
+  const updated = botStore.updateDraftContent(existing.id, {
+    summary: typeof body.summary === 'string' ? body.summary.slice(0, 300) : existing.summary,
+    payload: body.payload ? { ...existing.payload, ...body.payload } : existing.payload,
+  });
+  if (!updated) {
+    res.status(400).json({ ok: false, error: 'اصلاح پیش‌نویس ناموفق بود.' });
+    return;
+  }
+  res.json({ ok: true, draft: updated });
+});
+
+app.post('/api/bot/drafts/:id/approve', async (req: AuthedRequest, res) => {
+  const user = req.mizanUser!;
+  const existing = botStore.getDraftById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: 'پیش‌نویس یافت نشد.' });
+    return;
+  }
+  if (!canUserAccessDraftType(user, existing.type)) {
+    res.status(403).json({ ok: false, error: 'شما مجوز تأیید این نوع پیش‌نویس را ندارید.' });
+    return;
+  }
+  const body = (req.body || {}) as { officialDocumentNumber?: string };
+  const docNum = String(body.officialDocumentNumber || '').trim();
+  if (!docNum) {
+    res.status(400).json({ ok: false, error: 'شماره سند ثبت‌شده برای تأیید پیش‌نویس الزامی است.' });
+    return;
+  }
+  const updated = botStore.markDraftApproved(existing.id, {
+    officialDocumentNumber: docNum.slice(0, 80),
+    reviewedByUserId: user.id,
+    reviewedByName: user.fullName,
+  });
+  if (!updated) {
+    res.status(400).json({ ok: false, error: 'این پیش‌نویس قبلاً تعیین تکلیف شده است.' });
+    return;
+  }
+  botStore.appendAuditLog({
+    platform: updated.platform,
+    chatId: updated.chatId,
+    senderExternalName: updated.senderExternalName,
+    mizanUsername: user.username,
+    mizanFullName: user.fullName,
+    text: `تأیید پیش‌نویس ${updated.draftCode}`,
+    action: 'draft_approved',
+    result: `تأیید شد - شماره سند: ${docNum}`,
+    draftCode: updated.draftCode,
+    ok: true,
+  });
+  const notifyRes = await botManager.notifyDraftDecision(updated);
+  broadcastDataChanged({
+    entityType: 'bot_draft',
+    entityId: updated.id,
+    action: 'approved',
+    officialNumber: docNum,
+    actorName: user.fullName,
+  });
+  res.json({ ok: true, draft: botStore.getDraftById(updated.id), notified: notifyRes.ok });
+});
+
+app.post('/api/bot/drafts/:id/reject', async (req: AuthedRequest, res) => {
+  const user = req.mizanUser!;
+  const existing = botStore.getDraftById(req.params.id);
+  if (!existing) {
+    res.status(404).json({ ok: false, error: 'پیش‌نویس یافت نشد.' });
+    return;
+  }
+  if (!canUserAccessDraftType(user, existing.type)) {
+    res.status(403).json({ ok: false, error: 'شما مجوز رد این نوع پیش‌نویس را ندارید.' });
+    return;
+  }
+  const body = (req.body || {}) as { reason?: string };
+  const reason = String(body.reason || '').trim();
+  if (!reason) {
+    res.status(400).json({ ok: false, error: 'لطفاً دلیل رد پیش‌نویس را وارد کنید.' });
+    return;
+  }
+  const updated = botStore.markDraftRejected(existing.id, {
+    reason: reason.slice(0, 300),
+    reviewedByUserId: user.id,
+    reviewedByName: user.fullName,
+  });
+  if (!updated) {
+    res.status(400).json({ ok: false, error: 'این پیش‌نویس قبلاً تعیین تکلیف شده است.' });
+    return;
+  }
+  botStore.appendAuditLog({
+    platform: updated.platform,
+    chatId: updated.chatId,
+    senderExternalName: updated.senderExternalName,
+    mizanUsername: user.username,
+    mizanFullName: user.fullName,
+    text: `رد پیش‌نویس ${updated.draftCode}`,
+    action: 'draft_rejected',
+    result: `رد شد: ${reason}`,
+    draftCode: updated.draftCode,
+    ok: true,
+  });
+  const notifyRes = await botManager.notifyDraftDecision(updated);
+  broadcastDataChanged({
+    entityType: 'bot_draft',
+    entityId: updated.id,
+    action: 'update',
+    officialNumber: updated.draftCode,
+    actorName: user.fullName,
+  });
+  res.json({ ok: true, draft: botStore.getDraftById(updated.id), notified: notifyRes.ok });
+});
+
+app.get('/api/bot/audit-logs', requireMizanAdmin, (req, res) => {
+  const limit = Number(req.query.limit) || 150;
+  const platform = typeof req.query.platform === 'string' ? req.query.platform : undefined;
+  res.json({ ok: true, logs: botStore.listAuditLogs(limit, platform) });
+});
+
+app.get('/api/bot/errors', requireMizanAdmin, (req, res) => {
+  const limit = Number(req.query.limit) || 100;
+  res.json({ ok: true, errors: botStore.listErrors(limit) });
+});
+
 async function startServer() {
   const netCfg = loadNetworkModeConfig();
   const port = Number(process.env['PORT'] || netCfg.port || 3000);
@@ -1800,6 +2233,11 @@ async function startServer() {
   httpServer.listen(port, host, () => {
     const proto = tlsCreds ? 'https' : 'http';
     console.log(`Server listening on ${proto}://${host}:${port} (${netCfg.edition} edition)`);
+    try {
+      botManager.startAllEnabled();
+    } catch {
+      // Bot startup failure must never interrupt main Mizan server
+    }
   });
 }
 

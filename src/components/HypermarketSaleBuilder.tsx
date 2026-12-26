@@ -7,7 +7,9 @@ import {
   Check,
   CreditCard,
   Delete,
+  ImagePlus,
   Maximize2,
+  Mic,
   Minimize2,
   Minus,
   PauseCircle,
@@ -34,6 +36,11 @@ import { normalizeDigits } from '../utils/restaurant';
 import { Modal } from './Modal';
 import { InvoiceSettlementModal, type PendingInvoiceDraft } from './InvoiceSettlementModal';
 import { CameraBarcodeScanner, type CameraScanHitResult } from './CameraBarcodeScanner';
+import {
+  SmartMediaEntryModal,
+  type SmartMediaApplyPayload,
+  type SmartMediaMode,
+} from './SmartMediaEntryModal';
 
 const QUICK_PIN_STORAGE_KEY = 'mizan_hyper_quick_products_v1';
 const PARKED_CARTS_STORAGE_KEY = 'mizan_hyper_parked_carts_v1';
@@ -197,6 +204,8 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
   const [numpadBuffer, setNumpadBuffer] = useState('');
   const [settlementOpen, setSettlementOpen] = useState(false);
   const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
+  const [smartMediaOpen, setSmartMediaOpen] = useState(false);
+  const [smartMediaMode, setSmartMediaMode] = useState<SmartMediaMode>('voice');
   const [isExpanded, setIsExpanded] = useState(false);
   const [lastInvoice, setLastInvoice] = useState<Invoice | null>(null);
 
@@ -782,6 +791,20 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (settlementOpen || quickCustomerOpen) return;
+      if (e.key === 'F8') {
+        e.preventDefault();
+        setSmartMediaMode('voice');
+        setSmartMediaOpen((v) => !v);
+        return;
+      }
+      if (smartMediaOpen) {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setSmartMediaOpen(false);
+          focusBarcode();
+        }
+        return;
+      }
       if (e.key === 'F3') {
         e.preventDefault();
         setCameraScannerOpen((v) => !v);
@@ -822,6 +845,7 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
     settlementOpen,
     quickCustomerOpen,
     cameraScannerOpen,
+    smartMediaOpen,
     handleExpressCheckout,
   ]);
 
@@ -1029,10 +1053,36 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
                 onClick={() => setCameraScannerOpen(true)}
                 title="اسکن سریع بارکد با دوربین [F3]"
                 aria-label="اسکن سریع بارکد با دوربین"
-                className="inline-flex items-center gap-1.5 px-3.5 sm:px-4 py-3 text-xs font-extrabold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-3 text-xs font-extrabold text-white bg-teal-700 hover:bg-teal-800 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap shrink-0"
               >
                 <Camera className="w-4 h-4" />
-                <span className="hidden sm:inline">اسکن دوربین (F3)</span>
+                <span className="hidden sm:inline">بارکد (F3)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSmartMediaMode('voice');
+                  setSmartMediaOpen(true);
+                }}
+                title="ورود اقلام با ویس / صدا [F8]"
+                aria-label="ورود اقلام با ویس"
+                className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-3 text-xs font-extrabold text-indigo-900 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap shrink-0"
+              >
+                <Mic className="w-4 h-4 text-indigo-700" />
+                <span className="hidden md:inline">ویس (F8)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setSmartMediaMode('photo');
+                  setSmartMediaOpen(true);
+                }}
+                title="ورود اقلام با عکس لیست یا رسید"
+                aria-label="ورود اقلام با عکس"
+                className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-3 text-xs font-extrabold text-amber-900 bg-amber-50 border border-amber-200 hover:bg-amber-100 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap shrink-0"
+              >
+                <ImagePlus className="w-4 h-4 text-amber-700" />
+                <span className="hidden md:inline">عکس</span>
               </button>
             </form>
 
@@ -1687,6 +1737,46 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
         }}
         onScanCode={handleCameraScan}
         soundEnabled={s.hyperBeepOnScan !== false}
+      />
+
+      {/* Voice & Photo Smart Data Entry Modal */}
+      <SmartMediaEntryModal
+        open={smartMediaOpen}
+        initialMode={smartMediaMode}
+        invoiceType="sale"
+        products={state.products}
+        contacts={eligibleBuyers}
+        allowNegativeStock={s.allowNegativeStock}
+        onClose={() => {
+          setSmartMediaOpen(false);
+          focusBarcode();
+        }}
+        onApply={(payload: SmartMediaApplyPayload) => {
+          let addedCount = 0;
+          let skippedCount = 0;
+          for (const line of payload.items) {
+            const ok = addProduct(line.product, line.quantity, line.unitPrice, { silent: true });
+            if (ok) addedCount += 1;
+            else skippedCount += 1;
+          }
+          if (payload.contactId) setContactId(payload.contactId);
+          if (payload.discountAmount && payload.discountAmount > 0) {
+            setDiscountMode('amount');
+            setDiscountValue(String(payload.discountAmount));
+          }
+          if (addedCount > 0) {
+            if (s.hyperBeepOnScan !== false) playTone('ok');
+            notify(
+              skippedCount > 0
+                ? `${toPersianDigits(addedCount)} قلم اضافه شد (${toPersianDigits(skippedCount)} قلم به‌دلیل نبود موجودی رد شد).`
+                : `${toPersianDigits(addedCount)} قلم از ورودی هوشمند به سبد فروش اضافه شد.`,
+              'success'
+            );
+          } else if (skippedCount > 0) {
+            if (s.hyperBeepOnScan !== false) playTone('error');
+            setError('موجودی اقلام انتخاب‌شده به اتمام رسیده است.');
+          }
+        }}
       />
     </div>
   );

@@ -51,6 +51,7 @@ import {
   Wifi,
   WifiOff,
   X,
+  Bot,
 } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import type { Invoice, ReportCategory, TransactionType, ViewTab } from './types/store';
@@ -110,6 +111,7 @@ import { LabelsAndTagsStudioView } from './components/LabelsAndTagsStudioView';
 import { IndustryModulesView } from './components/IndustryModulesView';
 import { VoucherCodingSettingsView } from './components/VoucherCodingSettingsView';
 import { WordPressStoreView } from './components/WordPressStoreView';
+import { BotIntegrationView } from './components/BotIntegrationView';
 import {
   type AdminCommandEvent,
   type NetworkControlClientState,
@@ -137,6 +139,7 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'purchases', label: 'فاکتور خرید', icon: ShoppingCart },
   { id: 'industry_modules', label: 'ماژول‌های تخصصی اصناف', icon: Store },
   { id: 'wordpress_store', label: 'فروشگاه اینترنتی وردپرس', icon: Globe },
+  { id: 'bot_integration', label: 'ربات بله و تلگرام', icon: Bot },
 ];
 
 const MASTER_DATA_ITEMS: NavItem[] = [
@@ -257,6 +260,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   industry_modules: 'ماژول‌های تخصصی اصناف (فروشگاهی، هایپرمارکت، رستوران، تولیدی)',
   voucher_coding: 'تنظیمات سند حسابداری و اتصال کدینگ به عملیات',
   wordpress_store: 'فروشگاه اینترنتی وردپرس / ووکامرس (ارسال کالا و دریافت سفارش)',
+  bot_integration: 'ورود اطلاعات با ربات بله و تلگرام (پیش‌نویس و تأیید)',
 };
 
 const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
@@ -284,6 +288,7 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   industry_modules: { label: 'ماژول اصناف', icon: Store },
   voucher_coding: { label: 'تنظیمات سند', icon: GitBranch },
   wordpress_store: { label: 'فروشگاه وردپرس', icon: Globe },
+  bot_integration: { label: 'ربات پیام‌رسان', icon: Bot },
 };
 
 const OPEN_TABS_STORAGE_PREFIX = 'mizan_open_tabs_v2_';
@@ -2141,7 +2146,7 @@ const StoreWorkspace: React.FC = () => {
                 );
                 break;
               case 'offline_pos':
-                content = <OfflineSalesView />;
+                content = <OfflineSalesView offlineCoordinator={offlineCoordinator} />;
                 break;
               case 'purchases':
                 content = (
@@ -2300,6 +2305,9 @@ const StoreWorkspace: React.FC = () => {
                 break;
               case 'wordpress_store':
                 content = <WordPressStoreView />;
+                break;
+              case 'bot_integration':
+                content = <BotIntegrationView isAdmin={effectiveIsAdmin} />;
                 break;
               default:
                 break;

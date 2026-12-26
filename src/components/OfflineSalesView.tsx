@@ -3,9 +3,11 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
+  Camera,
   Check,
   CheckCircle2,
   ClipboardCopy,
+  Clock,
   CloudOff,
   Database,
   Edit3,
@@ -69,6 +71,23 @@ import {
   saveOfflineQueue,
   saveSyncWebhookUrl,
 } from '../utils/offlineSales';
+import { CameraBarcodeScanner, type CameraScanHitResult } from './CameraBarcodeScanner';
+import {
+  type CachedProductRow,
+  OFFLINE_PENDING_PRINT_LABEL,
+  type OfflineQueueItem,
+  type OfflineSyncCoordinator,
+} from '../utils/offlineQueueDb';
+import {
+  addOrIncrementOfflineCartItem,
+  cachedRowToCatalogProduct,
+  isDraftMeaningful,
+  mapContactsToCachedRows,
+  mapProductsToCachedRows,
+  matchBarcodeInCachedProducts,
+  MOBILE_OFFLINE_DRAFT_KEY,
+  type MobileOfflineInvoiceDraft,
+} from '../utils/offlineMobileBarcode';
 
 type OfflineSubTab = 'pos' | 'queue' | 'receive';
 
@@ -100,17 +119,25 @@ function getDefaultAccountForPayMethod(
   return chosen ? { id: chosen.id, name: chosen.name } : {};
 }
 
-export const OfflineSalesView: React.FC = () => {
+interface OfflineSalesViewProps {
+  offlineCoordinator?: OfflineSyncCoordinator;
+}
+
+export const OfflineSalesView: React.FC<OfflineSalesViewProps> = ({ offlineCoordinator }) => {
   const { state, createInvoice, addContact, notify } = useStore();
   const isOnline = useOnlineStatus();
 
   const [activeSubTab, setActiveSubTab] = useState<OfflineSubTab>('pos');
   const [queue, setQueue] = useState<OfflineSaleInvoice[]>(() => loadOfflineQueue());
+  const [idbQueue, setIdbQueue] = useState<OfflineQueueItem[]>([]);
+  const [isFlushingIdb, setIsFlushingIdb] = useState(false);
   const [syncedIds, setSyncedIds] = useState<Set<string>>(() => loadSyncedOfflineIds());
   const [deviceLabel, setDeviceLabel] = useState<string>(() => loadDeviceLabel());
   const [editingDevice, setEditingDevice] = useState(false);
 
-  // Catalog snapshot (always seeded/fallback from live store state)
+  // Catalog snapshot backed by IndexedDB when offlineCoordinator is attached
+  const [idbProducts, setIdbProducts] = useState<CachedProductRow[]>([]);
+  const [catalogLastUpdatedAt, setCatalogLastUpdatedAt] = useState<string | null>(null);
   const [catalogSnapshot, setCatalogSnapshot] = useState<OfflineCatalogSnapshot>(() => {
     const saved = loadCatalogSnapshot();
     if (saved) return saved;
@@ -134,6 +161,11 @@ export const OfflineSalesView: React.FC = () => {
   const [showQuickContact, setShowQuickContact] = useState(false);
   const [contactSearch, setContactSearch] = useState('');
   const [showCheckoutOnMobile, setShowCheckoutOnMobile] = useState(false);
+  const [mobileScanOpen, setMobileScanOpen] = useState(false);
+  const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
+  const [draftRestored, setDraftRestored] = useState(false);
+  const draftLoadedRef = useRef(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Queue / Sync state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -162,25 +194,222 @@ export const OfflineSalesView: React.FC = () => {
   const transferFileRef = useRef<HTMLInputElement | null>(null);
   const catalogFileRef = useRef<HTMLInputElement | null>(null);
 
+  const reloadIdbQueue = async () => {
+    if (!offlineCoordinator) return;
+    try {
+      const items = await offlineCoordinator.listAll();
+      setIdbQueue(items.filter((i) => i.opType === 'invoice_create').sort((a, b) => b.seq - a.seq));
+    } catch {
+      // ignore read errors when IndexedDB is unavailable
+    }
+  };
+
+  // Initial load: IndexedDB catalog + shared offline queue + unfinished draft recovery
   useEffect(() => {
-    const refreshSynced = () => setSyncedIds(loadSyncedOfflineIds());
+    const refreshSynced = () => {
+      setSyncedIds(loadSyncedOfflineIds());
+      void reloadIdbQueue();
+    };
     window.addEventListener('focus', refreshSynced);
-    return () => window.removeEventListener('focus', refreshSynced);
-  }, []);
+
+    if (!offlineCoordinator) {
+      draftLoadedRef.current = true;
+      return () => window.removeEventListener('focus', refreshSynced);
+    }
+
+    let cancelled = false;
+    void (async () => {
+      try {
+        const [catalog, draft, allQ] = await Promise.all([
+          offlineCoordinator.getOfflineCatalog(),
+          offlineCoordinator.getMeta<MobileOfflineInvoiceDraft | null>(MOBILE_OFFLINE_DRAFT_KEY),
+          offlineCoordinator.listAll(),
+        ]);
+        if (cancelled) return;
+
+        setIdbQueue(allQ.filter((i) => i.opType === 'invoice_create').sort((a, b) => b.seq - a.seq));
+
+        if (catalog.products.length > 0) {
+          setIdbProducts(catalog.products);
+          setCatalogLastUpdatedAt(catalog.lastSyncedAt);
+          setCatalogSnapshot((prev) => ({
+            ...prev,
+            exportedAt: catalog.lastSyncedAt || prev.exportedAt,
+            products: catalog.products.map(cachedRowToCatalogProduct),
+            contacts:
+              catalog.contacts.length > 0
+                ? catalog.contacts.map((c) => ({
+                    id: c.id,
+                    code: c.code,
+                    name: c.fullName,
+                    role: (c.contactType as 'buyer' | 'seller' | 'both') || 'buyer',
+                    phone: c.phone || c.mobile || '',
+                  }))
+                : prev.contacts,
+          }));
+        } else if (state.products.length > 0) {
+          const cachedProds = mapProductsToCachedRows(state.products);
+          const cachedContacts = mapContactsToCachedRows(state.contacts);
+          const nowIso = new Date().toISOString();
+          await offlineCoordinator.saveCatalogCache(cachedProds, cachedContacts, nowIso);
+          if (!cancelled) {
+            setIdbProducts(cachedProds);
+            setCatalogLastUpdatedAt(nowIso);
+          }
+        }
+
+        if (draft && isDraftMeaningful(draft)) {
+          setEditingOfflineId(draft.editingOfflineId);
+          setDate(draft.date || todayISODate());
+          setCart(Array.isArray(draft.cart) ? draft.cart : []);
+          setOrderDiscount(draft.orderDiscount || '0');
+          setPayOption(draft.payOption || 'cash');
+          setNotes(draft.notes || '');
+          setSelectedContactId(draft.selectedContactId || '');
+          setCustomContactName(draft.customContactName || 'مشتری حضوری (آفلاین)');
+          setCustomContactPhone(draft.customContactPhone || '');
+          setDraftRestored(true);
+        }
+      } catch {
+        // Fallback smoothly to in-memory/localStorage snapshot if IndexedDB fails
+      } finally {
+        if (!cancelled) draftLoadedRef.current = true;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', refreshSynced);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offlineCoordinator]);
+
+  // Persist unfinished draft invoice to IndexedDB on every change & background/lock events
+  const latestDraftRef = useRef<MobileOfflineInvoiceDraft | null>(null);
+  latestDraftRef.current = {
+    editingOfflineId,
+    date,
+    cart,
+    orderDiscount,
+    payOption,
+    notes,
+    selectedContactId,
+    customContactName,
+    customContactPhone,
+    updatedAt: new Date().toISOString(),
+  };
+
+  useEffect(() => {
+    if (!offlineCoordinator || !draftLoadedRef.current) return;
+    const draft = latestDraftRef.current;
+    const timer = window.setTimeout(() => {
+      if (isDraftMeaningful(draft)) {
+        void offlineCoordinator.setMeta(MOBILE_OFFLINE_DRAFT_KEY, draft).catch(() => {});
+      } else {
+        void offlineCoordinator.setMeta(MOBILE_OFFLINE_DRAFT_KEY, null).catch(() => {});
+      }
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [
+    offlineCoordinator,
+    editingOfflineId,
+    date,
+    cart,
+    orderDiscount,
+    payOption,
+    notes,
+    selectedContactId,
+    customContactName,
+    customContactPhone,
+  ]);
+
+  useEffect(() => {
+    if (!offlineCoordinator) return;
+    const flushDraftNow = () => {
+      if (!draftLoadedRef.current) return;
+      const draft = latestDraftRef.current;
+      if (isDraftMeaningful(draft)) {
+        void offlineCoordinator.setMeta(MOBILE_OFFLINE_DRAFT_KEY, draft).catch(() => {});
+      }
+    };
+    const onVis = () => {
+      if (document.hidden) flushDraftNow();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', flushDraftNow);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', flushDraftNow);
+    };
+  }, [offlineCoordinator]);
 
   const persistQueue = (next: OfflineSaleInvoice[]) => {
     setQueue(next);
     saveOfflineQueue(next);
   };
 
-  const refreshCatalogFromMain = () => {
+  const refreshCatalogFromMain = async () => {
+    if (offlineCoordinator && isOnline) {
+      try {
+        const info = await offlineCoordinator.refreshCatalogCache();
+        const freshCatalog = await offlineCoordinator.getOfflineCatalog();
+        setIdbProducts(freshCatalog.products);
+        setCatalogLastUpdatedAt(freshCatalog.lastSyncedAt || info.syncedAt);
+        setCatalogSnapshot((prev) => ({
+          ...prev,
+          exportedAt: freshCatalog.lastSyncedAt || info.syncedAt,
+          products: freshCatalog.products.map(cachedRowToCatalogProduct),
+          contacts: freshCatalog.contacts.map((c) => ({
+            id: c.id,
+            code: c.code,
+            name: c.fullName,
+            role: (c.contactType as 'buyer' | 'seller' | 'both') || 'buyer',
+            phone: c.phone || c.mobile || '',
+          })),
+        }));
+        notify(
+          `کاتالوگ محلی IndexedDB به‌روزرسانی شد (${toPersianDigits(info.productsCount)} کالا).`,
+          'success'
+        );
+        return;
+      } catch {
+        // Fallback to caching current main store snapshot when server SQL endpoint isn't configured
+      }
+    }
+
     const fresh = buildCatalogSnapshot(state.products, state.contacts, state.settings);
     saveCatalogSnapshot(fresh);
     setCatalogSnapshot(fresh);
+    const cachedProds = mapProductsToCachedRows(state.products);
+    const cachedContacts = mapContactsToCachedRows(state.contacts);
+    const nowIso = new Date().toISOString();
+    setIdbProducts(cachedProds);
+    setCatalogLastUpdatedAt(nowIso);
+    if (offlineCoordinator) {
+      await offlineCoordinator.saveCatalogCache(cachedProds, cachedContacts, nowIso).catch(() => {});
+    }
     notify(
       `کاتالوگ آفلاین بروزرسانی شد (${toPersianDigits(fresh.products.length)} کالا و ${toPersianDigits(fresh.contacts.length)} مشتری).`,
       'success'
     );
+  };
+
+  const handleFlushSharedOfflineQueue = async () => {
+    if (!offlineCoordinator || isFlushingIdb) return;
+    setIsFlushingIdb(true);
+    try {
+      const res = await offlineCoordinator.flushPending();
+      await reloadIdbQueue();
+      if (res.sent.length > 0) {
+        notify(res.sent[res.sent.length - 1].message, 'success');
+      } else if (res.stoppedOffline) {
+        notify('سرور یا دیتابیس در دسترس نیست؛ فاکتورها در صف آفلاین محفوظ ماندند.', 'info');
+      } else if (res.rejected.length > 0) {
+        notify(`${toPersianDigits(res.rejected.length)} فاکتور توسط سرور رد شد.`, 'error');
+      }
+    } finally {
+      setIsFlushingIdb(false);
+    }
   };
 
   const categories = useMemo(() => {
@@ -227,6 +456,11 @@ export const OfflineSalesView: React.FC = () => {
     return { subtotal, discount: clampedDiscount, taxPercent, taxAmount, totalAmount, totalQty };
   }, [cart, orderDiscount, catalogSnapshot.taxEnabled, catalogSnapshot.defaultTaxPercent]);
 
+  const idbPendingCount = useMemo(
+    () => idbQueue.filter((inv) => inv.status === 'pending' || inv.status === 'syncing').length,
+    [idbQueue]
+  );
+
   const pendingInvoices = useMemo(
     () => queue.filter((inv) => inv.status === 'pending' || inv.status === 'error'),
     [queue]
@@ -237,35 +471,70 @@ export const OfflineSalesView: React.FC = () => {
     [queue]
   );
 
-  const addProductToCart = (product: OfflineCatalogSnapshot['products'][number]) => {
-    setCart((prev) => {
-      const idx = prev.findIndex((item) => item.productId === product.id);
-      if (idx >= 0) {
-        const next = [...prev];
-        const existing = next[idx];
-        const qty = existing.quantity + 1;
-        next[idx] = {
-          ...existing,
-          quantity: qty,
-          lineTotal: Math.max(0, qty * existing.unitPrice - existing.lineDiscount),
-        };
-        return next;
-      }
-      return [
-        ...prev,
-        {
-          productId: product.id,
-          productName: product.name,
-          sku: product.sku,
-          barcode: product.barcode,
-          unit: product.unit,
-          quantity: 1,
-          unitPrice: product.salePrice,
-          lineDiscount: 0,
-          lineTotal: product.salePrice,
-        },
-      ];
+  const totalPendingBadge = pendingInvoices.length + idbPendingCount;
+
+  const addProductToCart = (
+    product: OfflineCatalogSnapshot['products'][number],
+    qtyToAdd = 1,
+    unitPriceOverride?: number
+  ) => {
+    setCart((prev) => addOrIncrementOfflineCartItem(prev, product, qtyToAdd, unitPriceOverride));
+  };
+
+  const activeCachedProductsForScan = useMemo<CachedProductRow[]>(() => {
+    if (idbProducts.length > 0) return idbProducts;
+    return catalogSnapshot.products.map((p) => ({
+      id: p.id,
+      sku: p.sku,
+      barcode: p.barcode,
+      name: p.name,
+      category: p.category,
+      unit: p.unit,
+      purchasePrice: 0,
+      salePrice: p.salePrice,
+      stock: p.stock,
+      minStock: 0,
+      rowVersionHex: '',
+    }));
+  }, [idbProducts, catalogSnapshot.products]);
+
+  const handleOfflineCameraScan = (rawCode: string, scanMultiplier: number): CameraScanHitResult => {
+    const matched = matchBarcodeInCachedProducts(rawCode, activeCachedProductsForScan, {
+      scaleEnabled: state.settings.scaleEnabled,
+      scalePrefix: state.settings.scaleBarcodePrefix,
+      scaleWeightDigits: state.settings.scaleWeightDigits,
+      scaleMode: state.settings.scaleBarcodeMode,
     });
+
+    if (!matched) {
+      setUnknownBarcode(rawCode.trim());
+      return {
+        ok: false,
+        code: rawCode.trim(),
+        label: 'بارکد در کاتالوگ محلی یافت نشد',
+        sublabel: 'تعریف کالای جدید فقط آنلاین',
+      };
+    }
+
+    setUnknownBarcode(null);
+    const catalogProd = cachedRowToCatalogProduct(matched.product);
+    const finalQty = Number((matched.quantity * Math.max(1, scanMultiplier)).toFixed(3));
+    addProductToCart(catalogProd, finalQty, matched.unitPriceOverride);
+    const priceLabel = formatToman(matched.unitPriceOverride ?? catalogProd.salePrice);
+    const stockNote = `موجودی: ${toPersianDigits(catalogProd.stock)}`;
+    return {
+      ok: true,
+      code: rawCode.trim(),
+      label: catalogProd.name,
+      sublabel: `${priceLabel} · ${stockNote}`,
+    };
+  };
+
+  const handleUnknownBarcodeManualSearch = (code: string) => {
+    setMobileScanOpen(false);
+    setShowCheckoutOnMobile(false);
+    setSearchQuery(code);
+    window.setTimeout(() => searchInputRef.current?.focus(), 60);
   };
 
   const updateCartItemQty = (productId: string, nextQty: number) => {
@@ -306,15 +575,21 @@ export const OfflineSalesView: React.FC = () => {
     if (e.key !== 'Enter') return;
     const raw = normalizeDigits(searchQuery.trim());
     if (!raw) return;
-    const exact = catalogSnapshot.products.find(
-      (p) =>
-        (p.barcode && normalizeDigits(p.barcode) === raw) ||
-        normalizeDigits(p.sku).toLowerCase() === raw.toLowerCase()
-    );
-    if (exact) {
-      addProductToCart(exact);
+    const matched = matchBarcodeInCachedProducts(raw, activeCachedProductsForScan, {
+      scaleEnabled: state.settings.scaleEnabled,
+      scalePrefix: state.settings.scaleBarcodePrefix,
+      scaleWeightDigits: state.settings.scaleWeightDigits,
+      scaleMode: state.settings.scaleBarcodeMode,
+    });
+    if (matched) {
+      const prod = cachedRowToCatalogProduct(matched.product);
+      addProductToCart(prod, matched.quantity, matched.unitPriceOverride);
       setSearchQuery('');
-      notify(`«${exact.name}» به سبد آفلاین اضافه شد.`, 'info');
+      setUnknownBarcode(null);
+      notify(`«${prod.name}» به سبد آفلاین اضافه شد.`, 'info');
+    } else if (/^\d{4,}$/.test(raw)) {
+      setUnknownBarcode(raw);
+      notify(`بارکد «${raw}» در کاتالوگ محلی پیدا نشد.`, 'error');
     }
   };
 
@@ -330,6 +605,11 @@ export const OfflineSalesView: React.FC = () => {
     setShowQuickContact(false);
     setDate(todayISODate());
     setShowCheckoutOnMobile(false);
+    setUnknownBarcode(null);
+    setDraftRestored(false);
+    if (offlineCoordinator) {
+      void offlineCoordinator.setMeta(MOBILE_OFFLINE_DRAFT_KEY, null).catch(() => {});
+    }
   };
 
   const handleSaveOfflineInvoice = () => {
@@ -377,6 +657,59 @@ export const OfflineSalesView: React.FC = () => {
       return;
     }
 
+    // Primary path: enqueue into the shared IndexedDB offline queue (same queue as main app)
+    if (offlineCoordinator && !editingOfflineId) {
+      const payload = {
+        type: 'sale',
+        date,
+        contactId: selectedContact ? selectedContact.id : '',
+        contactName,
+        contactPhone,
+        deviceLabel,
+        items: cart.map((item) => ({
+          productId: item.productId,
+          productName: item.productName,
+          sku: item.sku,
+          barcode: item.barcode,
+          unit: item.unit,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          lineDiscount: item.lineDiscount,
+          lineTotal: item.lineTotal,
+        })),
+        subtotal: cartTotals.subtotal,
+        discount: cartTotals.discount,
+        taxPercent: cartTotals.taxPercent,
+        taxAmount: cartTotals.taxAmount,
+        totalAmount: cartTotals.totalAmount,
+        paidAmount,
+        paymentMethod: chosenPay.method,
+        notes: notes.trim() || undefined,
+      };
+      void offlineCoordinator
+        .enqueue('invoice_create', payload)
+        .then(async (queuedItem) => {
+          await reloadIdbQueue();
+          setMobileScanOpen(false);
+          resetBuilder();
+          notify(
+            `فاکتور ${queuedItem.tempNumber} با برچسب «${OFFLINE_PENDING_PRINT_LABEL}» در صف آفلاین ثبت شد.`,
+            'success'
+          );
+          if (isOnline) {
+            const flushRes = await offlineCoordinator.flushPending();
+            await reloadIdbQueue();
+            if (flushRes.sent.length > 0) {
+              notify(flushRes.sent[flushRes.sent.length - 1].message, 'success');
+            }
+          }
+        })
+        .catch(() => {
+          notify('ثبت در صف آفلاین IndexedDB ناموفق بود؛ لطفاً دوباره تلاش کنید.', 'error');
+        });
+      return;
+    }
+
     const newOfflineInv: OfflineSaleInvoice = {
       offlineId: createOfflineId(),
       localNumber: generateOfflineLocalNumber(queue),
@@ -399,6 +732,7 @@ export const OfflineSalesView: React.FC = () => {
     };
 
     persistQueue([newOfflineInv, ...queue]);
+    setMobileScanOpen(false);
     notify(`فاکتور آفلاین ${newOfflineInv.localNumber} با موفقیت در صف ذخیره شد.`, 'success');
     resetBuilder();
   };
@@ -829,8 +1163,11 @@ export const OfflineSalesView: React.FC = () => {
               )}
             </div>
             <span className="tabular-nums">
-              کاتالوگ آماده آفلاین: {toPersianDigits(catalogSnapshot.products.length)} کالا /{' '}
+              کاتالوگ محلی IndexedDB: {toPersianDigits(activeCachedProductsForScan.length)} کالا /{' '}
               {toPersianDigits(catalogSnapshot.contacts.length)} مشتری
+            </span>
+            <span className="tabular-nums text-slate-600 font-medium">
+              آخرین به‌روزرسانی: {formatOfflineTimestamp(catalogLastUpdatedAt || catalogSnapshot.exportedAt)}
             </span>
           </div>
         </div>
@@ -838,7 +1175,7 @@ export const OfflineSalesView: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
-            onClick={refreshCatalogFromMain}
+            onClick={() => void refreshCatalogFromMain()}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
             title="بروزرسانی کالاها و مشتریان از سیستم اصلی برای استفاده آفلاین"
           >
@@ -875,13 +1212,13 @@ export const OfflineSalesView: React.FC = () => {
         >
           <ArrowUpFromLine className="w-4 h-4 shrink-0" />
           <span className="truncate">صف انتظار و ارسال</span>
-          {pendingInvoices.length > 0 && (
+          {totalPendingBadge > 0 && (
             <span
               className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums leading-none ${
                 activeSubTab === 'queue' ? 'bg-white text-teal-800' : 'bg-amber-100 text-amber-800'
               }`}
             >
-              {toPersianDigits(pendingInvoices.length)}
+              {toPersianDigits(totalPendingBadge)}
             </span>
           )}
         </button>
@@ -907,10 +1244,40 @@ export const OfflineSalesView: React.FC = () => {
           <div
             className={`lg:col-span-7 space-y-3 ${showCheckoutOnMobile ? 'hidden lg:block' : 'block'}`}
           >
+            {/* Restored unfinished draft notice */}
+            {draftRestored && cart.length > 0 && (
+              <div className="bg-teal-50 border border-teal-200 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-teal-900">
+                <span className="font-semibold">
+                  پیش‌نویس فاکتور نیمه‌کاره از حافظه دستگاه بازیابی شد ({toPersianDigits(cartTotals.totalQty)} قلم).
+                </span>
+                <button
+                  type="button"
+                  onClick={resetBuilder}
+                  className="text-[11px] font-bold text-rose-700 hover:text-rose-800 whitespace-nowrap"
+                >
+                  پاک کردن
+                </button>
+              </div>
+            )}
+
+            {/* Big One-Handed Scan Button + Search Bar */}
             <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setUnknownBarcode(null);
+                  setMobileScanOpen(true);
+                }}
+                className="w-full py-3.5 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 active:scale-[0.98] text-white font-extrabold text-base shadow-sm flex items-center justify-center gap-2.5 transition-transform"
+              >
+                <Camera className="w-5 h-5" />
+                <span>اسکن بارکد با دوربین</span>
+              </button>
+
               <div className="relative">
                 <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
+                  ref={searchInputRef}
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
@@ -919,6 +1286,41 @@ export const OfflineSalesView: React.FC = () => {
                   className="w-full pr-9 pl-3 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-teal-600"
                 />
               </div>
+
+              {unknownBarcode && (
+                <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="flex items-start gap-2 text-amber-950">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold">
+                        بارکد <span dir="ltr" className="font-mono">{unknownBarcode}</span> در کاتالوگ محلی پیدا نشد.
+                      </div>
+                      <div className="text-[11px] text-amber-800 mt-0.5">
+                        {isOnline
+                          ? 'می‌توانید نام کالا را دستی جستجو کنید یا کالا را در بخش مدیریت کالاها تعریف نمایید.'
+                          : 'تعریف کالای جدید فقط در حالت آنلاین مجاز است؛ اکنون از جستجوی دستی استفاده کنید.'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleUnknownBarcodeManualSearch('')}
+                      className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                    >
+                      جستجوی دستی
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUnknownBarcode(null)}
+                      className="p-1.5 text-amber-700 hover:bg-amber-100 rounded-lg"
+                      aria-label="بستن پیام"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {categories.length > 0 && (
                 <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -1267,23 +1669,36 @@ export const OfflineSalesView: React.FC = () => {
           </div>
 
           {/* Mobile Sticky Bottom Bar */}
-          {!showCheckoutOnMobile && (
-            <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 p-3 shadow-lg flex items-center justify-between gap-3">
+          {!showCheckoutOnMobile && !mobileScanOpen && (
+            <div className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white border-t border-slate-200 p-2.5 shadow-lg flex items-center justify-between gap-2">
               <div className="min-w-0">
                 <div className="text-[11px] text-slate-500 tabular-nums">
-                  {toPersianDigits(cartTotals.totalQty)} قلم انتخاب شده
+                  {toPersianDigits(cartTotals.totalQty)} قلم
                 </div>
                 <div className="text-sm font-extrabold text-teal-800 tabular-nums truncate">
                   {formatToman(cartTotals.totalAmount)}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowCheckoutOnMobile(true)}
-                className="px-5 py-2.5 text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap shrink-0"
-              >
-                ادامه و ثبت فاکتور
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUnknownBarcode(null);
+                    setMobileScanOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2.5 text-sm font-extrabold text-white bg-slate-900 hover:bg-slate-800 active:scale-95 rounded-xl whitespace-nowrap"
+                >
+                  <Camera className="w-4 h-4" />
+                  <span>اسکن</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCheckoutOnMobile(true)}
+                  className="px-4 py-2.5 text-sm font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl whitespace-nowrap"
+                >
+                  ثبت فاکتور
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -1292,6 +1707,109 @@ export const OfflineSalesView: React.FC = () => {
       {/* TAB 2: Queue & Transfer */}
       {activeSubTab === 'queue' && (
         <div className="space-y-4">
+          {/* Shared IndexedDB Offline Queue (synced automatically when online) */}
+          {offlineCoordinator && (
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    صف مشترک آفلاین (IndexedDB) — {toPersianDigits(idbQueue.length)} فاکتور
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    هر فاکتور شناسه یکتا دارد تا در اتصال مجدد بدون ثبت تکراری ارسال شود. وضعیت تنها پس از تأیید سرور به «ارسال شد» تغییر می‌کند.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isFlushingIdb || idbPendingCount === 0}
+                  onClick={() => void handleFlushSharedOfflineQueue()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:bg-slate-300 rounded-lg whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {isFlushingIdb
+                      ? 'در حال ارسال...'
+                      : `ارسال صف (${toPersianDigits(idbPendingCount)})`}
+                  </span>
+                </button>
+              </div>
+
+              {idbQueue.length === 0 ? (
+                <div className="text-xs text-slate-500 bg-slate-50 border border-dashed border-slate-200 rounded-lg py-5 text-center">
+                  هنوز فاکتوری از موبایل در صف IndexedDB ثبت نشده است.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {idbQueue.slice(0, 30).map((qItem) => {
+                    const p = qItem.payload as {
+                      contactName?: string;
+                      totalAmount?: number;
+                      items?: unknown[];
+                    };
+                    return (
+                      <div
+                        key={qItem.operationId}
+                        className="rounded-lg border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {qItem.status === 'sent' ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                            ) : qItem.status === 'rejected' ? (
+                              <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                            ) : (
+                              <Clock className="w-4 h-4 text-amber-600 shrink-0" />
+                            )}
+                            <span className="font-bold text-slate-900 tabular-nums">
+                              {qItem.tempNumber}
+                            </span>
+                            <span
+                              className={`px-2 py-0.5 rounded text-[11px] font-bold border ${
+                                qItem.status === 'sent'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : qItem.status === 'rejected'
+                                    ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                    : 'bg-amber-50 text-amber-900 border-amber-200'
+                              }`}
+                            >
+                              {qItem.status === 'sent'
+                                ? 'ارسال شد'
+                                : qItem.status === 'rejected'
+                                  ? 'ردشده'
+                                  : qItem.status === 'syncing'
+                                    ? 'در حال ارسال'
+                                    : OFFLINE_PENDING_PRINT_LABEL}
+                            </span>
+                            {qItem.officialNumber && (
+                              <span className="text-emerald-800 font-bold tabular-nums">
+                                ← شماره اصلی: {qItem.officialNumber}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-3 tabular-nums">
+                            <span>مشتری: {p.contactName || 'حضوری'}</span>
+                            <span>
+                              اقلام: {toPersianDigits(Array.isArray(p.items) ? p.items.length : 0)}
+                            </span>
+                            <span className="font-bold text-teal-800">
+                              {formatToman(Number(p.totalAmount) || 0)}
+                            </span>
+                          </div>
+                          {qItem.error && (
+                            <div className="text-[11px] text-rose-700">{qItem.error}</div>
+                          )}
+                        </div>
+                        <span className="text-[10px] text-slate-400 tabular-nums">
+                          {formatOfflineTimestamp(qItem.sentAt || qItem.createdAt)}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Catalog Package Card */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
@@ -1805,6 +2323,144 @@ export const OfflineSalesView: React.FC = () => {
               >
                 <Share2 className="w-4 h-4" />
                 <span>اشتراک‌گذاری</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Portrait One-Handed Mobile Barcode Scanner Split View (reuses shared CameraBarcodeScanner) */}
+      {mobileScanOpen && (
+        <div
+          className="fixed inset-0 z-[80] bg-white flex flex-col overflow-hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="اسکن بارکد فاکتور فروش آفلاین موبایل"
+        >
+          {/* TOP: Shared CameraBarcodeScanner in docked portrait mode */}
+          <CameraBarcodeScanner
+            open={mobileScanOpen}
+            variant="docked"
+            defaultContinuous={true}
+            soundEnabled={state.settings.hyperBeepOnScan !== false}
+            onClose={() => setMobileScanOpen(false)}
+            onScanCode={handleOfflineCameraScan}
+            onManualSearch={handleUnknownBarcodeManualSearch}
+          />
+
+          {/* Catalog timestamp + unknown barcode inline strip */}
+          <div className="px-3 py-1.5 bg-slate-100 border-b border-slate-200 flex items-center justify-between gap-2 text-[10px] text-slate-600 shrink-0 tabular-nums">
+            <span className="truncate">
+              {isOnline ? 'متصل' : 'آفلاین'} · کاتالوگ محلی: {toPersianDigits(activeCachedProductsForScan.length)} کالا
+            </span>
+            <span className="truncate">
+              آخرین بروزرسانی: {formatOfflineTimestamp(catalogLastUpdatedAt || catalogSnapshot.exportedAt)}
+            </span>
+          </div>
+
+          {unknownBarcode && (
+            <div className="px-3 py-2 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-2 text-[11px] text-amber-950 shrink-0">
+              <div className="min-w-0 truncate">
+                <strong className="font-bold">بارکد ناشناخته:</strong>{' '}
+                <span dir="ltr" className="font-mono">
+                  {unknownBarcode}
+                </span>{' '}
+                <span className="text-amber-800">(تعریف کالا فقط آنلاین)</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleUnknownBarcodeManualSearch(unknownBarcode)}
+                className="px-2.5 py-1 rounded-md bg-amber-600 text-white font-bold shrink-0"
+              >
+                جستجوی دستی
+              </button>
+            </div>
+          )}
+
+          {/* BOTTOM: Scrollable Scanned Items List */}
+          <div className="flex-1 overflow-y-auto divide-y divide-slate-100 bg-white">
+            {cart.length === 0 ? (
+              <div className="h-full min-h-[140px] flex flex-col items-center justify-center p-6 text-center text-xs text-slate-400 gap-2">
+                <Camera className="w-7 h-7 text-slate-300" />
+                <span>بارکد کالا را جلوی دوربین پشت بگیرید تا خودکار به فاکتور اضافه شود.</span>
+                <button
+                  type="button"
+                  onClick={() => handleUnknownBarcodeManualSearch('')}
+                  className="mt-1 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 text-slate-700 font-semibold text-xs"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span>جستجوی دستی کالا</span>
+                </button>
+              </div>
+            ) : (
+              cart.map((item) => (
+                <div
+                  key={`${item.productId}-${item.unitPrice}`}
+                  className="px-3 py-2.5 flex items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {item.productName}
+                    </div>
+                    <div className="text-[10px] text-slate-500 tabular-nums mt-0.5">
+                      فی: {formatNumber(item.unitPrice)} · جمع: {formatToman(item.lineTotal)}
+                    </div>
+                  </div>
+                  <div className="inline-flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => updateCartItemQty(item.productId, item.quantity - 1)}
+                      aria-label="کاهش تعداد"
+                      className="w-9 h-9 rounded-lg border border-slate-300 bg-slate-50 active:bg-slate-200 flex items-center justify-center"
+                    >
+                      <Minus className="w-4 h-4" />
+                    </button>
+                    <span className="min-w-[28px] text-center text-sm font-extrabold tabular-nums">
+                      {toPersianDigits(item.quantity)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => updateCartItemQty(item.productId, item.quantity + 1)}
+                      aria-label="افزایش تعداد"
+                      className="w-9 h-9 rounded-lg border border-teal-600 bg-teal-50 text-teal-800 active:bg-teal-100 flex items-center justify-center"
+                    >
+                      <Plus className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* BOTTOM THUMB ACTION BAR: Running Total + One-Handed Checkout */}
+          <div className="p-3 bg-slate-900 text-white border-t border-slate-800 flex items-center justify-between gap-2.5 shrink-0">
+            <div className="min-w-0">
+              <div className="text-[11px] text-slate-300 tabular-nums">
+                {toPersianDigits(cartTotals.totalQty)} عدد ({toPersianDigits(cart.length)} قلم)
+              </div>
+              <div className="text-base font-extrabold text-teal-300 tabular-nums truncate">
+                {formatToman(cartTotals.totalAmount)}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleUnknownBarcodeManualSearch('')}
+                className="p-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200"
+                aria-label="جستجوی دستی"
+              >
+                <Search className="w-5 h-5" />
+              </button>
+              <button
+                type="button"
+                disabled={cart.length === 0}
+                onClick={() => {
+                  setMobileScanOpen(false);
+                  setShowCheckoutOnMobile(true);
+                }}
+                className="px-4 py-3 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:bg-slate-700 disabled:text-slate-400 text-sm font-extrabold whitespace-nowrap"
+              >
+                تکمیل فاکتور
               </button>
             </div>
           </div>

@@ -4,6 +4,8 @@ import {
   Check,
   Eye,
   History,
+  ImagePlus,
+  Mic,
   Paperclip,
   PencilLine,
   Plus,
@@ -61,6 +63,11 @@ import {
   createOperationIdForDocument,
 } from '../utils/documentCommitClient';
 import type { OfflineSyncCoordinator } from '../utils/offlineQueueDb';
+import {
+  SmartMediaEntryModal,
+  type SmartMediaApplyPayload,
+  type SmartMediaMode,
+} from './SmartMediaEntryModal';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -147,6 +154,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [draftAttachments, setDraftAttachments] = useState<DocumentAttachment[]>([]);
   const [builderError, setBuilderError] = useState('');
+  const [smartMediaOpen, setSmartMediaOpen] = useState(false);
+  const [smartMediaMode, setSmartMediaMode] = useState<SmartMediaMode>('voice');
   const [serialDrafts, setSerialDrafts] = useState<Record<string, string>>({});
   const [expandedVariantUids, setExpandedVariantUids] = useState<Record<string, boolean>>({});
 
@@ -1490,15 +1499,41 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-3 flex-wrap">
               <span className="text-xs font-semibold text-slate-700">اقلام فاکتور</span>
-              <button
-                type="button"
-                onClick={handleAddLine}
-                disabled={state.products.length === 0}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md transition-colors disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>افزودن ردیف دستی</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSmartMediaMode('voice');
+                    setSmartMediaOpen(true);
+                  }}
+                  disabled={state.products.length === 0}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md transition-colors disabled:opacity-50"
+                >
+                  <Mic className="w-3.5 h-3.5" />
+                  <span>ورود با ویس</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSmartMediaMode('photo');
+                    setSmartMediaOpen(true);
+                  }}
+                  disabled={state.products.length === 0}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 hover:bg-amber-100 rounded-md transition-colors disabled:opacity-50"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  <span>ورود با عکس</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAddLine}
+                  disabled={state.products.length === 0}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md transition-colors disabled:opacity-50"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>افزودن ردیف دستی</span>
+                </button>
+              </div>
             </div>
 
             {/* Barcode Scanner & Live Product Search Bar */}
@@ -2286,6 +2321,59 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         onClose={() => {
           setCommitModalOpen(false);
           setCommitPayload(null);
+        }}
+      />
+
+      {/* Voice & Photo Smart Invoice Data Entry Modal */}
+      <SmartMediaEntryModal
+        open={smartMediaOpen}
+        initialMode={smartMediaMode}
+        invoiceType={invoiceType}
+        products={state.products}
+        contacts={eligibleContacts}
+        allowNegativeStock={state.settings.allowNegativeStock}
+        onClose={() => setSmartMediaOpen(false)}
+        onApply={(payload: SmartMediaApplyPayload) => {
+          setLines((prev) => {
+            const next = [...prev];
+            for (const item of payload.items) {
+              const targetPrice =
+                typeof item.unitPrice === 'number' && item.unitPrice > 0
+                  ? item.unitPrice
+                  : isSale
+                    ? item.product.salePrice
+                    : item.product.purchasePrice;
+              const existingIdx = next.findIndex(
+                (l) => l.productId === item.product.id && l.unitPrice === targetPrice
+              );
+              if (existingIdx >= 0) {
+                next[existingIdx] = {
+                  ...next[existingIdx],
+                  quantity: Number((next[existingIdx].quantity + item.quantity).toFixed(3)),
+                };
+              } else {
+                next.push({
+                  uid: `ln-ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  productId: item.product.id,
+                  quantity: item.quantity,
+                  unitPrice: targetPrice,
+                  lineDiscount: 0,
+                });
+              }
+            }
+            return next;
+          });
+          if (payload.contactId) setContactId(payload.contactId);
+          if (payload.discountAmount && payload.discountAmount > 0) {
+            setDiscount(String(payload.discountAmount));
+          }
+          if (payload.note) {
+            setNotes((prev) => (prev.trim() ? `${prev.trim()} · ${payload.note}` : payload.note!));
+          }
+          setScanFeedback({
+            tone: 'success',
+            text: `${toPersianDigits(payload.items.length)} قلم از ورودی هوشمند به فاکتور اضافه شد.`,
+          });
         }}
       />
     </div>

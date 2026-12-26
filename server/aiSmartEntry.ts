@@ -1,0 +1,487 @@
+import { GoogleGenAI } from '@google/genai';
+
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+]);
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/x-wav',
+  'audio/ogg',
+  'audio/aac',
+  'audio/m4a',
+  'audio/x-m4a',
+  'audio/flac',
+]);
+
+const MAX_MEDIA_BASE64_LENGTH = 14 * 1024 * 1024; // ~10.5 MB binary
+
+export interface AiCatalogProduct {
+  id: string;
+  name: string;
+  sku: string;
+  barcode?: string;
+  alternateBarcodes?: string[];
+  pluCode?: string;
+  unit: string;
+  salePrice: number;
+  purchasePrice: number;
+}
+
+export interface AiCatalogContact {
+  id: string;
+  name: string;
+  phone?: string;
+  code?: string;
+}
+
+export interface AiSmartEntryRequest {
+  mode: 'voice' | 'photo' | 'text';
+  invoiceType: 'sale' | 'purchase';
+  mimeType?: string;
+  dataBase64?: string;
+  textInput?: string;
+  catalog: AiCatalogProduct[];
+  contacts?: AiCatalogContact[];
+}
+
+export interface AiParsedInvoiceItem {
+  productId: string | null;
+  rawName: string;
+  quantity: number;
+  unit: string | null;
+  unitPrice: number | null;
+  confidence: 'high' | 'medium' | 'low';
+  matchReason: string | null;
+}
+
+export interface AiSmartEntryResult {
+  transcriptOrSummary: string;
+  contactId: string | null;
+  contactNameHint: string | null;
+  discountAmount: number | null;
+  notes: string | null;
+  items: AiParsedInvoiceItem[];
+}
+
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedApiKey: string | undefined;
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env['GEMINI_API_KEY']?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  if (!cachedAiClient || cachedApiKey !== apiKey) {
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    });
+    cachedApiKey = apiKey;
+  }
+  return cachedAiClient;
+}
+
+function normalizeMimeType(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.split(';')[0].trim().toLowerCase();
+}
+
+function cleanBase64(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  const commaIdx = trimmed.indexOf('base64,');
+  return commaIdx >= 0 ? trimmed.slice(commaIdx + 7).replace(/\s+/g, '') : trimmed.replace(/\s+/g, '');
+}
+
+const RESPONSE_SCHEMA = {
+  type: 'object',
+  properties: {
+    transcriptOrSummary: {
+      type: 'string',
+      description: 'متن پیاده‌سازی‌شده ویس یا خلاصه کوتاه تصویر/رسید/لیست به فارسی.',
+    },
+    contactId: {
+      type: ['string', 'null'],
+      description: 'شناسه دقیق طرف‌حساب از فهرست ارائه‌شده در صورت تطابق، وگرنه null.',
+    },
+    contactNameHint: {
+      type: ['string', 'null'],
+      description: 'نام مشتری یا فروشنده شنیده‌شده/دیده‌شده اگر در فهرست نبود یا برای تأیید.',
+    },
+    discountAmount: {
+      type: ['number', 'null'],
+      description: 'مبلغ تخفیف کل به تومان در صورت ذکر در ویس یا تصویر، وگرنه null.',
+    },
+    notes: {
+      type: ['string', 'null'],
+      description: 'توضیحات یا یادداشت احتمالی فاکتور به فارسی، وگرنه null.',
+    },
+    items: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          productId: {
+            type: ['string', 'null'],
+            description: 'شناسه دقیق کالا از کاتالوگ ارائه‌شده در صورت تطابق، وگرنه null.',
+          },
+          rawName: {
+            type: 'string',
+            description: 'نام کالا یا شرح قلم همان‌طور که در صدا/تصویر بوده است.',
+          },
+          quantity: {
+            type: 'number',
+            description: 'تعداد یا مقدار عددی مثبت (اعشاری برای وزن مثل 1.5 مجاز است). پیش‌فرض 1.',
+          },
+          unit: {
+            type: ['string', 'null'],
+            description: 'واحد کالا مثل عدد، کیلوگرم، بسته، کارتن.',
+          },
+          unitPrice: {
+            type: ['number', 'null'],
+            description: 'قیمت واحد به تومان فقط اگر در صدا یا تصویر صریحاً ذکر شده باشد، وگرنه null.',
+          },
+          confidence: {
+            type: 'string',
+            enum: ['high', 'medium', 'low'],
+            description: 'میزان اطمینان از تطابق با کاتالوگ.',
+          },
+          matchReason: {
+            type: ['string', 'null'],
+            description: 'دلیل کوتاه تطابق مثلاً بارکد، نام دقیق یا شباهت نام.',
+          },
+        },
+        required: ['productId', 'rawName', 'quantity', 'unit', 'unitPrice', 'confidence', 'matchReason'],
+      },
+    },
+  },
+  required: ['transcriptOrSummary', 'contactId', 'contactNameHint', 'discountAmount', 'notes', 'items'],
+} as const;
+
+function sanitizeCatalog(raw: unknown): AiCatalogProduct[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AiCatalogProduct[] = [];
+  for (const item of raw.slice(0, 300)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = String(obj.id ?? '').trim();
+    const name = String(obj.name ?? '').trim();
+    if (!id || !name) continue;
+    out.push({
+      id: id.slice(0, 100),
+      name: name.slice(0, 120),
+      sku: String(obj.sku ?? '').trim().slice(0, 60),
+      barcode: obj.barcode ? String(obj.barcode).trim().slice(0, 60) : undefined,
+      alternateBarcodes: Array.isArray(obj.alternateBarcodes)
+        ? obj.alternateBarcodes.slice(0, 5).map((b) => String(b).trim().slice(0, 60)).filter(Boolean)
+        : undefined,
+      pluCode: obj.pluCode ? String(obj.pluCode).trim().slice(0, 20) : undefined,
+      unit: String(obj.unit ?? 'عدد').trim().slice(0, 30),
+      salePrice: Math.max(0, Number(obj.salePrice) || 0),
+      purchasePrice: Math.max(0, Number(obj.purchasePrice) || 0),
+    });
+  }
+  return out;
+}
+
+function sanitizeContacts(raw: unknown): AiCatalogContact[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AiCatalogContact[] = [];
+  for (const item of raw.slice(0, 150)) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = String(obj.id ?? '').trim();
+    const name = String(obj.name ?? '').trim();
+    if (!id || !name) continue;
+    out.push({
+      id: id.slice(0, 100),
+      name: name.slice(0, 100),
+      phone: obj.phone ? String(obj.phone).trim().slice(0, 30) : undefined,
+      code: obj.code ? String(obj.code).trim().slice(0, 30) : undefined,
+    });
+  }
+  return out;
+}
+
+function buildSystemInstruction(invoiceType: 'sale' | 'purchase'): string {
+  const modeLabel = invoiceType === 'sale' ? 'فروش' : 'خرید';
+  return [
+    `شما دستیار دقیق استخراج اطلاعات فاکتور ${modeLabel} برای نرم‌افزار حسابداری فروشگاهی «میزان» هستید.`,
+    'ورودی ممکن است فایل صوتی فارسی (ویس صندوقدار یا مشتری)، تصویر (رسید/فاکتور کاغذی، لیست خرید دست‌نویس، برچسب قیمت، عکس خود کالا یا بارکد)، یا متن کوتاه باشد.',
+    'وظایف شما:',
+    '1. تمام اقلام کالا را با تعداد و واحد دقیق استخراج کنید. اعداد فارسی/عربی و گفتاری مثل «دو تا»، «یک و نیم کیلو»، «سه بسته»، «نیم کیلو» را به عدد اعشاری یا صحیح تبدیل کنید.',
+    '2. هر قلم را با فهرست کاتالوگ ارائه‌شده تطبیق دهید (بر اساس بارکد دقیق، کد کالا، کد PLU، نام دقیق یا نزدیک‌ترین نام واقعی). فقط در صورت تطابق منطقی productId را از کاتالوگ بردارید؛ اگر کالایی در کاتالوگ نیست، productId را null بگذارید تا کاربر انتخاب کند.',
+    '3. برای عکس بارکد، اعداد بارکد را بخوانید و با فیلد barcode / alternateBarcodes / sku کاتالوگ تطبیق دهید.',
+    '4. مبالغ و قیمت واحد را فقط در صورتی پر کنید که صریحاً در صدا یا تصویر آمده باشند. اگر مبلغ صریحاً به «ریال» ذکر/چاپ شده است، بر 10 تقسیم کنید تا به «تومان» تبدیل شود. اگر واحد ذکر نشده و با قیمت کاتالوگ یک‌دهم تفاوت ندارد، همان تومان را نگه دارید.',
+    '5. اگر نام مشتری/فروشنده در صدا یا تصویر ذکر شده، آن را با فهرست طرف‌حساب‌ها تطبیق دهید (contactId) و نام خوانده‌شده را در contactNameHint قرار دهید.',
+    '6. هیچ اطلاعات ساختگی یا خیالی اضافه نکنید. اگر صدا یا تصویر خالی یا ناخوانا است، آرایه items را خالی برگردانید و علت را در transcriptOrSummary بنویسید.',
+    '7. فقط JSON معتبر مطابق schema برگردانید.',
+  ].join('\n');
+}
+
+function mapGeminiError(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied') || lower.includes('403')) {
+    return {
+      status: 403,
+      message: 'کلید سرویس هوش مصنوعی معتبر نیست یا مجوز ندارد. تنظیمات را در بخش Settings > Secrets بررسی کنید.',
+    };
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    return {
+      status: 429,
+      message: 'سهمیه موقت پردازش صوت و تصویر تکمیل شده است. چند لحظه دیگر دوباره تلاش کنید.',
+    };
+  }
+  if (lower.includes('timeout') || lower.includes('deadline')) {
+    return {
+      status: 504,
+      message: 'زمان پردازش به پایان رسید. فایل کوتاه‌تر یا تصویر واضح‌تری انتخاب و دوباره امتحان کنید.',
+    };
+  }
+  return {
+    status: 502,
+    message: 'پردازش صدا یا تصویر با خطا مواجه شد. کیفیت فایل را بررسی کرده و دوباره تلاش کنید.',
+  };
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function parseSmartInvoiceInput(
+  payload: Partial<AiSmartEntryRequest>
+): Promise<{ ok: true; data: AiSmartEntryResult } | { ok: false; status: number; error: string }> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'سرویس پردازش هوشمند صدا و تصویر فعال نیست (کلید GEMINI_API_KEY در بخش Settings > Secrets تنظیم نشده است).',
+    };
+  }
+
+  const mode = payload.mode === 'voice' || payload.mode === 'photo' || payload.mode === 'text' ? payload.mode : null;
+  if (!mode) {
+    return { ok: false, status: 400, error: 'نوع ورودی نامعتبر است (voice، photo یا text).' };
+  }
+
+  const invoiceType: 'sale' | 'purchase' = payload.invoiceType === 'purchase' ? 'purchase' : 'sale';
+  const catalog = sanitizeCatalog(payload.catalog);
+  const contacts = sanitizeContacts(payload.contacts);
+  const textInput = typeof payload.textInput === 'string' ? payload.textInput.trim().slice(0, 2000) : '';
+
+  const mimeType = normalizeMimeType(payload.mimeType);
+  const dataBase64 = cleanBase64(payload.dataBase64);
+
+  if (mode === 'photo') {
+    if (!dataBase64 || !ALLOWED_IMAGE_MIMES.has(mimeType)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'فایل تصویر ارسال‌نشده یا فرمت آن پشتیبانی نمی‌شود (JPG، PNG، WEBP مجاز است).',
+      };
+    }
+    if (dataBase64.length > MAX_MEDIA_BASE64_LENGTH) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'حجم تصویر بیش از حد مجاز است (حداکثر ۱۰ مگابایت).',
+      };
+    }
+  } else if (mode === 'voice') {
+    if (!dataBase64 || !ALLOWED_AUDIO_MIMES.has(mimeType)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'فایل صوتی ارسال‌نشده یا فرمت آن پشتیبانی نمی‌شود (WEBM، MP4، MP3، WAV، OGG مجاز است).',
+      };
+    }
+    if (dataBase64.length > MAX_MEDIA_BASE64_LENGTH) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'حجم فایل صوتی بیش از حد مجاز است (حداکثر ۱۰ مگابایت).',
+      };
+    }
+  } else if (!textInput) {
+    return { ok: false, status: 400, error: 'متن سفارش خالی است.' };
+  }
+
+  const compactCatalog = catalog.map((p) => ({
+    id: p.id,
+    name: p.name,
+    sku: p.sku,
+    barcode: p.barcode,
+    altBarcodes: p.alternateBarcodes,
+    plu: p.pluCode,
+    unit: p.unit,
+    price: invoiceType === 'sale' ? p.salePrice : p.purchasePrice,
+  }));
+
+  const compactContacts = contacts.map((c) => ({
+    id: c.id,
+    name: c.name,
+    code: c.code,
+    phone: c.phone,
+  }));
+
+  const promptText = [
+    `نوع فاکتور: ${invoiceType === 'sale' ? 'فروش' : 'خرید'}`,
+    textInput ? `یادداشت/متن تکمیلی کاربر:\n${textInput}` : '',
+    `کاتالوگ کالاهای فروشگاه (${compactCatalog.length} کالا):\n${JSON.stringify(compactCatalog)}`,
+    compactContacts.length > 0
+      ? `فهرست طرف‌حساب‌ها (${compactContacts.length} مورد):\n${JSON.stringify(compactContacts)}`
+      : 'فهرست طرف‌حساب‌ها: خالی',
+    mode === 'voice'
+      ? 'لطفاً فایل صوتی پیوست را پیاده‌سازی کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت بیان) و طرف‌حساب را استخراج کنید.'
+      : mode === 'photo'
+        ? 'لطفاً تصویر پیوست (لیست خرید، فاکتور/رسید، برچسب قیمت، بارکد یا عکس کالا) را تحلیل کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت درج) و طرف‌حساب را استخراج کنید.'
+        : 'لطفاً متن بالا را تحلیل کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت ذکر) و طرف‌حساب را استخراج کنید.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const inputBlocks: Array<
+    | { type: 'text'; text: string }
+    | { type: 'image'; mime_type: string; data: string }
+    | { type: 'audio'; mime_type: string; data: string }
+  > = [];
+
+  if (mode === 'photo') {
+    inputBlocks.push({
+      type: 'image',
+      mime_type: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+      data: dataBase64,
+    });
+  } else if (mode === 'voice') {
+    const normalizedAudioMime =
+      mimeType === 'audio/m4a' || mimeType === 'audio/x-m4a'
+        ? 'audio/mp4'
+        : mimeType === 'audio/x-wav'
+          ? 'audio/wav'
+          : mimeType === 'audio/mp3'
+            ? 'audio/mpeg'
+            : mimeType;
+    inputBlocks.push({
+      type: 'audio',
+      mime_type: normalizedAudioMime,
+      data: dataBase64,
+    });
+  }
+
+  inputBlocks.push({ type: 'text', text: promptText });
+
+  const catalogIdSet = new Set(catalog.map((c) => c.id));
+  const contactIdSet = new Set(contacts.map((c) => c.id));
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: inputBlocks,
+        system_instruction: buildSystemInstruction(invoiceType),
+        generation_config: { thinking_level: 'low' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: RESPONSE_SCHEMA as unknown as Record<string, unknown>,
+        },
+        store: false,
+      });
+
+      const rawJson = interaction.output_text?.trim();
+      if (!rawJson) {
+        throw new Error('پاسخ خالی از سرویس پردازش دریافت شد.');
+      }
+
+      const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+      const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+
+      const items: AiParsedInvoiceItem[] = rawItems
+        .map((entry): AiParsedInvoiceItem | null => {
+          if (!entry || typeof entry !== 'object') return null;
+          const o = entry as Record<string, unknown>;
+          const rawName = String(o.rawName ?? '').trim();
+          if (!rawName) return null;
+          const candidateId = typeof o.productId === 'string' ? o.productId.trim() : null;
+          const validProductId = candidateId && catalogIdSet.has(candidateId) ? candidateId : null;
+          const rawQty = Number(o.quantity);
+          const quantity = Number.isFinite(rawQty) && rawQty > 0 ? Math.min(100000, Number(rawQty.toFixed(3))) : 1;
+          const rawPrice = o.unitPrice === null || o.unitPrice === undefined ? null : Number(o.unitPrice);
+          const unitPrice =
+            rawPrice !== null && Number.isFinite(rawPrice) && rawPrice >= 0 ? Math.round(rawPrice) : null;
+          const conf =
+            o.confidence === 'high' || o.confidence === 'medium' || o.confidence === 'low'
+              ? o.confidence
+              : validProductId
+                ? 'medium'
+                : 'low';
+          return {
+            productId: validProductId,
+            rawName,
+            quantity,
+            unit: typeof o.unit === 'string' && o.unit.trim() ? o.unit.trim() : null,
+            unitPrice,
+            confidence: validProductId ? conf : 'low',
+            matchReason:
+              typeof o.matchReason === 'string' && o.matchReason.trim() ? o.matchReason.trim() : null,
+          };
+        })
+        .filter((x): x is AiParsedInvoiceItem => x !== null);
+
+      const candidateContactId = typeof parsed.contactId === 'string' ? parsed.contactId.trim() : null;
+      const validContactId =
+        candidateContactId && contactIdSet.has(candidateContactId) ? candidateContactId : null;
+      const rawDiscount =
+        parsed.discountAmount === null || parsed.discountAmount === undefined
+          ? null
+          : Number(parsed.discountAmount);
+      const discountAmount =
+        rawDiscount !== null && Number.isFinite(rawDiscount) && rawDiscount > 0 ? Math.round(rawDiscount) : null;
+
+      return {
+        ok: true,
+        data: {
+          transcriptOrSummary:
+            typeof parsed.transcriptOrSummary === 'string' ? parsed.transcriptOrSummary.trim() : '',
+          contactId: validContactId,
+          contactNameHint:
+            typeof parsed.contactNameHint === 'string' && parsed.contactNameHint.trim()
+              ? parsed.contactNameHint.trim()
+              : null,
+          discountAmount,
+          notes: typeof parsed.notes === 'string' && parsed.notes.trim() ? parsed.notes.trim() : null,
+          items,
+        },
+      };
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      const isTransient = msg.includes('429') || msg.includes('503') || msg.includes('500') || msg.includes('fetch');
+      if (attempt === 0 && isTransient) {
+        await sleep(600);
+        continue;
+      }
+      break;
+    }
+  }
+
+  const mapped = mapGeminiError(lastErr);
+  return { ok: false, status: mapped.status, error: mapped.message };
+}
