@@ -62,6 +62,7 @@ import {
 } from './server/authService.ts';
 import {
   bootSqlServerFromSavedConfig,
+  discoverSqlServerDatabases,
   getActiveAuthService,
   getActiveClientRegistry,
   getActiveDocumentCommitService,
@@ -78,7 +79,7 @@ import {
   testSqlServerConnection,
 } from './server/sqlConnection.ts';
 import { GovernanceService } from './server/governanceService.ts';
-import type { SqlServerConfigInput } from './server/sqlConfigStore.ts';
+import { type SqlServerConfigInput, clearSavedSqlPassword } from './server/sqlConfigStore.ts';
 import {
   generateLocalTlsCertificate,
   loadNetworkModeConfig,
@@ -362,6 +363,16 @@ app.get('/api/setup/status', async (_req, res) => {
   res.json({ ok: true, ...status });
 });
 
+app.post('/api/setup/discover-databases', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as Partial<SqlServerConfigInput>;
+  const result = await discoverSqlServerDatabases(body);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
 app.post('/api/setup/test-connection', allowIfUnconfiguredOrAdmin, async (req, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
@@ -380,6 +391,23 @@ app.post('/api/setup/initialize', allowIfUnconfiguredOrAdmin, async (req, res) =
   const body = (req.body || {}) as Partial<SqlServerConfigInput>;
   const result = await initializeSqlServerAndMigrate(body);
   res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/setup/clear-saved-password', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  try {
+    clearSavedSqlPassword();
+    const status = await getSqlServerStatus();
+    res.json({ ok: true, status });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در حذف کلمه عبور ذخیره‌شده.',
+    });
+  }
 });
 
 app.get('/api/setup/migrations', requireMizanAuth, requireMizanAdmin, async (_req, res) => {

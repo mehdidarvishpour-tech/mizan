@@ -13,6 +13,7 @@ export interface SqlPublicConfigDto {
   encrypt: boolean;
   trustServerCertificate: boolean;
   encryptionMode: 'dpapi-localmachine' | 'dpapi-currentuser' | 'aes-256-gcm-dev';
+  hasSavedPassword?: boolean;
   configPath: string;
   updatedAt: string;
 }
@@ -72,6 +73,8 @@ export interface SqlSetupPayload {
   password: string;
   encrypt?: boolean;
   trustServerCertificate?: boolean;
+  savePassword?: boolean;
+  useSavedPassword?: boolean;
 }
 
 let memoryAccessToken: string | null = null;
@@ -122,12 +125,35 @@ export function fetchSqlSetupStatus(): Promise<SqlSetupStatusDto> {
   return apiJson<SqlSetupStatusDto>('/api/setup/status', { method: 'GET' });
 }
 
+export interface DiscoveredSqlDatabaseDto {
+  name: string;
+  state: string;
+  isMizanDb: boolean;
+}
+
+export function discoverSqlDatabasesApi(payload: SqlSetupPayload): Promise<{
+  ok: boolean;
+  serverVersion?: string;
+  edition?: string;
+  canCreateDatabase?: boolean;
+  databases?: DiscoveredSqlDatabaseDto[];
+  detectedMizanDatabase?: string | null;
+  error?: string;
+}> {
+  return apiJson('/api/setup/discover-databases', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function testSqlConnectionApi(payload: SqlSetupPayload): Promise<{
   ok: boolean;
   serverVersion?: string;
   edition?: string;
   databaseExists?: boolean;
   canCreateDatabase?: boolean;
+  databases?: DiscoveredSqlDatabaseDto[];
+  detectedMizanDatabase?: string | null;
   error?: string;
 }> {
   return apiJson('/api/setup/test-connection', {
@@ -146,6 +172,15 @@ export function initializeSqlDatabaseApi(payload: SqlSetupPayload): Promise<{
   return apiJson('/api/setup/initialize', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function clearSavedSqlPasswordApi(): Promise<{
+  ok: boolean;
+  status: SqlSetupStatusDto;
+}> {
+  return apiJson('/api/setup/clear-saved-password', {
+    method: 'POST',
   });
 }
 

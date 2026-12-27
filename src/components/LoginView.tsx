@@ -565,8 +565,8 @@ export const LoginView: React.FC<LoginViewProps> = ({
       <Modal
         open={sqlModalOpen}
         onClose={() => setSqlModalOpen(false)}
-        title="راهنمای اولین اجرا — SQL Server / Express"
-        subtitle="اتصال امن بدون کاربر sa، ذخیره تنظیمات رمزشده در سرور (%PROGRAMDATA%\\Mizan) و اجرای Migrationهای رابطه‌ای"
+        title="اتصال و راه‌اندازی SQL Server / Express"
+        subtitle="اتصال با کاربر sa یا هر کاربر مجاز، شناسایی خودکار دیتابیس و ذخیره تنظیمات رمزشده در سرور"
         size="xl"
       >
         <SqlFirstRunWizard

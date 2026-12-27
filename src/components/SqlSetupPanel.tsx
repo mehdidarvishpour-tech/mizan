@@ -31,6 +31,7 @@ import {
 } from '../../shared/sqlSchema';
 import { formatJalaliDate, formatNumber, toPersianDigits } from '../utils/format';
 import { emitSqlStatusChanged } from '../utils/sqlAutoSync';
+import { UnifiedSqlConnectionForm } from './UnifiedSqlConnectionForm';
 
 const PREFS_STORAGE_KEY = 'mizan_sql_prefs_v1';
 
@@ -150,6 +151,7 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
   const [includeDataInScript, setIncludeDataInScript] = useState<boolean>(true);
   const [copiedScript, setCopiedScript] = useState<boolean>(false);
   const [showRawError, setShowRawError] = useState<boolean>(false);
+  const [otherEnginesOpen, setOtherEnginesOpen] = useState<boolean>(false);
 
   const [status, setStatus] = useState<SqlConnectionStatus>({ connected: false });
   const [databaseExists, setDatabaseExists] = useState<boolean | null>(null);
@@ -764,19 +766,44 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
         </div>
       )}
 
-      {/* Main Auto-Installer Panel */}
-      <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 space-y-4">
-        <div className="flex items-start gap-2.5">
-          <Database className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
-          <div className="space-y-0.5">
-            <h3 className="text-sm font-bold text-slate-900">
-              راه‌اندازی خودکار دیتابیس SQL (فقط با نام سرور)
-            </h3>
-            <p className="text-slate-500 leading-relaxed">
-              نام سرور SQL را وارد کنید تا برنامه به‌صورت خودکار دیتابیس، تمام {toPersianDigits(SQL_COLLECTION_TABLES.length + 1)} جدول، ایندکس‌ها و اطلاعات اولیه را ایجاد و متصل کند.
-            </p>
-          </div>
-        </div>
+      {/* Unified SQL Server Connection Form (identical to Login page) */}
+      <UnifiedSqlConnectionForm
+        heading="مشخصات اتصال به SQL Server و شناسایی دیتابیس"
+        onInitialized={({ status: nextStatus, createdDatabase }) => {
+          notify(
+            createdDatabase
+              ? `دیتابیس «${nextStatus.config?.database || 'MizanDB'}» ایجاد و تنظیمات اتصال روی سرور ذخیره شد.`
+              : `دیتابیس «${nextStatus.config?.database || 'MizanDB'}» شناسایی و تنظیمات اتصال روی سرور ذخیره شد.`
+          );
+          void refreshStatus();
+        }}
+      />
+
+      {/* Collapsible Legacy / Alternative Engine & Sync Panel */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setOtherEnginesOpen((v) => !v)}
+          className="w-full px-4 py-3 bg-slate-50 hover:bg-slate-100 flex items-center justify-between gap-2 text-xs font-bold text-slate-800"
+        >
+          <span className="inline-flex items-center gap-2">
+            <Database className="w-4 h-4 text-teal-700" />
+            <span>سایر موتورهای دیتابیس (PostgreSQL / MySQL) و همگام‌سازی مستقیم نشست</span>
+          </span>
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 transition-transform ${
+              otherEnginesOpen ? 'rotate-180' : ''
+            }`}
+          />
+        </button>
+
+        {otherEnginesOpen && (
+          <div className="p-4 sm:p-5 space-y-4 border-t border-slate-200">
+            <div className="space-y-0.5">
+              <p className="text-slate-500 leading-relaxed">
+                در صورت استفاده از PostgreSQL یا MySQL یا نیاز به اجرای دستی اسکریپت کامل {toPersianDigits(SQL_COLLECTION_TABLES.length + 1)} جدول از اینجا اقدام کنید.
+              </p>
+            </div>
 
         {/* Engine Switcher */}
         <div className="grid grid-cols-3 gap-2">
@@ -988,6 +1015,8 @@ export const SqlSetupPanel: React.FC<SqlSetupPanelProps> = ({
             رمز عبور در حافظه مرورگر ذخیره نمی‌شود و تمام دستورات با کوئری‌های پارامتری امن اجرا می‌شوند.
           </span>
         </div>
+          </div>
+        )}
       </div>
 
       {/* Live 6-Step Execution Timeline */}

@@ -44,12 +44,31 @@ import {
 import { MoadianService, MssqlMoadianStore } from './moadianService.ts';
 import { BackupDrillService, MssqlBackupDrillExecutor } from './backupDrillService.ts';
 
+export interface DiscoveredSqlDatabase {
+  name: string;
+  state: string;
+  isMizanDb: boolean;
+}
+
+export interface SqlDatabaseDiscoveryResult {
+  ok: boolean;
+  serverVersion?: string;
+  edition?: string;
+  canCreateDatabase?: boolean;
+  databases?: DiscoveredSqlDatabase[];
+  detectedMizanDatabase?: string | null;
+  error?: string;
+  code?: string;
+}
+
 export interface SqlConnectionTestResult {
   ok: boolean;
   serverVersion?: string;
   edition?: string;
   databaseExists?: boolean;
   canCreateDatabase?: boolean;
+  databases?: DiscoveredSqlDatabase[];
+  detectedMizanDatabase?: string | null;
   error?: string;
   code?: string;
 }
@@ -156,10 +175,182 @@ function sanitizeSqlErrorMessage(err: unknown, password?: string): { code: strin
   return { code, message: msg };
 }
 
+const SYSTEM_DATABASES = new Set(['master', 'model', 'msdb', 'tempdb']);
+
+export function filterUserDatabaseRows(
+  rows: Array<{ name?: string; state_desc?: string }>
+): Array<{ name: string; state: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ name: string; state: string }> = [];
+  for (const r of rows) {
+    const name = String(r.name ?? '').trim();
+    if (!name) continue;
+    const lower = name.toLowerCase();
+    if (SYSTEM_DATABASES.has(lower) || seen.has(lower)) continue;
+    seen.add(lower);
+    out.push({ name, state: String(r.state_desc ?? 'ONLINE').trim() || 'ONLINE' });
+  }
+  return out;
+}
+
+async function probeDatabasesOnPool(
+  pool: sql.ConnectionPool,
+  fallbackDbName?: string
+): Promise<{ databases: DiscoveredSqlDatabase[]; detectedMizanDatabase: string | null }> {
+  let rawRows: Array<{ name?: string; state_desc?: string }> = [];
+  try {
+    const listRes = await pool.request().query(`
+      SELECT name, state_desc
+      FROM sys.databases
+      WHERE database_id > 4 AND state = 0
+      ORDER BY name ASC;
+    `);
+    rawRows = (listRes.recordset || []) as Array<{ name?: string; state_desc?: string }>;
+  } catch {
+    if (fallbackDbName && !SYSTEM_DATABASES.has(fallbackDbName.toLowerCase())) {
+      rawRows = [{ name: fallbackDbName, state_desc: 'ONLINE' }];
+    }
+  }
+
+  const userDbs = filterUserDatabaseRows(rawRows);
+  const databases: DiscoveredSqlDatabase[] = [];
+  let detectedMizanDatabase: string | null = null;
+
+  for (let i = 0; i < userDbs.length; i += 1) {
+    const item = userDbs[i]!;
+    let isMizanDb = false;
+    // Probe up to first 25 databases safely using QUOTENAME to identify existing Mizan schema
+    if (i < 25) {
+      try {
+        const probeReq = pool.request();
+        probeReq.input('dbName', sql.NVarChar(128), item.name);
+        const probeRes = await probeReq.query(`
+          SELECT
+            CASE
+              WHEN OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.schema_migrations', N'U') IS NOT NULL
+                OR OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.mizan_kv_store', N'U') IS NOT NULL
+                OR OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.users', N'U') IS NOT NULL
+              THEN 1 ELSE 0
+            END AS is_mizan;
+        `);
+        isMizanDb = Number(probeRes.recordset[0]?.is_mizan ?? 0) === 1;
+      } catch {
+        // User may not have read permission on other databases on this server
+        isMizanDb = false;
+      }
+    }
+    if (isMizanDb && !detectedMizanDatabase) {
+      detectedMizanDatabase = item.name;
+    }
+    databases.push({ name: item.name, state: item.state, isMizanDb });
+  }
+
+  return { databases, detectedMizanDatabase };
+}
+
+function normalizeServerKey(rawServer?: string, instanceName?: string): string {
+  const s = String(rawServer ?? '').trim().toLowerCase();
+  const inst = String(instanceName ?? '').trim().toLowerCase();
+  if (!s) return '';
+  if (inst && !s.includes('\\') && !s.includes(',')) {
+    return `${s}\\${inst}`;
+  }
+  return s;
+}
+
+export async function resolveEffectiveSqlInput(
+  rawInput: Partial<SqlServerConfigInput>,
+  savedOverride?: NormalizedSqlServerConfig | null
+): Promise<Partial<SqlServerConfigInput>> {
+  const providedPassword = typeof rawInput.password === 'string' ? rawInput.password : '';
+  if (providedPassword.length > 0 || rawInput.useSavedPassword === false) {
+    return rawInput;
+  }
+
+  const saved =
+    savedOverride !== undefined
+      ? savedOverride
+      : await loadDecryptedSqlServerConfig().catch(() => null);
+  if (!saved || !saved.password) {
+    return rawInput;
+  }
+
+  const incomingServer = normalizeServerKey(rawInput.server, rawInput.instanceName);
+  const savedServer = normalizeServerKey(saved.server, saved.instanceName);
+  const incomingUser = String(rawInput.username ?? '').trim().toLowerCase();
+  const savedUser = saved.username.trim().toLowerCase();
+
+  // Security boundary: only reuse stored password when BOTH server and username match
+  if (incomingServer && incomingServer === savedServer && incomingUser && incomingUser === savedUser) {
+    return {
+      ...rawInput,
+      password: saved.password,
+    };
+  }
+  return rawInput;
+}
+
+export async function discoverSqlServerDatabases(
+  rawInput: Partial<SqlServerConfigInput>
+): Promise<SqlDatabaseDiscoveryResult> {
+  const effectiveInput = await resolveEffectiveSqlInput(rawInput);
+  const validated = validateSqlServerConfigInput(effectiveInput, { allowSa: true });
+  if (!validated.ok) {
+    return { ok: false, code: validated.code, error: validated.error };
+  }
+  const cfg = validated.config;
+
+  let probePool: sql.ConnectionPool | null = null;
+  try {
+    try {
+      probePool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master')).connect();
+    } catch {
+      probePool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database)).connect();
+    }
+
+    const verRes = await probePool.request().query(`
+      SELECT
+        CAST(SERVERPROPERTY('ProductVersion') AS NVARCHAR(64)) AS product_version,
+        CAST(SERVERPROPERTY('Edition') AS NVARCHAR(128)) AS edition;
+    `);
+    const row = verRes.recordset[0] as { product_version?: string; edition?: string } | undefined;
+
+    let canCreateDatabase = false;
+    try {
+      const permRes = await probePool.request().query(`
+        SELECT HAS_PERMS_BY_NAME(NULL, NULL, 'CREATE ANY DATABASE') AS can_create;
+      `);
+      canCreateDatabase = Number(permRes.recordset[0]?.can_create ?? 0) === 1;
+    } catch {
+      canCreateDatabase = false;
+    }
+
+    const { databases, detectedMizanDatabase } = await probeDatabasesOnPool(
+      probePool,
+      cfg.database
+    );
+
+    return {
+      ok: true,
+      serverVersion: row?.product_version || 'SQL Server',
+      edition: row?.edition || '',
+      canCreateDatabase,
+      databases,
+      detectedMizanDatabase,
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, cfg.password);
+    return { ok: false, code: safe.code, error: safe.message };
+  } finally {
+    await probePool?.close().catch(() => {});
+  }
+}
+
 export async function testSqlServerConnection(
   rawInput: Partial<SqlServerConfigInput>
 ): Promise<SqlConnectionTestResult> {
-  const validated = validateSqlServerConfigInput(rawInput);
+  const effectiveInput = await resolveEffectiveSqlInput(rawInput);
+  const validated = validateSqlServerConfigInput(effectiveInput, { allowSa: true });
   if (!validated.ok) {
     return { ok: false, code: validated.code, error: validated.error };
   }
@@ -196,12 +387,19 @@ export async function testSqlServerConnection(
       canCreateDatabase = false;
     }
 
+    const { databases, detectedMizanDatabase } = await probeDatabasesOnPool(
+      testPool,
+      databaseExists ? cfg.database : undefined
+    );
+
     return {
       ok: true,
       serverVersion: row?.product_version || 'SQL Server',
       edition: row?.edition || '',
       databaseExists,
       canCreateDatabase,
+      databases,
+      detectedMizanDatabase,
     };
   } catch (err) {
     const safe = sanitizeSqlErrorMessage(err, cfg.password);
@@ -222,11 +420,13 @@ export async function initializeSqlServerAndMigrate(
     }
   | { ok: false; code: string; error: string }
 > {
-  const validated = validateSqlServerConfigInput(rawInput);
+  const effectiveInput = await resolveEffectiveSqlInput(rawInput);
+  const validated = validateSqlServerConfigInput(effectiveInput, { allowSa: true });
   if (!validated.ok) {
     return { ok: false, code: validated.code, error: validated.error };
   }
   const cfg = validated.config;
+  const shouldSavePassword = rawInput.savePassword !== false;
 
   let createdDatabase = false;
   let adminPool: sql.ConnectionPool | null = null;
@@ -260,7 +460,7 @@ export async function initializeSqlServerAndMigrate(
     const migResult = await runSqlMigrations(nextPool, sql);
 
     // Save encrypted configuration ONLY after connection + migration succeed
-    await saveSqlServerConfig(cfg);
+    await saveSqlServerConfig(cfg, { omitPassword: !shouldSavePassword });
 
     // Swap active pool cleanly
     const prevPool = activePool;

@@ -26,6 +26,8 @@ export interface SqlServerConfigInput {
   password: string;
   encrypt?: boolean;
   trustServerCertificate?: boolean;
+  savePassword?: boolean;
+  useSavedPassword?: boolean;
 }
 
 export interface NormalizedSqlServerConfig {
@@ -50,6 +52,7 @@ export interface PublicSqlServerConfig {
   encrypt: boolean;
   trustServerCertificate: boolean;
   encryptionMode: SqlConfigEncryptionMode;
+  hasSavedPassword: boolean;
   configPath: string;
   updatedAt: string;
 }
@@ -95,13 +98,15 @@ export function getSqlConfigFilePath(customDir?: string): string {
 
 /**
  * Validates SQL Server / Express connection inputs strictly.
- * Blocks `sa` login, invalid identifiers, non-MSSQL hosts, and link-local metadata hosts.
+ * Blocks invalid identifiers, non-MSSQL hosts, and link-local metadata hosts.
+ * Blocks `sa` login unless `options.allowSa` is explicitly enabled (central server setup/discovery).
  */
 export function validateSqlServerConfigInput(
   raw: Partial<SqlServerConfigInput>,
-  options?: { requirePassword?: boolean }
+  options?: { requirePassword?: boolean; allowSa?: boolean }
 ): { ok: true; config: NormalizedSqlServerConfig } | { ok: false; code: string; error: string } {
   const requirePassword = options?.requirePassword !== false;
+  const allowSa = options?.allowSa === true;
   const rawServer = String(raw.server ?? '').trim();
   if (!rawServer) {
     return {
@@ -153,7 +158,7 @@ export function validateSqlServerConfigInput(
       error: 'نام کاربری SQL Server الزامی است.',
     };
   }
-  if (username.toLowerCase() === 'sa') {
+  if (!allowSa && username.toLowerCase() === 'sa') {
     return {
       ok: false,
       code: 'FORBIDDEN_SA_USER',
@@ -275,32 +280,41 @@ function getOrCreateDevEncryptionKey(configDir: string): Buffer {
 
 export async function saveSqlServerConfig(
   config: NormalizedSqlServerConfig,
-  options?: { configDir?: string; dpapiScope?: 'LocalMachine' | 'CurrentUser' }
+  options?: {
+    configDir?: string;
+    dpapiScope?: 'LocalMachine' | 'CurrentUser';
+    omitPassword?: boolean;
+  }
 ): Promise<PublicSqlServerConfig> {
   const configDir = resolveMizanConfigDir(options?.configDir);
   fs.mkdirSync(configDir, { recursive: true, mode: 0o700 });
   const filePath = path.join(configDir, CONFIG_FILENAME);
 
   const now = new Date().toISOString();
+  const omitPassword = options?.omitPassword === true;
   let encryptionMode: SqlConfigEncryptionMode;
-  let encryptedPassword: string;
+  let encryptedPassword = '';
   let iv: string | undefined;
   let authTag: string | undefined;
 
   if (process.platform === 'win32') {
     const scope = options?.dpapiScope ?? 'LocalMachine';
     encryptionMode = scope === 'CurrentUser' ? 'dpapi-currentuser' : 'dpapi-localmachine';
-    encryptedPassword = await dpapiProtectWindows(config.password, scope);
+    if (!omitPassword && config.password) {
+      encryptedPassword = await dpapiProtectWindows(config.password, scope);
+    }
   } else {
     // Non-Windows runtime (Linux container/preview): AES-256-GCM envelope stored server-side only
     encryptionMode = 'aes-256-gcm-dev';
-    const key = getOrCreateDevEncryptionKey(configDir);
-    const ivBuf = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, ivBuf);
-    const enc = Buffer.concat([cipher.update(config.password, 'utf8'), cipher.final()]);
-    encryptedPassword = enc.toString('base64');
-    iv = ivBuf.toString('base64');
-    authTag = cipher.getAuthTag().toString('base64');
+    if (!omitPassword && config.password) {
+      const key = getOrCreateDevEncryptionKey(configDir);
+      const ivBuf = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, ivBuf);
+      const enc = Buffer.concat([cipher.update(config.password, 'utf8'), cipher.final()]);
+      encryptedPassword = enc.toString('base64');
+      iv = ivBuf.toString('base64');
+      authTag = cipher.getAuthTag().toString('base64');
+    }
   }
 
   const filePayload: PersistedSqlConfigFile = {
@@ -338,8 +352,46 @@ export async function saveSqlServerConfig(
     encrypt: filePayload.encrypt,
     trustServerCertificate: filePayload.trustServerCertificate,
     encryptionMode: filePayload.encryptionMode,
+    hasSavedPassword: Boolean(filePayload.encryptedPassword),
     configPath: filePath,
     updatedAt: filePayload.updatedAt,
+  };
+}
+
+export function clearSavedSqlPassword(options?: { configDir?: string }): PublicSqlServerConfig | null {
+  const filePath = getSqlConfigFilePath(options?.configDir);
+  if (!fs.existsSync(filePath)) return null;
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const parsed = JSON.parse(raw) as PersistedSqlConfigFile;
+  if (!parsed || parsed.engine !== 'mssql') return null;
+
+  const updated: PersistedSqlConfigFile = {
+    ...parsed,
+    encryptedPassword: '',
+    iv: undefined,
+    authTag: undefined,
+    updatedAt: new Date().toISOString(),
+  };
+  const tempPath = `${filePath}.tmp`;
+  fs.writeFileSync(tempPath, JSON.stringify(updated, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  fs.renameSync(tempPath, filePath);
+
+  return {
+    server: updated.server,
+    host: updated.host,
+    instanceName: updated.instanceName,
+    port: Number(updated.port) || 1433,
+    database: updated.database,
+    username: updated.username,
+    encrypt: Boolean(updated.encrypt),
+    trustServerCertificate: updated.trustServerCertificate !== false,
+    encryptionMode: updated.encryptionMode || 'aes-256-gcm-dev',
+    hasSavedPassword: false,
+    configPath: filePath,
+    updatedAt: updated.updatedAt,
   };
 }
 
@@ -364,6 +416,7 @@ export function loadPublicSqlServerConfig(options?: {
       encrypt: Boolean(parsed.encrypt),
       trustServerCertificate: parsed.trustServerCertificate !== false,
       encryptionMode: parsed.encryptionMode || 'aes-256-gcm-dev',
+      hasSavedPassword: Boolean(parsed.encryptedPassword),
       configPath: filePath,
       updatedAt: parsed.updatedAt || '',
     };
@@ -407,16 +460,19 @@ export async function loadDecryptedSqlServerConfig(options?: {
     password = dec.toString('utf8');
   }
 
-  const check = validateSqlServerConfigInput({
-    server: parsed.server,
-    instanceName: parsed.instanceName,
-    port: parsed.port,
-    database: parsed.database,
-    username: parsed.username,
-    password,
-    encrypt: parsed.encrypt,
-    trustServerCertificate: parsed.trustServerCertificate,
-  });
+  const check = validateSqlServerConfigInput(
+    {
+      server: parsed.server,
+      instanceName: parsed.instanceName,
+      port: parsed.port,
+      database: parsed.database,
+      username: parsed.username,
+      password,
+      encrypt: parsed.encrypt,
+      trustServerCertificate: parsed.trustServerCertificate,
+    },
+    { allowSa: true }
+  );
   if (!check.ok) {
     throw new Error(check.error);
   }

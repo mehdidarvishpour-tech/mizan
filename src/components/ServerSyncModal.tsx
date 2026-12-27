@@ -172,8 +172,8 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
     <Modal
       open={open}
       onClose={onClose}
-      title="دیتابیس سرور، نصب خودکار SQL و صف آفلاین"
-      subtitle="راه‌اندازی خودکار SQL Server / PostgreSQL / MySQL با نام سرور و مدیریت صف آفلاین"
+      title="اتصال به سرور داخلی، دیتابیس SQL و صف آفلاین"
+      subtitle="اتصال یکپارچه با کاربر sa یا هر کاربر مجاز، شناسایی خودکار دیتابیس و مدیریت همگام‌سازی"
       size="xl"
     >
       <div className="space-y-4">
@@ -188,7 +188,7 @@ export const ServerSyncModal: React.FC<ServerSyncModalProps> = ({ open, onClose 
             }`}
           >
             <Database className="w-4 h-4" />
-            <span>دیتابیس SQL (نصب خودکار با نام سرور)</span>
+            <span>اتصال به SQL Server و شناسایی دیتابیس</span>
           </button>
           <button
             type="button"
