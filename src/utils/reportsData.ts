@@ -15,6 +15,7 @@ import type {
 import {
   computeContactBalance,
   computeTreasurySummary,
+  formatTimeFa,
   getInvoiceSettlementStatus,
   getMovementTypeLabel,
   getPaymentMethodLabel,
@@ -214,6 +215,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
       __voucherId: voucherRef?.id,
       invoiceNumber: inv.invoiceNumber,
       date: inv.date,
+      time: formatTimeFa(inv.createdAt, true),
       contactName: inv.contactName,
       screenMode: SCREEN_MODE_LABELS[inv.screenMode ?? 'simple'],
       itemCount: inv.items.length,
@@ -427,6 +429,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
       __voucherId: voucherRef?.id,
       invoiceNumber: inv.invoiceNumber,
       date: inv.date,
+      time: formatTimeFa(inv.createdAt, true),
       contactName: inv.contactName,
       itemCount: inv.items.length,
       subtotal: inv.subtotal,
@@ -1098,6 +1101,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
       columns: [
         { key: 'invoiceNumber', label: 'شماره فاکتور', type: 'text', linkKind: 'invoice' },
         { key: 'date', label: 'تاریخ', type: 'date' },
+        { key: 'time', label: 'ساعت ثبت', type: 'text' },
         { key: 'contactName', label: 'مشتری', type: 'text' },
         { key: 'screenMode', label: 'حالت فروش', type: 'text', defaultVisible: false },
         { key: 'itemCount', label: 'اقلام', type: 'number', summable: true, suffix: 'قلم' },
@@ -1263,6 +1267,7 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
       columns: [
         { key: 'invoiceNumber', label: 'شماره فاکتور', type: 'text', linkKind: 'invoice' },
         { key: 'date', label: 'تاریخ', type: 'date' },
+        { key: 'time', label: 'ساعت ثبت', type: 'text' },
         { key: 'contactName', label: 'تأمین‌کننده', type: 'text' },
         { key: 'itemCount', label: 'اقلام', type: 'number', summable: true, suffix: 'قلم' },
         { key: 'subtotal', label: 'جمع ناخالص', type: 'currency', summable: true, defaultVisible: false },

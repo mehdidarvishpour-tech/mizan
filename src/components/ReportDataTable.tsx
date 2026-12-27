@@ -34,6 +34,7 @@ import {
 } from '../utils/reportEngine';
 import { daysAgoISO, formatJalaliDate, formatNumber, todayISODate, toPersianDigits } from '../utils/format';
 import { JalaliDatePicker } from './JalaliDatePicker';
+import { LiveClockBadge } from './LiveClockBadge';
 
 interface ReportDataTableProps {
   reportKey: string;
@@ -402,6 +403,7 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
                 {formatNumber(processedRows.length)} ردیف
                 {processedRows.length !== rows.length && ` از ${formatNumber(rows.length)}`}
               </span>
+              <LiveClockBadge variant="inline" showDate />
             </div>
             {description && <p className="text-xs text-slate-500 mt-1">{description}</p>}
           </div>

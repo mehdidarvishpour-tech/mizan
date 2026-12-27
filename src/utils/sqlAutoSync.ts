@@ -102,12 +102,26 @@ export function getSqlSyncMetaSnapshot(): {
   };
 }
 
+export function clearSqlSyncError(): void {
+  const meta = loadMeta();
+  if (meta.lastError) {
+    meta.lastError = null;
+    saveMeta(meta);
+  }
+}
+
 export function clearSqlOutbox(): void {
   try {
     localStorage.removeItem(SQL_OUTBOX_KEY);
   } catch {
     // ignore
   }
+  clearSqlSyncError();
+}
+
+export function listSqlOutboxItems(): Array<{ key: string; change: SqlBatchChange }> {
+  const outbox = loadOutboxMap();
+  return Object.entries(outbox).map(([key, change]) => ({ key, change }));
 }
 
 export function buildSqlFingerprints(state: StoreState): Map<string, string> {

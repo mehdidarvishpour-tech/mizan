@@ -11,6 +11,7 @@ import {
   formatDecimal,
   formatJalaliDate,
   formatNumber,
+  formatTimeFa,
   formatToman,
   getInvoiceSettlementStatus,
   getPaymentMethodLabel,
@@ -112,8 +113,16 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
             <span className="font-bold text-slate-900">{invoice.invoiceNumber}</span>
           </div>
           <div className="flex items-center justify-between gap-2 tabular-nums">
-            <span className="text-slate-600">تاریخ:</span>
-            <span className="font-medium text-slate-900">{formatJalaliDate(invoice.date)}</span>
+            <span className="text-slate-600">تاریخ و ساعت:</span>
+            <span className="font-medium text-slate-900 inline-flex items-center gap-1">
+              <span>{formatJalaliDate(invoice.date)}</span>
+              {invoice.createdAt && formatTimeFa(invoice.createdAt, true) !== '—' && (
+                <>
+                  <span className="text-slate-400">·</span>
+                  <span dir="ltr">{formatTimeFa(invoice.createdAt, true)}</span>
+                </>
+              )}
+            </span>
           </div>
           {printSettings.showCustomerInfo && (
             <div className="flex items-center justify-between gap-2">
@@ -325,7 +334,17 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
               شماره: <span className="font-bold">{invoice.invoiceNumber}</span>
             </div>
             <div className="text-[11px] tabular-nums">
-              تاریخ: <span className="font-semibold">{formatJalaliDate(invoice.date)}</span>
+              تاریخ:{' '}
+              <span className="font-semibold">{formatJalaliDate(invoice.date)}</span>
+              {invoice.createdAt && formatTimeFa(invoice.createdAt, true) !== '—' && (
+                <>
+                  <span className="text-slate-400 mx-1">·</span>
+                  <span>ساعت: </span>
+                  <span dir="ltr" className="font-semibold">
+                    {formatTimeFa(invoice.createdAt, true)}
+                  </span>
+                </>
+              )}
             </div>
             {printSettings.showVoucherRef && voucherNumber && (
               <div className="text-[10px] text-teal-800 font-semibold tabular-nums">
@@ -572,6 +591,15 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
           <div className="text-xs text-slate-600 tabular-nums">
             تاریخ صدور:{' '}
             <span className="font-semibold text-slate-900">{formatJalaliDate(invoice.date)}</span>
+            {invoice.createdAt && formatTimeFa(invoice.createdAt, true) !== '—' && (
+              <>
+                <span className="text-slate-400 mx-1.5">·</span>
+                <span>ساعت: </span>
+                <span dir="ltr" className="font-semibold text-slate-900">
+                  {formatTimeFa(invoice.createdAt, true)}
+                </span>
+              </>
+            )}
           </div>
           {printSettings.showVoucherRef && voucherNumber && (
             <div className="text-xs text-teal-800 font-semibold tabular-nums">

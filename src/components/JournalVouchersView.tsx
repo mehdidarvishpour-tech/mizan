@@ -33,6 +33,7 @@ import type {
 } from '../types/store';
 import {
   formatJalaliDate,
+  formatTimeFa,
   formatToman,
   getPaymentMethodLabel,
   todayISODate,
@@ -1008,7 +1009,12 @@ export const JournalVouchersView: React.FC<{
                           </button>
                         </td>
                         <td className="py-3 px-3 text-slate-600 tabular-nums whitespace-nowrap text-xs">
-                          {formatJalaliDate(v.date)}
+                          <div>{formatJalaliDate(v.date)}</div>
+                          {v.createdAt && formatTimeFa(v.createdAt, true) !== '—' && (
+                            <div dir="ltr" className="text-[11px] text-slate-400 text-right mt-0.5">
+                              {formatTimeFa(v.createdAt, true)}
+                            </div>
+                          )}
                         </td>
                         <td className="py-3 px-3 whitespace-nowrap">
                           <span

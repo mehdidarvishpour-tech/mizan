@@ -19,7 +19,8 @@ export function getUserGroupName(user: AppUser, groups: UserGroup[]): string {
 export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
   switch (tab) {
     case 'dashboard':
-      // Every signed-in user sees a tailored dashboard/home view based on their permissions
+    case 'reminders':
+      // Every signed-in user sees a tailored dashboard/home view and their reminders/notes
       return true;
     case 'sales':
     case 'offline_pos':

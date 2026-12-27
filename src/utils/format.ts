@@ -75,6 +75,45 @@ export function todayISODate(): string {
   return `${year}-${month}-${day}`;
 }
 
+export function formatTimeFa(
+  isoOrDate?: string | Date | number | null,
+  includeSeconds = true
+): string {
+  if (isoOrDate === undefined || isoOrDate === null || isoOrDate === '') return '—';
+  const d =
+    isoOrDate instanceof Date
+      ? isoOrDate
+      : typeof isoOrDate === 'number'
+        ? new Date(isoOrDate)
+        : new Date(isoOrDate);
+  if (Number.isNaN(d.getTime())) return '—';
+  try {
+    return new Intl.DateTimeFormat('fa-IR', {
+      hour: '2-digit',
+      minute: '2-digit',
+      ...(includeSeconds ? { second: '2-digit' } : {}),
+      hour12: false,
+    }).format(d);
+  } catch {
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return toPersianDigits(includeSeconds ? `${hh}:${mm}:${ss}` : `${hh}:${mm}`);
+  }
+}
+
+export function formatJalaliDateTime(
+  isoDate: string,
+  createdAt?: string | null,
+  includeSeconds = false
+): string {
+  const datePart = formatJalaliDate(isoDate);
+  if (!createdAt) return datePart;
+  const timePart = formatTimeFa(createdAt, includeSeconds);
+  if (timePart === '—') return datePart;
+  return `${datePart} · ${timePart}`;
+}
+
 export function daysAgoISO(days: number): string {
   const d = new Date();
   d.setDate(d.getDate() - days);

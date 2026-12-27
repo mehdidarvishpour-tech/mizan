@@ -34,6 +34,7 @@ import type {
 import { formatToman, todayISODate, toPersianDigits } from '../utils/format';
 import { normalizeDigits } from '../utils/restaurant';
 import { Modal } from './Modal';
+import { LiveClockBadge } from './LiveClockBadge';
 import { InvoiceSettlementModal, type PendingInvoiceDraft } from './InvoiceSettlementModal';
 import { CameraBarcodeScanner, type CameraScanHitResult } from './CameraBarcodeScanner';
 import {
@@ -969,6 +970,7 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
         </div>
 
         <div className="flex items-center gap-1.5">
+          <LiveClockBadge variant="inline" showDate className="py-1.5" />
           {lastInvoice && (
             <button
               type="button"

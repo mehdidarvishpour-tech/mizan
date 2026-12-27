@@ -149,6 +149,73 @@ export const OfflineQueueView: React.FC<OfflineQueueViewProps> = ({
   const sentItems = items.filter((i) => i.status === 'sent').sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
   const rejectedItems = items.filter((i) => i.status === 'rejected');
 
+  const [cloudOutbox, setCloudOutbox] = useState<Array<{ key: string; collectionName: string; recordId: string; op: string; queuedAt: string }>>([]);
+  const [sqlOutbox, setSqlOutbox] = useState<Array<{ key: string; collectionKey: string; recordId: string; op: string }>>([]);
+
+  const reloadServerOutboxes = useCallback(() => {
+    try {
+      const rawCloud = localStorage.getItem('mizan_sync_outbox_v1');
+      if (rawCloud) {
+        const parsed = JSON.parse(rawCloud) as Record<string, { key?: string; collectionName?: string; recordId?: string; op?: string; queuedAt?: string }>;
+        setCloudOutbox(
+          Object.entries(parsed || {}).map(([key, v]) => ({
+            key,
+            collectionName: v?.collectionName || key.split('::')[0] || 'unknown',
+            recordId: v?.recordId || key.split('::')[1] || '',
+            op: v?.op || 'upsert',
+            queuedAt: v?.queuedAt || '',
+          }))
+        );
+      } else {
+        setCloudOutbox([]);
+      }
+    } catch {
+      setCloudOutbox([]);
+    }
+    try {
+      const rawSql = localStorage.getItem('mizan_sql_outbox_v1');
+      if (rawSql) {
+        const parsed = JSON.parse(rawSql) as Record<string, { collectionKey?: string; recordId?: string; op?: string }>;
+        setSqlOutbox(
+          Object.entries(parsed || {}).map(([key, v]) => ({
+            key,
+            collectionKey: v?.collectionKey || key.split('::')[0] || 'unknown',
+            recordId: v?.recordId || key.split('::')[1] || '',
+            op: v?.op || 'upsert',
+          }))
+        );
+      } else {
+        setSqlOutbox([]);
+      }
+    } catch {
+      setSqlOutbox([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    reloadServerOutboxes();
+  }, [reloadServerOutboxes, items]);
+
+  const handleClearServerOutboxes = () => {
+    try {
+      localStorage.removeItem('mizan_sync_outbox_v1');
+      localStorage.removeItem('mizan_sql_outbox_v1');
+      const rawMeta = localStorage.getItem('mizan_sql_meta_v1');
+      if (rawMeta) {
+        const meta = JSON.parse(rawMeta) as Record<string, unknown>;
+        meta.lastError = null;
+        localStorage.setItem('mizan_sql_meta_v1', JSON.stringify(meta));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setCloudOutbox([]);
+    setSqlOutbox([]);
+    onNotify?.('صف انتظار تغییرات قدیمی پاک‌سازی شد.', 'success');
+    window.dispatchEvent(new CustomEvent('mizan:outboxes-cleared'));
+  };
+
+  const serverQueueTotal = cloudOutbox.length + sqlOutbox.length;
   const visibleList = tab === 'pending' ? pendingItems : tab === 'sent' ? sentItems : rejectedItems;
 
   return (
@@ -226,7 +293,7 @@ export const OfflineQueueView: React.FC<OfflineQueueViewProps> = ({
       <div className="flex items-center gap-2 border-b border-slate-200">
         {(
           [
-            { id: 'pending', label: `در انتظار (${toPersianDigits(pendingItems.length)})` },
+            { id: 'pending', label: `در انتظار (${toPersianDigits(pendingItems.length + serverQueueTotal)})` },
             { id: 'sent', label: `ارسال‌شده (${toPersianDigits(sentItems.length)})` },
             { id: 'rejected', label: `ردشده (${toPersianDigits(rejectedItems.length)})` },
           ] as const
@@ -246,8 +313,61 @@ export const OfflineQueueView: React.FC<OfflineQueueViewProps> = ({
         ))}
       </div>
 
+      {/* Server/Cloud/SQL Outbox Items (shown inside Pending tab so nothing is hidden) */}
+      {tab === 'pending' && serverQueueTotal > 0 && (
+        <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold text-amber-950">
+              صف تغییرات محلی در انتظار ارسال به سرور ({toPersianDigits(serverQueueTotal)} مورد)
+            </div>
+            <button
+              type="button"
+              onClick={handleClearServerOutboxes}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-bold rounded-lg bg-white border border-amber-300 text-amber-950 hover:bg-amber-100"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>پاک‌سازی صف انتظار قدیمی</span>
+            </button>
+          </div>
+          <div className="max-h-48 overflow-y-auto divide-y divide-amber-200/70 rounded-lg border border-amber-200 bg-white">
+            {sqlOutbox.map((row) => (
+              <div key={`sql-${row.key}`} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-bold text-teal-800 shrink-0">SQL</span>
+                  <span className="font-mono text-slate-800 truncate" dir="ltr">
+                    {row.collectionKey}
+                  </span>
+                  <span className="text-slate-500 truncate" dir="ltr">
+                    {row.recordId}
+                  </span>
+                </div>
+                <span className="font-semibold text-slate-700 shrink-0">
+                  {row.op === 'delete' ? 'حذف' : 'ثبت / ویرایش'}
+                </span>
+              </div>
+            ))}
+            {cloudOutbox.map((row) => (
+              <div key={`cloud-${row.key}`} className="px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="font-bold text-amber-800 shrink-0">ابری</span>
+                  <span className="font-mono text-slate-800 truncate" dir="ltr">
+                    {row.collectionName}
+                  </span>
+                  <span className="text-slate-500 truncate" dir="ltr">
+                    {row.recordId}
+                  </span>
+                </div>
+                <span className="font-semibold text-slate-700 shrink-0">
+                  {row.op === 'delete' ? 'حذف' : 'ثبت / ویرایش'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* List */}
-      {visibleList.length === 0 ? (
+      {visibleList.length === 0 && !(tab === 'pending' && serverQueueTotal > 0) ? (
         <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/50 py-10 text-center text-xs text-slate-500">
           موردی در این بخش وجود ندارد.
         </div>

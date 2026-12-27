@@ -27,6 +27,7 @@ import {
   computeContactBalance,
   computeTreasurySummary,
   formatJalaliDate,
+  formatTimeFa,
   formatToman,
   getPaymentMethodLabel,
   todayISODate,
@@ -46,6 +47,7 @@ import {
 } from '../utils/treasuryExcel';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
+import { LiveClockBadge } from './LiveClockBadge';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 
@@ -709,7 +711,12 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
                         {tx.voucherNumber}
                       </td>
                       <td className="py-3 px-4 text-slate-600 tabular-nums whitespace-nowrap text-xs">
-                        {formatJalaliDate(tx.date)}
+                        <div>{formatJalaliDate(tx.date)}</div>
+                        {tx.createdAt && formatTimeFa(tx.createdAt, true) !== '—' && (
+                          <div dir="ltr" className="text-[11px] text-slate-400 text-right mt-0.5">
+                            {formatTimeFa(tx.createdAt, true)}
+                          </div>
+                        )}
                       </td>
                       <td
                         className={`py-3 px-4 text-xs font-semibold whitespace-nowrap ${
@@ -997,7 +1004,10 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
             </div>
 
             <div className="md:col-span-4 space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-700">تاریخ سند (شمسی)</label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-700">تاریخ سند (شمسی)</label>
+                <LiveClockBadge variant="inline" label="ساعت" className="py-0.5 px-1.5 text-[10px]" />
+              </div>
               <JalaliDatePicker value={date} onChange={setDate} align="left" />
             </div>
           </div>

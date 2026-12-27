@@ -1846,6 +1846,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
 
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <label className="block text-xs font-semibold text-slate-700">
+                  الگوی پیامک یادآوری‌ها و پیگیری‌ها
+                </label>
+                <textarea
+                  rows={2}
+                  value={draft.smsReminderTemplate ?? 'یادآوری {store}: {title} — تاریخ {date} ساعت {time}'}
+                  onChange={(e) => setField('smsReminderTemplate', e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-lg bg-white"
+                />
+                <p className="text-[11px] text-slate-500">
+                  متغیرهای مجاز: {'{store}'}، {'{title}'}، {'{name}'}، {'{date}'}، {'{time}'}، {'{content}'}
+                </p>
+              </div>
+
               <div className="grid grid-cols-1 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">

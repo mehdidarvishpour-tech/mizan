@@ -53,6 +53,7 @@ import {
   type RestaurantReservation,
 } from '../utils/restaurant';
 import { JalaliDatePicker } from './JalaliDatePicker';
+import { LiveClockBadge } from './LiveClockBadge';
 import { Modal } from './Modal';
 import { InvoiceSettlementModal, type PendingInvoiceDraft } from './InvoiceSettlementModal';
 import {
@@ -1301,6 +1302,7 @@ export const RestaurantSaleBuilder: React.FC<RestaurantSaleBuilderProps> = ({
           </div>
 
           <div className="flex items-center gap-2">
+            <LiveClockBadge variant="inline" label="ساعت" className="py-1.5" />
             <div className="w-36">
               <JalaliDatePicker value={orderDate} onChange={setOrderDate} align="left" />
             </div>

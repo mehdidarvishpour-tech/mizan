@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
+  Clock,
   Eye,
   History,
   ImagePlus,
@@ -30,6 +31,7 @@ import type {
 } from '../types/store';
 import {
   formatJalaliDate,
+  formatTimeFa,
   formatToman,
   getInvoiceSettlementStatus,
   getPaymentMethodLabel,
@@ -46,6 +48,7 @@ import {
 } from '../utils/productVariants';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
+import { LiveClockBadge } from './LiveClockBadge';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 import {
   InvoiceSettlementModal,
@@ -1034,7 +1037,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               <thead>
                 <tr className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
                   <th className="py-3 px-4 whitespace-nowrap">شماره فاکتور</th>
-                  <th className="py-3 px-4 whitespace-nowrap">تاریخ</th>
+                  <th className="py-3 px-4 whitespace-nowrap">تاریخ و ساعت</th>
                   <th className="py-3 px-4">{isSale ? 'خریدار' : 'فروشنده'}</th>
                   <th className="py-3 px-4 whitespace-nowrap">سند حسابداری</th>
                   <th className="py-3 px-4 whitespace-nowrap">تسویه / حساب</th>
@@ -1092,7 +1095,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         </div>
                       </td>
                       <td className="py-3 px-4 text-slate-600 tabular-nums whitespace-nowrap">
-                        {formatJalaliDate(inv.date)}
+                        <div>{formatJalaliDate(inv.date)}</div>
+                        {inv.createdAt && formatTimeFa(inv.createdAt, true) !== '—' && (
+                          <div dir="ltr" className="text-[11px] text-slate-400 text-right mt-0.5">
+                            {formatTimeFa(inv.createdAt, true)}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 font-medium text-slate-900">{inv.contactName}</td>
                       <td className="py-3 px-4 whitespace-nowrap tabular-nums">
@@ -1385,9 +1393,33 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                تاریخ فاکتور (شمسی)
-              </label>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700">
+                  تاریخ فاکتور (شمسی)
+                </label>
+                {editingInvoiceId ? (
+                  (() => {
+                    const savedTime = formatTimeFa(
+                      state.invoices.find((i) => i.id === editingInvoiceId)?.createdAt,
+                      true
+                    );
+                    return savedTime !== '—' ? (
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-slate-600 text-[10px] font-semibold tabular-nums"
+                        title="ساعت ثبت اولیه فاکتور"
+                      >
+                        <Clock className="w-3 h-3 text-slate-500" />
+                        <span>ثبت:</span>
+                        <span dir="ltr">{savedTime}</span>
+                      </span>
+                    ) : (
+                      <LiveClockBadge variant="inline" label="ساعت" className="py-0.5 px-1.5 text-[10px]" />
+                    );
+                  })()
+                ) : (
+                  <LiveClockBadge variant="inline" label="ساعت" className="py-0.5 px-1.5 text-[10px]" />
+                )}
+              </div>
               <JalaliDatePicker value={date} onChange={setDate} align="left" />
             </div>
           </div>

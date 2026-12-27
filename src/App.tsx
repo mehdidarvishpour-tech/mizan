@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   ArrowUp,
   BarChart3,
+  Bell,
   BookOpen,
   BrainCircuit,
   Briefcase,
@@ -55,7 +56,7 @@ import {
 } from 'lucide-react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import type { Invoice, ReportCategory, TransactionType, ViewTab } from './types/store';
-import { formatJalaliDate, todayISODate, toPersianDigits } from './utils/format';
+import { toPersianDigits } from './utils/format';
 import { getPendingOfflineCount, OFFLINE_QUEUE_EVENT } from './utils/offlineSales';
 import {
   canAccessTab,
@@ -88,9 +89,13 @@ import { JournalVouchersView } from './components/JournalVouchersView';
 import { InvoicePreviewModal } from './components/InvoicePreviewModal';
 import { OfflineSalesView } from './components/OfflineSalesView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAWidgets';
+import { LiveClockBadge } from './components/LiveClockBadge';
+import { RemindersView } from './components/RemindersView';
+import { getDashboardVisibleReminders } from './utils/reminders';
 import { ReportsView } from './components/ReportsView';
 import { LoginView } from './components/LoginView';
 import { getAuthHeaders, logoutServerApi } from './utils/sqlApiClient';
+import { SQL_STATUS_CHANGED_EVENT } from './utils/sqlAutoSync';
 import { BackupModal } from './components/BackupModal';
 import { ServerSyncModal } from './components/ServerSyncModal';
 import { OfflineQueueView } from './components/OfflineQueueView';
@@ -135,6 +140,7 @@ interface NavItem {
 
 const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'dashboard', label: 'پیشخوان', icon: LayoutDashboard },
+  { id: 'reminders', label: 'یادآوری و یادداشت‌ها', icon: Bell },
   { id: 'sales', label: 'فاکتور فروش', icon: ReceiptText },
   { id: 'offline_pos', label: 'فروش آفلاین موبایل', icon: Smartphone },
   { id: 'purchases', label: 'فاکتور خرید', icon: ShoppingCart },
@@ -263,6 +269,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   voucher_coding: 'تنظیمات سند حسابداری و اتصال کدینگ به عملیات',
   wordpress_store: 'فروشگاه اینترنتی وردپرس / ووکامرس (ارسال کالا و دریافت سفارش)',
   bot_integration: 'ورود اطلاعات با ربات بله و تلگرام (پیش‌نویس و تأیید)',
+  reminders: 'یادآوری‌ها، یادداشت‌ها، پیگیری و ارسال پیامک',
   enterprise_governance: 'حاکمیت سازمانی (دوره‌های مالی، نرخ‌های مالیات، زنجیره ممیزی و چندشرکتی)',
 };
 
@@ -292,6 +299,7 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   voucher_coding: { label: 'تنظیمات سند', icon: GitBranch },
   wordpress_store: { label: 'فروشگاه وردپرس', icon: Globe },
   bot_integration: { label: 'ربات پیام‌رسان', icon: Bot },
+  reminders: { label: 'یادآوری‌ها', icon: Bell },
   enterprise_governance: { label: 'حاکمیت سازمانی', icon: Landmark },
 };
 
@@ -1127,9 +1135,16 @@ const StoreWorkspace: React.FC = () => {
     const healthTimer = window.setInterval(() => {
       void runHealthCheck();
     }, 12_000);
+    const handleHealthRefresh = () => {
+      void runHealthCheck();
+    };
+    window.addEventListener(SQL_STATUS_CHANGED_EVENT, handleHealthRefresh);
+    window.addEventListener('mizan:outboxes-cleared', handleHealthRefresh);
 
     return () => {
       window.clearInterval(healthTimer);
+      window.removeEventListener(SQL_STATUS_CHANGED_EVENT, handleHealthRefresh);
+      window.removeEventListener('mizan:outboxes-cleared', handleHealthRefresh);
       client.stop();
       networkClientRef.current = null;
     };
@@ -1338,6 +1353,18 @@ const StoreWorkspace: React.FC = () => {
                   const Icon = item.icon;
                   const isActive = activeTab === item.id;
                   const showPendingBadge = item.id === 'offline_pos' && pendingOfflineCount > 0;
+                  const urgentReminderSummary =
+                    item.id === 'reminders'
+                      ? getDashboardVisibleReminders(
+                          state.reminders ?? [],
+                          state.settings.reminderDashboardSettings,
+                          Date.now()
+                        )
+                      : null;
+                  const urgentReminderCount = urgentReminderSummary
+                    ? urgentReminderSummary.overdueCount + urgentReminderSummary.todayOrSoonCount
+                    : 0;
+                  const showReminderBadge = item.id === 'reminders' && urgentReminderCount > 0;
                   return (
                     <div
                       key={item.id}
@@ -1388,6 +1415,17 @@ const StoreWorkspace: React.FC = () => {
                         {showPendingBadge && !sidebarEditMode && (
                           <span className="px-1.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 tabular-nums leading-none shrink-0">
                             {toPersianDigits(pendingOfflineCount)}
+                          </span>
+                        )}
+                        {showReminderBadge && !sidebarEditMode && (
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold tabular-nums leading-none shrink-0 ${
+                              (urgentReminderSummary?.overdueCount ?? 0) > 0
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {toPersianDigits(urgentReminderCount)}
                           </span>
                         )}
                       </button>
@@ -1900,6 +1938,7 @@ const StoreWorkspace: React.FC = () => {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <LiveClockBadge variant="header" showDate />
             <button
               type="button"
               onClick={() => setLayoutOverride(isMobileUserLayout ? 'desktop' : 'mobile')}
@@ -2314,6 +2353,9 @@ const StoreWorkspace: React.FC = () => {
               case 'bot_integration':
                 content = <BotIntegrationView isAdmin={effectiveIsAdmin} />;
                 break;
+              case 'reminders':
+                content = <RemindersView operatorName={effectiveUser.fullName} />;
+                break;
               case 'enterprise_governance':
                 content = <EnterpriseGovernanceView isAdmin={effectiveIsAdmin} />;
                 break;
@@ -2387,9 +2429,7 @@ const StoreWorkspace: React.FC = () => {
                   </>
                 )}
               </span>
-              <span className="text-slate-500 hidden sm:inline">
-                {formatJalaliDate(todayISODate())}
-              </span>
+              <LiveClockBadge variant="footer" showDate />
               {canManageBackups && (
                 <button
                   type="button"

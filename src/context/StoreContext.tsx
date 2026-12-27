@@ -25,6 +25,10 @@ import type {
   ProductionBom,
   ProductionOrder,
   ProductionOrderStatus,
+  ReminderFollowUpLog,
+  ReminderItem,
+  ReminderSmsLog,
+  ReminderStatus,
   RestaurantOrderType,
   SalesScreenMode,
   StockMovement,
@@ -71,6 +75,7 @@ import { loadActiveSession } from '../utils/authSession';
 import { computeShiftSummary } from '../utils/cashierShift';
 import {
   buildFingerprints,
+  clearCloudOutbox,
   type CloudSyncSnapshot,
   connectServerSyncDevice,
   diffStateIntoOutbox,
@@ -78,6 +83,7 @@ import {
   enqueueFullWorkspace,
   flushOutboxToFirestore,
   getSyncMetaSnapshot,
+  listCloudOutboxItems,
   type RemoteDelta,
   subscribeWorkspaceCollections,
 } from '../utils/cloudSync';
@@ -100,6 +106,7 @@ import {
   type SqlSyncSnapshot,
   buildSqlFingerprints,
   clearSqlOutbox,
+  clearSqlSyncError,
   diffStateIntoSqlOutbox,
   enqueueFullSqlWorkspace,
   flushSqlOutbox,
@@ -407,6 +414,26 @@ interface StoreContextValue {
 
   // Settings & Master Data
   updateSettings: (input: Partial<StoreSettings>) => void;
+
+  // Reminders & Notes
+  addReminder: (
+    input: Omit<ReminderItem, 'id' | 'createdAt' | 'updatedAt' | 'followUps' | 'smsLogs'>
+  ) => ReminderItem;
+  updateReminder: (
+    id: string,
+    input: Partial<Omit<ReminderItem, 'id' | 'createdAt'>>
+  ) => void;
+  deleteReminder: (id: string) => void;
+  addReminderFollowUp: (
+    id: string,
+    note: string,
+    statusAfter?: ReminderStatus,
+    authorName?: string
+  ) => void;
+  logReminderSms: (
+    id: string,
+    entry: Omit<ReminderSmsLog, 'id' | 'sentAt'>
+  ) => void;
   addAccount: (input: Omit<AccountNode, 'id'>) => { ok: boolean; error?: string };
   updateAccount: (id: string, input: Partial<Omit<AccountNode, 'id'>>) => { ok: boolean; error?: string };
   deleteAccount: (id: string) => boolean;
@@ -772,6 +799,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const prevSqlFpRef = React.useRef<Map<string, string> | null>(null);
   const sqlFlushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const sqlFlushingRef = React.useRef<boolean>(false);
+  const sqlLegacySessionRef = React.useRef<boolean>(false);
+  const skipNextSqlDiffRef = React.useRef<boolean>(false);
 
   const getOperatorName = useCallback((): string => {
     const sess = loadActiveSession();
@@ -845,7 +874,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   const scheduleSqlFlush = useCallback(() => {
-    if (!sqlStatusRef.current.connected || !navigator.onLine) return;
+    if (!sqlLegacySessionRef.current || !navigator.onLine) return;
     if (sqlFlushTimerRef.current) clearTimeout(sqlFlushTimerRef.current);
     sqlFlushTimerRef.current = setTimeout(() => {
       void runSqlFlushInternal();
@@ -885,18 +914,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }
         }
 
-        if (!resolved && legacyResp.status === 'fulfilled' && legacyResp.value.ok) {
-          const legacyData = (await legacyResp.value.json().catch(() => null)) as SqlConnectionStatus | null;
-          if (legacyData) {
-            resolved = legacyData;
-          }
+        let legacyData: SqlConnectionStatus | null = null;
+        if (legacyResp.status === 'fulfilled' && legacyResp.value.ok) {
+          legacyData = (await legacyResp.value.json().catch(() => null)) as SqlConnectionStatus | null;
+        }
+        const legacyConnected = Boolean(legacyData?.connected);
+        sqlLegacySessionRef.current = legacyConnected;
+
+        if (!resolved && legacyData) {
+          resolved = legacyData;
         }
 
         if (!active || !resolved) return;
         sqlStatusRef.current = resolved;
         setSqlStatus(resolved);
+
+        // If connected via persistent /api/setup/status without a legacy /api/sql/status cookie session,
+        // clear any stale legacy outbox error so the healthy SQL status stays green.
+        if (resolved.connected && !legacyConnected) {
+          clearSqlSyncError();
+          setSqlLastError(null);
+        }
+
         setSqlMetaTick((t) => t + 1);
-        if (resolved.connected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
+        if (legacyConnected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
           void runSqlFlushInternal();
         }
       } catch {
@@ -915,19 +956,31 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       sqlStatusRef.current = detail;
       setSqlStatus(detail);
       if (!detail.connected) {
+        sqlLegacySessionRef.current = false;
+        setSqlLastError(null);
+      } else if (!sqlLegacySessionRef.current) {
+        clearSqlSyncError();
         setSqlLastError(null);
       }
       setSqlMetaTick((t) => t + 1);
-      if (detail.connected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
+      if (sqlLegacySessionRef.current && detail.connected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
         void runSqlFlushInternal();
       }
     };
 
+    const handleOutboxesCleared = () => {
+      setSqlLastError(null);
+      setSyncMetaTick((t) => t + 1);
+      setSqlMetaTick((t) => t + 1);
+    };
+
     window.addEventListener(SQL_STATUS_CHANGED_EVENT, handleSqlStatusEvent);
+    window.addEventListener('mizan:outboxes-cleared', handleOutboxesCleared);
     return () => {
       active = false;
       window.clearInterval(pollTimer);
       window.removeEventListener(SQL_STATUS_CHANGED_EVENT, handleSqlStatusEvent);
+      window.removeEventListener('mizan:outboxes-cleared', handleOutboxesCleared);
     };
   }, [runSqlFlushInternal]);
 
@@ -940,7 +993,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (auth.currentUser) {
         void runFlushInternal(auth.currentUser);
       }
-      if (sqlStatusRef.current.connected) {
+      if (sqlLegacySessionRef.current) {
         void runSqlFlushInternal();
       }
     };
@@ -1002,15 +1055,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    const { nextFp, queuedChanges } = diffStateIntoOutbox(
-      prevFingerprintsRef.current,
-      state,
-      getOperatorName()
-    );
-    prevFingerprintsRef.current = nextFp;
-    if (queuedChanges > 0) {
-      setSyncMetaTick((t) => t + 1);
-      scheduleFlush(firebaseUser);
+    // Only queue into Firebase cloud outbox when this device is linked to Firebase Auth.
+    // Otherwise SQL/standalone users accumulate phantom "pending server changes" with no target.
+    if (firebaseUser) {
+      const { nextFp, queuedChanges } = diffStateIntoOutbox(
+        prevFingerprintsRef.current,
+        state,
+        getOperatorName()
+      );
+      prevFingerprintsRef.current = nextFp;
+      if (queuedChanges > 0) {
+        setSyncMetaTick((t) => t + 1);
+        scheduleFlush(firebaseUser);
+      }
+    } else {
+      prevFingerprintsRef.current = buildFingerprints(state);
     }
 
     // Compute per-table diff summary for the Control Room audit log & SQL outbox
@@ -1075,10 +1134,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       recordTableSavesBatch(logEntries);
     }
 
-    // Mirror changes into durable SQL outbox whenever connected to a SQL server
-    if (!prevSqlFpRef.current) {
+    // Mirror changes into durable legacy SQL outbox only when a legacy /api/sql/status session is active
+    if (skipNextSqlDiffRef.current) {
+      skipNextSqlDiffRef.current = false;
+      prevFingerprintsRef.current = buildFingerprints(state);
+      prevSqlFpRef.current = buildSqlFingerprints(state);
+    } else if (!prevSqlFpRef.current) {
       prevSqlFpRef.current = nextBase;
-    } else if (sqlStatusRef.current.connected) {
+    } else if (sqlLegacySessionRef.current) {
       const sqlDiff = diffStateIntoSqlOutbox(prevSqlFpRef.current, state, operatorName);
       prevSqlFpRef.current = sqlDiff.nextFp;
       if (sqlDiff.queuedChanges > 0) {
@@ -4082,6 +4145,113 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [notify]
   );
 
+  const addReminder = useCallback(
+    (
+      input: Omit<ReminderItem, 'id' | 'createdAt' | 'updatedAt' | 'followUps' | 'smsLogs'>
+    ): ReminderItem => {
+      const now = new Date().toISOString();
+      const created: ReminderItem = {
+        ...input,
+        id: `rem_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        followUps: [],
+        smsLogs: [],
+        createdAt: now,
+        updatedAt: now,
+        completedAt: input.status === 'done' ? now : undefined,
+      };
+      setState((prev) => ({
+        ...prev,
+        reminders: [created, ...(prev.reminders ?? [])],
+      }));
+      notify(input.kind === 'note' ? 'یادداشت جدید ثبت شد.' : 'یادآوری جدید ثبت شد.');
+      return created;
+    },
+    [notify]
+  );
+
+  const updateReminder = useCallback(
+    (id: string, input: Partial<Omit<ReminderItem, 'id' | 'createdAt'>>) => {
+      const now = new Date().toISOString();
+      setState((prev) => ({
+        ...prev,
+        reminders: (prev.reminders ?? []).map((item) => {
+          if (item.id !== id) return item;
+          const nextStatus = input.status ?? item.status;
+          return {
+            ...item,
+            ...input,
+            updatedAt: now,
+            completedAt:
+              nextStatus === 'done' ? item.completedAt || now : input.status ? undefined : item.completedAt,
+          };
+        }),
+      }));
+      notify('تغییرات با موفقیت ذخیره شد.');
+    },
+    [notify]
+  );
+
+  const deleteReminder = useCallback(
+    (id: string) => {
+      setState((prev) => ({
+        ...prev,
+        reminders: (prev.reminders ?? []).filter((item) => item.id !== id),
+      }));
+      notify('مورد انتخاب‌شده حذف شد.', 'info');
+    },
+    [notify]
+  );
+
+  const addReminderFollowUp = useCallback(
+    (id: string, note: string, statusAfter?: ReminderStatus, authorName?: string) => {
+      const now = new Date().toISOString();
+      const logEntry: ReminderFollowUpLog = {
+        id: `fu_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        note: note.trim(),
+        statusAfter,
+        authorName,
+        createdAt: now,
+      };
+      setState((prev) => ({
+        ...prev,
+        reminders: (prev.reminders ?? []).map((item) => {
+          if (item.id !== id) return item;
+          const nextStatus = statusAfter ?? item.status;
+          return {
+            ...item,
+            status: nextStatus,
+            followUps: [logEntry, ...(item.followUps ?? [])],
+            updatedAt: now,
+            completedAt:
+              nextStatus === 'done' ? item.completedAt || now : statusAfter ? undefined : item.completedAt,
+          };
+        }),
+      }));
+      notify('گزارش پیگیری ثبت شد.');
+    },
+    [notify]
+  );
+
+  const logReminderSms = useCallback(
+    (id: string, entry: Omit<ReminderSmsLog, 'id' | 'sentAt'>) => {
+      const now = new Date().toISOString();
+      const smsLog: ReminderSmsLog = {
+        ...entry,
+        id: `sms_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sentAt: now,
+      };
+      setState((prev) => ({
+        ...prev,
+        reminders: (prev.reminders ?? []).map((item) =>
+          item.id === id
+            ? { ...item, smsLogs: [smsLog, ...(item.smsLogs ?? [])], updatedAt: now }
+            : item
+        ),
+      }));
+    },
+    []
+  );
+
   const addAccount = useCallback(
     (input: Omit<AccountNode, 'id'>): { ok: boolean; error?: string } => {
       const trimmedCode = input.code.trim();
@@ -5691,8 +5861,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return next;
       });
 
+      skipNextSqlDiffRef.current = true;
       clearSqlOutbox();
+      clearCloudOutbox();
+      setSqlLastError(null);
       setSqlMetaTick((t) => t + 1);
+      setSyncMetaTick((t) => t + 1);
       notify(
         `خام کردن انتخابی انجام شد (${toPersianDigits(normalized.length)} بخش، ${toPersianDigits(removedCount)} رکورد).`,
         'success'
@@ -5902,6 +6076,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         renumberJournalVouchers,
         syncMissingJournalVouchers,
         updateSettings,
+        addReminder,
+        updateReminder,
+        deleteReminder,
+        addReminderFollowUp,
+        logReminderSms,
         addAccount,
         updateAccount,
         deleteAccount,
@@ -5971,7 +6150,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   displayName: firebaseUser.displayName,
                 }
               : null,
-            pendingCount: meta.pendingCount,
+            pendingCount: firebaseUser ? meta.pendingCount : listCloudOutboxItems().length > 0 && sqlStatus.connected ? 0 : meta.pendingCount,
             lastSyncAt: meta.lastSyncAt,
             lastError: lastSyncError,
             activeListeners,
@@ -6053,15 +6232,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         sqlSync: (() => {
           void sqlMetaTick;
           const meta = getSqlSyncMetaSnapshot();
+          const useLegacyMeta = sqlLegacySessionRef.current;
           return {
             connected: sqlStatus.connected,
             engine: sqlStatus.engine,
             serverName: sqlStatus.serverName,
             databaseName: sqlStatus.databaseName,
-            pendingCount: meta.pendingCount,
-            isSyncing: sqlIsSyncing,
+            pendingCount: useLegacyMeta ? meta.pendingCount : 0,
+            isSyncing: useLegacyMeta ? sqlIsSyncing : false,
             lastSyncAt: meta.lastSyncAt || sqlStatus.lastSyncAt || null,
-            lastError: sqlLastError || meta.lastError,
+            lastError: useLegacyMeta ? sqlLastError || meta.lastError : null,
             recordsSyncedTotal: meta.recordsSyncedTotal,
           };
         })(),

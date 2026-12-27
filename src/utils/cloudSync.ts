@@ -539,3 +539,12 @@ export function getSyncMetaSnapshot() {
   const pendingCount = Object.keys(loadOutbox()).length;
   return { ...meta, pendingCount };
 }
+
+export function listCloudOutboxItems(): OutboxItem[] {
+  const outbox = loadOutbox();
+  return Object.values(outbox).sort((a, b) => (b.queuedAt || '').localeCompare(a.queuedAt || ''));
+}
+
+export function clearCloudOutbox(): void {
+  saveOutbox({});
+}

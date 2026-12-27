@@ -35,11 +35,13 @@ import {
   type SqlWriteVerifyResultDto,
   clearSqlVerifyTestRowsApi,
   createNativeSqlBackupApi,
+  fetchSqlSetupStatus,
   fetchSqlTableCountsApi,
   resetSelectedSqlDataApi,
   verifySqlWriteApi,
 } from '../utils/sqlApiClient';
 import { formatNumber, toPersianDigits } from '../utils/format';
+import { emitSqlStatusChanged } from '../utils/sqlAutoSync';
 import { Modal } from './Modal';
 
 interface DataResetAndVerifyPanelProps {
@@ -251,6 +253,18 @@ export const DataResetAndVerifyPanel: React.FC<DataResetAndVerifyPanelProps> = (
       }
       setResetSummary(summaryParts.join(' '));
       void loadSqlTables();
+      void fetchSqlSetupStatus()
+        .then((st) => {
+          emitSqlStatusChanged({
+            connected: Boolean(st.connected),
+            engine: 'mssql',
+            serverName: st.config?.server,
+            port: st.config?.port,
+            databaseName: st.config?.database,
+            username: st.config?.username,
+          });
+        })
+        .catch(() => {});
     } catch (err) {
       setResetError(err instanceof Error ? err.message : 'خطا در خام کردن اطلاعات.');
     } finally {

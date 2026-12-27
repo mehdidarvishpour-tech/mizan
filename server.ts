@@ -2838,6 +2838,102 @@ app.get('/api/bot/errors', requireMizanAdmin, (req, res) => {
   res.json({ ok: true, errors: botStore.listErrors(limit) });
 });
 
+app.post('/api/sms/send-reminder', async (req, res) => {
+  try {
+    const body = (req.body ?? {}) as {
+      phone?: string;
+      message?: string;
+      provider?: string;
+      senderLine?: string;
+      reminderTitle?: string;
+    };
+    const rawPhone = typeof body.phone === 'string' ? body.phone : '';
+    const message = typeof body.message === 'string' ? body.message.trim() : '';
+    const provider = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : 'کاوه‌نگار';
+    const senderLine = typeof body.senderLine === 'string' ? body.senderLine.trim() : '';
+
+    const digits = rawPhone
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[^\d+]/g, '');
+    let normalized = digits;
+    if (normalized.startsWith('+98')) normalized = `0${normalized.slice(3)}`;
+    else if (normalized.startsWith('0098')) normalized = `0${normalized.slice(4)}`;
+    else if (normalized.startsWith('98') && normalized.length === 12) normalized = `0${normalized.slice(2)}`;
+    else if (normalized.startsWith('9') && normalized.length === 10) normalized = `0${normalized}`;
+
+    if (!/^09\d{9}$/.test(normalized)) {
+      res.status(400).json({
+        ok: false,
+        configured: false,
+        error: 'شماره موبایل گیرنده معتبر نیست (مثال: 09123456789).',
+      });
+      return;
+    }
+    if (!message) {
+      res.status(400).json({
+        ok: false,
+        configured: false,
+        error: 'متن پیامک یادآوری نمی‌تواند خالی باشد.',
+      });
+      return;
+    }
+
+    const smsUri = `sms:${normalized}?body=${encodeURIComponent(message)}`;
+    const kavenegarKey = process.env['KAVENEGAR_API_KEY']?.trim();
+
+    if (provider === 'کاوه‌نگار' && kavenegarKey) {
+      const params = new URLSearchParams({
+        receptor: normalized,
+        message,
+        ...(senderLine ? { sender: senderLine } : {}),
+      });
+      const resp = await fetch(
+        `https://api.kavenegar.com/v1/${encodeURIComponent(kavenegarKey)}/sms/send.json?${params.toString()}`,
+        { method: 'GET' }
+      );
+      const data = (await resp.json().catch(() => null)) as {
+        return?: { status?: number; message?: string };
+      } | null;
+      if (resp.ok && data?.return?.status === 200) {
+        res.json({
+          ok: true,
+          configured: true,
+          provider,
+          phone: normalized,
+          message: `پیامک یادآوری با موفقیت از طریق ${provider} ارسال شد.`,
+        });
+        return;
+      }
+      res.status(502).json({
+        ok: false,
+        configured: true,
+        provider,
+        phone: normalized,
+        smsUri,
+        error: data?.return?.message || `خطا در ارسال پیامک از طریق ${provider}`,
+      });
+      return;
+    }
+
+    // No gateway API key configured on the server — return honest unconfigured state with native sms: fallback
+    res.json({
+      ok: false,
+      configured: false,
+      provider,
+      phone: normalized,
+      smsUri,
+      error: `کلید API سامانه پیامک (${provider}) در تنظیمات سرور ثبت نشده است. می‌توانید متن را کپی کرده یا با برنامه پیامک گوشی ارسال کنید.`,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      configured: false,
+      error: err instanceof Error ? err.message : 'خطای داخلی در ارسال پیامک یادآوری.',
+    });
+  }
+});
+
 async function startServer() {
   const netCfg = loadNetworkModeConfig();
   const port = Number(process.env['PORT'] || netCfg.port || 3000);

@@ -376,6 +376,10 @@ export interface StoreSettings {
   smsSendOnCheckDue?: boolean;
   smsSaleTemplate?: string;
   smsReceiptTemplate?: string;
+  smsReminderTemplate?: string;
+
+  // تنظیمات نمایش یادآوری‌ها و یادداشت‌ها در پیشخوان
+  reminderDashboardSettings?: ReminderDashboardSettings;
 
   // تنظیمات قالب‌های چاپی فاکتور
   printSettings?: InvoicePrintSettings;
@@ -886,7 +890,65 @@ export interface StoreState {
   invoiceAuditLogs?: InvoiceChangeLogEntry[];
   networkEvents?: NetworkAuditLogItem[];
   wordpressOrders?: WordPressOrderRecord[];
+  reminders?: ReminderItem[];
   documentCounters?: DocumentCounters;
+}
+
+// ==================== Reminders, Notes & Follow-ups ====================
+
+export type ReminderKind = 'reminder' | 'note';
+export type ReminderPriority = 'low' | 'normal' | 'high' | 'urgent';
+export type ReminderStatus = 'pending' | 'in_progress' | 'done' | 'cancelled';
+
+export interface ReminderFollowUpLog {
+  id: string;
+  note: string;
+  statusAfter?: ReminderStatus;
+  createdAt: string;
+  authorName?: string;
+}
+
+export interface ReminderSmsLog {
+  id: string;
+  phone: string;
+  message: string;
+  provider?: string;
+  status: 'sent' | 'not_configured' | 'failed';
+  detail?: string;
+  sentAt: string;
+}
+
+export interface ReminderItem {
+  id: string;
+  kind: ReminderKind;
+  title: string;
+  content: string;
+  /** Gregorian ISO date YYYY-MM-DD */
+  date: string;
+  /** 24-hour local time HH:MM */
+  time: string;
+  priority: ReminderPriority;
+  status: ReminderStatus;
+  showOnDashboard: boolean;
+  contactId?: string;
+  contactName?: string;
+  recipientPhone?: string;
+  linkedRef?: string;
+  followUps?: ReminderFollowUpLog[];
+  smsLogs?: ReminderSmsLog[];
+  createdBy?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface ReminderDashboardSettings {
+  enabled: boolean;
+  showNotes: boolean;
+  windowMode: 'overdue_and_today' | 'upcoming_days' | 'all_active';
+  upcomingDays: number;
+  maxItems: number;
+  autoHighlightMinutesBefore: number;
 }
 
 // ==================== Inventory Valuation, Vouchers & Stocktaking ====================
@@ -1236,6 +1298,7 @@ export type ViewTab =
   | 'users'
   | 'wordpress_store'
   | 'bot_integration'
+  | 'reminders'
   | 'enterprise_governance'
   | 'system_control';
 

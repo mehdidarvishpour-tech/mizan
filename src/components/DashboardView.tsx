@@ -7,9 +7,11 @@ import {
   ArrowUp,
   Banknote,
   BarChart3,
+  Bell,
   BookOpen,
   CalendarClock,
   Check,
+  Clock,
   CloudUpload,
   Columns2,
   Eye,
@@ -17,7 +19,10 @@ import {
   FileCheck2,
   GripVertical,
   LayoutGrid,
+  MessageSquare,
   Package,
+  PencilLine,
+  Plus,
   RotateCcw,
   Settings,
   ShieldCheck,
@@ -25,6 +30,7 @@ import {
   ShoppingCart,
   Smartphone,
   Square,
+  StickyNote,
   TrendingUp,
   UserCheck,
   Users,
@@ -34,6 +40,7 @@ import type {
   AppUser,
   Invoice,
   PermissionMap,
+  ReminderItem,
   TransactionType,
   ViewTab,
 } from '../types/store';
@@ -49,8 +56,20 @@ import {
   getInvoiceSettlementStatus,
   getPaymentMethodLabel,
   todayISODate,
+  toPersianDigits,
 } from '../utils/format';
+import {
+  getDashboardVisibleReminders,
+  getReminderTimingInfo,
+  REMINDER_PRIORITY_BADGE_CLASS,
+  REMINDER_PRIORITY_LABELS,
+} from '../utils/reminders';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
+import {
+  ReminderEditorModal,
+  ReminderFollowUpModal,
+  ReminderSmsModal,
+} from './ReminderModals';
 
 interface DashboardViewProps {
   currentUser: AppUser;
@@ -81,6 +100,7 @@ const QUICK_MODULES: QuickModuleDef[] = [
     icon: UserCheck,
   },
   { tab: 'checks', label: 'مدیریت چک‌ها', desc: 'چک‌های دریافتی و پرداختی', icon: FileCheck2 },
+  { tab: 'reminders', label: 'یادآوری و یادداشت‌ها', desc: 'پیگیری و پیامک یادآوری', icon: Bell },
   { tab: 'stocktaking', label: 'انبارگردانی و حواله‌ها', desc: 'شمارش، مغایرت و قیمت‌گذاری', icon: Package },
   { tab: 'journal_vouchers', label: 'اسناد حسابداری', desc: 'دفتر اسناد دوبل خودکار', icon: BookOpen },
   { tab: 'inventory', label: 'کالا و موجودی', desc: 'کنترل انبار و کاردکس', icon: Package },
@@ -93,6 +113,7 @@ const QUICK_MODULES: QuickModuleDef[] = [
 type DashboardWidgetId =
   | 'welcome_shortcuts'
   | 'kpi_strip'
+  | 'reminders_notes'
   | 'check_reminders'
   | 'management_charts'
   | 'sales_chart'
@@ -114,6 +135,7 @@ interface PersistedDashboardLayout {
 const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
   welcome_shortcuts: 'خوش‌آمدگویی و دسترسی سریع ماژول‌ها',
   kpi_strip: 'آمار کلیدی فروشگاه',
+  reminders_notes: 'یادآوری‌ها، یادداشت‌ها و پیگیری‌ها',
   check_reminders: 'یادآوری سررسید چک‌ها',
   management_charts: 'نمودارهای مدیریتی و تحلیلی',
   sales_chart: 'نمودار روند خرید و فروش ۷ روز اخیر',
@@ -125,8 +147,9 @@ const WIDGET_LABELS: Record<DashboardWidgetId, string> = {
 const DEFAULT_WIDGET_LAYOUT: DashboardWidgetLayoutItem[] = [
   { id: 'welcome_shortcuts', visible: true, span: 'full' },
   { id: 'kpi_strip', visible: true, span: 'full' },
+  { id: 'reminders_notes', visible: true, span: 'half' },
   { id: 'check_reminders', visible: true, span: 'half' },
-  { id: 'sales_chart', visible: true, span: 'half' },
+  { id: 'sales_chart', visible: true, span: 'full' },
   { id: 'management_charts', visible: true, span: 'full' },
   { id: 'low_stock', visible: true, span: 'half' },
   { id: 'outstanding', visible: true, span: 'half' },
@@ -193,7 +216,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onQuickTransaction,
   onOpenBackup,
 }) => {
-  const { state, notify } = useStore();
+  const { state, notify, updateReminder } = useStore();
   const [hoveredDay, setHoveredDay] = useState<string | null>(null);
   const [chartRange, setChartRange] = useState<7 | 30>(7);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
@@ -205,10 +228,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [dragOverWidgetId, setDragOverWidgetId] = useState<DashboardWidgetId | null>(null);
   const [draggingShortcutTab, setDraggingShortcutTab] = useState<ViewTab | null>(null);
   const [dragOverShortcutTab, setDragOverShortcutTab] = useState<ViewTab | null>(null);
+  const [reminderNowMs, setReminderNowMs] = useState<number>(() => Date.now());
+  const [reminderEditorOpen, setReminderEditorOpen] = useState(false);
+  const [editingReminder, setEditingReminder] = useState<ReminderItem | null>(null);
+  const [followUpReminder, setFollowUpReminder] = useState<ReminderItem | null>(null);
+  const [smsReminder, setSmsReminder] = useState<ReminderItem | null>(null);
 
   useEffect(() => {
     setLayout(loadDashboardLayout(currentUser.id));
   }, [currentUser.id]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setReminderNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const dashboardReminders = useMemo(
+    () =>
+      getDashboardVisibleReminders(
+        state.reminders ?? [],
+        state.settings.reminderDashboardSettings,
+        reminderNowMs
+      ),
+    [state.reminders, state.settings.reminderDashboardSettings, reminderNowMs]
+  );
 
   const persistLayout = (next: PersistedDashboardLayout) => {
     setLayout(next);
@@ -541,6 +584,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         return true;
       case 'kpi_strip':
         return kpiCards.length > 0;
+      case 'reminders_notes':
+        return dashboardReminders.settings.enabled;
       case 'check_reminders':
         return canSeeChecks || canSeeTreasury;
       case 'management_charts':
@@ -730,6 +775,170 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="mt-1.5 text-xs text-slate-500 tabular-nums">{card.sub}</div>
               </div>
             ))}
+          </div>
+        );
+
+      case 'reminders_notes':
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl flex flex-col h-full">
+            <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Bell className="w-4 h-4 text-teal-700 shrink-0" />
+                <div className="min-w-0">
+                  <h2 className="text-sm font-bold text-slate-900 truncate">
+                    یادآوری‌ها، یادداشت‌ها و پیگیری‌ها
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                    {formatNumber(dashboardReminders.overdueCount)} عقب‌افتاده ·{' '}
+                    {formatNumber(dashboardReminders.todayOrSoonCount)} امروز/نزدیک ·{' '}
+                    {formatNumber(dashboardReminders.notesCount)} یادداشت فعال
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingReminder(null);
+                    setReminderEditorOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>جدید</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('reminders')}
+                  className="inline-flex items-center gap-1 text-xs font-medium text-teal-700 hover:text-teal-900 whitespace-nowrap"
+                >
+                  <span>همه</span>
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {dashboardReminders.visible.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2">
+                <Bell className="w-6 h-6 text-slate-300" />
+                <p className="text-xs font-semibold text-slate-700">
+                  یادآوری یا یادداشت فعالی در بازه انتخابی پیشخوان نیست
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingReminder(null);
+                    setReminderEditorOpen(true);
+                  }}
+                  className="text-xs font-semibold text-teal-700 hover:underline"
+                >
+                  ایجاد اولین یادآوری یا یادداشت
+                </button>
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 flex-1 overflow-y-auto max-h-[340px]">
+                {dashboardReminders.visible.map((item) => {
+                  const timing = getReminderTimingInfo(
+                    item,
+                    reminderNowMs,
+                    dashboardReminders.settings.autoHighlightMinutesBefore
+                  );
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3.5 space-y-2 transition-colors ${
+                        timing.kind === 'overdue'
+                          ? 'bg-rose-50/40'
+                          : timing.kind === 'soon'
+                            ? 'bg-amber-50/40'
+                            : 'hover:bg-slate-50/70'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex items-center gap-1.5">
+                            {item.kind === 'note' ? (
+                              <StickyNote className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                            ) : (
+                              <Clock
+                                className={`w-3.5 h-3.5 shrink-0 ${
+                                  timing.kind === 'overdue' ? 'text-rose-700' : 'text-teal-700'
+                                }`}
+                              />
+                            )}
+                            <span className="text-xs font-bold text-slate-900 truncate">
+                              {item.title}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                            <span className={`px-1.5 py-0.5 rounded border font-semibold ${timing.badgeClass}`}>
+                              {timing.label}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded border font-semibold ${REMINDER_PRIORITY_BADGE_CLASS[item.priority]}`}
+                            >
+                              {REMINDER_PRIORITY_LABELS[item.priority]}
+                            </span>
+                            {item.contactName && (
+                              <span className="text-slate-500 truncate max-w-[140px]">
+                                {item.contactName}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        <div className="text-left text-[10px] text-slate-500 tabular-nums shrink-0">
+                          <div>{formatJalaliDate(item.date)}</div>
+                          <div dir="ltr" className="font-bold text-slate-700">
+                            {toPersianDigits(item.time)}
+                          </div>
+                        </div>
+                      </div>
+
+                      {item.content && (
+                        <p className="text-[11px] text-slate-600 line-clamp-2">{item.content}</p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => updateReminder(item.id, { status: 'done' })}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100"
+                        >
+                          <Check className="w-3 h-3" />
+                          <span>انجام</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFollowUpReminder(item)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded bg-teal-50 text-teal-800 border border-teal-200 hover:bg-teal-100"
+                        >
+                          <span>پیگیری</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSmsReminder(item)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded bg-sky-50 text-sky-800 border border-sky-200 hover:bg-sky-100"
+                        >
+                          <MessageSquare className="w-3 h-3" />
+                          <span>پیامک</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingReminder(item);
+                            setReminderEditorOpen(true);
+                          }}
+                          className="mr-auto p-1 text-slate-400 hover:text-slate-800 rounded"
+                          title="ویرایش"
+                        >
+                          <PencilLine className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         );
 
@@ -1575,6 +1784,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         onClose={() => setPreviewInvoice(null)}
         onSettleRemaining={onQuickTransaction}
       />
+
+      <ReminderEditorModal
+        open={reminderEditorOpen}
+        onClose={() => setReminderEditorOpen(false)}
+        editing={editingReminder}
+        operatorName={currentUser.fullName}
+      />
+      <ReminderFollowUpModal
+        item={followUpReminder}
+        onClose={() => setFollowUpReminder(null)}
+        operatorName={currentUser.fullName}
+        onOpenSms={(item) => setSmsReminder(item)}
+      />
+      <ReminderSmsModal item={smsReminder} onClose={() => setSmsReminder(null)} />
     </div>
   );
 };
