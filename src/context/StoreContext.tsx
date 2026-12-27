@@ -99,12 +99,17 @@ import {
   SQL_STATUS_CHANGED_EVENT,
   type SqlSyncSnapshot,
   buildSqlFingerprints,
+  clearSqlOutbox,
   diffStateIntoSqlOutbox,
   enqueueFullSqlWorkspace,
   flushSqlOutbox,
   getSqlSyncMetaSnapshot,
 } from '../utils/sqlAutoSync';
 import type { SqlConnectionStatus } from '../../shared/sqlSchema';
+import {
+  type ResetCategoryId,
+  normalizeResetCategorySelection,
+} from '../../shared/resetCategories';
 import {
   buildInvoiceCreatedLog,
   buildInvoiceDeletedLog,
@@ -535,6 +540,10 @@ interface StoreContextValue {
   exportNamedBackup: (filenamePrefix?: string) => { filename: string; bytes: number };
   importBackup: (jsonText: string) => boolean;
   resetSampleData: () => void;
+  resetSelectedData: (categoryIds: ResetCategoryId[]) => {
+    appliedCategories: ResetCategoryId[];
+    removedCount: number;
+  };
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -843,23 +852,62 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }, 1200);
   }, [runSqlFlushInternal]);
 
-  // Probe active SQL server session & listen for status changes from SqlSetupPanel
+  // Probe active SQL server connection (both persistent /api/setup/status and session /api/sql/status)
   useEffect(() => {
     let active = true;
-    fetch('/api/sql/status', { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: SqlConnectionStatus | null) => {
-        if (!active || !data) return;
-        sqlStatusRef.current = data;
-        setSqlStatus(data);
+    const probeCombinedSqlStatus = async () => {
+      try {
+        const [setupResp, legacyResp] = await Promise.allSettled([
+          fetch('/api/setup/status', { credentials: 'include' }),
+          fetch('/api/sql/status', { credentials: 'include' }),
+        ]);
+
+        let resolved: SqlConnectionStatus | null = null;
+        if (setupResp.status === 'fulfilled' && setupResp.value.ok) {
+          const setupData = (await setupResp.value.json().catch(() => null)) as {
+            connected?: boolean;
+            config?: {
+              server?: string;
+              port?: number;
+              database?: string;
+              username?: string;
+            } | null;
+          } | null;
+          if (setupData?.connected) {
+            resolved = {
+              connected: true,
+              engine: 'mssql',
+              serverName: setupData.config?.server,
+              port: setupData.config?.port,
+              databaseName: setupData.config?.database,
+              username: setupData.config?.username,
+            };
+          }
+        }
+
+        if (!resolved && legacyResp.status === 'fulfilled' && legacyResp.value.ok) {
+          const legacyData = (await legacyResp.value.json().catch(() => null)) as SqlConnectionStatus | null;
+          if (legacyData) {
+            resolved = legacyData;
+          }
+        }
+
+        if (!active || !resolved) return;
+        sqlStatusRef.current = resolved;
+        setSqlStatus(resolved);
         setSqlMetaTick((t) => t + 1);
-        if (data.connected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
+        if (resolved.connected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
           void runSqlFlushInternal();
         }
-      })
-      .catch(() => {
+      } catch {
         // Offline or backend unavailable
-      });
+      }
+    };
+
+    void probeCombinedSqlStatus();
+    const pollTimer = window.setInterval(() => {
+      void probeCombinedSqlStatus();
+    }, 25_000);
 
     const handleSqlStatusEvent = (ev: Event) => {
       const detail = (ev as CustomEvent<SqlConnectionStatus>).detail;
@@ -878,6 +926,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     window.addEventListener(SQL_STATUS_CHANGED_EVENT, handleSqlStatusEvent);
     return () => {
       active = false;
+      window.clearInterval(pollTimer);
       window.removeEventListener(SQL_STATUS_CHANGED_EVENT, handleSqlStatusEvent);
     };
   }, [runSqlFlushInternal]);
@@ -5563,6 +5612,96 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     notify('داده‌های نمونه فروشگاه بازنشانی شد.', 'info');
   }, [notify]);
 
+  const resetSelectedData = useCallback(
+    (categoryIds: ResetCategoryId[]) => {
+      const normalized = normalizeResetCategorySelection(categoryIds);
+      const selected = new Set<ResetCategoryId>(normalized);
+
+      if (normalized.length === 0) {
+        return { appliedCategories: [], removedCount: 0 };
+      }
+
+      const snap = stateRef.current;
+      let removedCount = 0;
+      if (selected.has('invoices')) removedCount += snap.invoices.length;
+      if (selected.has('journalVouchers')) removedCount += snap.journalVouchers.length;
+      if (selected.has('transactions')) removedCount += snap.transactions.length;
+      if (selected.has('checks')) removedCount += snap.checks.length;
+      if (selected.has('inventoryVouchers')) removedCount += (snap.inventoryVouchers ?? []).length;
+      if (selected.has('warehouseTransfers')) removedCount += (snap.warehouseTransfers ?? []).length;
+      if (selected.has('stockMovements')) removedCount += snap.stockMovements.length;
+      if (selected.has('stocktakingSessions')) removedCount += (snap.stocktakingSessions ?? []).length;
+      if (selected.has('cashierShifts')) removedCount += (snap.cashierShifts ?? []).length;
+      if (selected.has('productionOrders')) removedCount += (snap.productionOrders ?? []).length;
+      if (selected.has('productionBoms')) removedCount += (snap.productionBoms ?? []).length;
+      if (selected.has('wordpressOrders')) removedCount += (snap.wordpressOrders ?? []).length;
+      if (selected.has('invoiceAuditLogs')) removedCount += (snap.invoiceAuditLogs ?? []).length;
+      if (selected.has('networkEvents')) removedCount += (snap.networkEvents ?? []).length;
+      if (selected.has('contacts')) removedCount += snap.contacts.length;
+      if (selected.has('products')) removedCount += snap.products.length;
+      if (selected.has('financialAccounts')) removedCount += snap.financialAccounts.length;
+      if (selected.has('warehouses')) removedCount += Math.max(0, snap.warehouses.length - 1);
+
+      setState((prev) => {
+        const next: StoreState = { ...prev };
+        if (selected.has('invoices')) next.invoices = [];
+        if (selected.has('journalVouchers')) next.journalVouchers = [];
+        if (selected.has('transactions')) next.transactions = [];
+        if (selected.has('checks')) next.checks = [];
+        if (selected.has('inventoryVouchers')) next.inventoryVouchers = [];
+        if (selected.has('warehouseTransfers')) next.warehouseTransfers = [];
+        if (selected.has('stockMovements')) next.stockMovements = [];
+        if (selected.has('stocktakingSessions')) next.stocktakingSessions = [];
+        if (selected.has('cashierShifts')) next.cashierShifts = [];
+        if (selected.has('productionOrders')) next.productionOrders = [];
+        if (selected.has('productionBoms')) next.productionBoms = [];
+        if (selected.has('wordpressOrders')) next.wordpressOrders = [];
+        if (selected.has('invoiceAuditLogs')) next.invoiceAuditLogs = [];
+        if (selected.has('networkEvents')) next.networkEvents = [];
+        if (selected.has('contacts')) next.contacts = [];
+        if (selected.has('products')) next.products = [];
+        if (selected.has('financialAccounts')) {
+          next.financialAccounts = [
+            {
+              id: 'acc-cash-main',
+              code: '101',
+              name: 'صندوق اصلی فروشگاه',
+              type: 'cash',
+              isDefault: true,
+              isActive: true,
+              createdAt: new Date().toISOString(),
+            },
+          ];
+          next.settings = {
+            ...next.settings,
+            openingCash: 0,
+            openingBank: 0,
+          };
+        }
+        if (selected.has('warehouses')) {
+          const defaultWh = createDefaultWarehouses();
+          next.warehouses = defaultWh.slice(0, 1);
+        }
+        if (selected.has('accounts')) {
+          next.accounts = createDefaultAccounts();
+        }
+        if (selected.has('documentCounters')) {
+          next.documentCounters = undefined;
+        }
+        return next;
+      });
+
+      clearSqlOutbox();
+      setSqlMetaTick((t) => t + 1);
+      notify(
+        `خام کردن انتخابی انجام شد (${toPersianDigits(normalized.length)} بخش، ${toPersianDigits(removedCount)} رکورد).`,
+        'success'
+      );
+      return { appliedCategories: normalized, removedCount };
+    },
+    [notify]
+  );
+
   const openCashierShift = useCallback(
     (input: {
       cashierId: string;
@@ -5807,6 +5946,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         exportNamedBackup,
         importBackup,
         resetSampleData,
+        resetSelectedData,
         cloudSync: (() => {
           void syncMetaTick;
           const meta = getSyncMetaSnapshot();

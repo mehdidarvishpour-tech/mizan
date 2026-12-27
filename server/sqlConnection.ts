@@ -62,6 +62,11 @@ import {
   selectPreferredDataDirectory,
   validateCustomDataDirectory,
 } from './sqlStoragePath.ts';
+import {
+  RESET_CATEGORIES,
+  type ResetCategoryId,
+  normalizeResetCategorySelection,
+} from '../shared/resetCategories.ts';
 
 export interface DiscoveredSqlDatabase {
   name: string;
@@ -1024,5 +1029,455 @@ export async function closeActiveSqlPool(): Promise<void> {
   activeBackupDrillService = null;
   if (p) {
     await p.close().catch(() => {});
+  }
+}
+
+// ==================== Live Table Counts, Write Verification, Selective Reset & Native SQL Backup ====================
+
+export interface SqlTableCountItem {
+  tableName: string;
+  rowCount: number;
+  selectQuery: string;
+}
+
+const VERIFIED_TABLE_LIST: readonly string[] = [
+  'invoices',
+  'invoice_items',
+  'journal_vouchers',
+  'journal_voucher_lines',
+  'treasury_transactions',
+  'checks',
+  'contacts',
+  'products',
+  'warehouse_stock',
+  'inventory_vouchers',
+  'inventory_voucher_items',
+  'warehouse_transfers',
+  'warehouse_transfer_items',
+  'stock_movements',
+  'financial_accounts',
+  'warehouses',
+  'branches',
+  'users',
+  'document_counters',
+  'audit_logs',
+  'error_logs',
+  'mizan_write_verify_test',
+];
+
+export async function getSqlTableRowCounts(): Promise<{
+  ok: boolean;
+  database?: string;
+  server?: string;
+  tables: SqlTableCountItem[];
+  error?: string;
+}> {
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return {
+      ok: false,
+      tables: [],
+      error: 'اتصال فعال به SQL Server برقرار نیست.',
+    };
+  }
+  try {
+    const res = await activePool.request().query(`
+      SELECT t.name AS table_name, SUM(p.rows) AS row_count
+      FROM sys.tables t
+      INNER JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+      INNER JOIN sys.schemas s ON s.schema_id = t.schema_id
+      WHERE s.name = N'dbo'
+      GROUP BY t.name
+      ORDER BY t.name ASC;
+    `);
+    const map = new Map<string, number>();
+    for (const r of (res.recordset || []) as Array<{ table_name?: string; row_count?: string | number }>) {
+      if (!r.table_name) continue;
+      map.set(String(r.table_name), Number(r.row_count ?? 0) || 0);
+    }
+
+    const tables: SqlTableCountItem[] = [];
+    for (const name of VERIFIED_TABLE_LIST) {
+      if (!map.has(name)) continue;
+      tables.push({
+        tableName: name,
+        rowCount: map.get(name) ?? 0,
+        selectQuery: `SELECT TOP (50) * FROM dbo.[${name}];`,
+      });
+    }
+    return {
+      ok: true,
+      database: activeConfig.database,
+      server: activeConfig.server,
+      tables,
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return { ok: false, tables: [], error: safe.message };
+  }
+}
+
+export interface SqlWriteVerifyResult {
+  ok: boolean;
+  testCode?: string;
+  record?: {
+    id: string;
+    testCode: string;
+    note: string;
+    createdBy: string | null;
+    createdAt: string;
+  };
+  keptInTable?: boolean;
+  database?: string;
+  tableName?: string;
+  selectQuery?: string;
+  totalTestRows?: number;
+  latencyMs?: number;
+  error?: string;
+}
+
+const VERIFY_TABLE_DDL = `
+IF OBJECT_ID(N'dbo.mizan_write_verify_test', N'U') IS NULL
+CREATE TABLE dbo.mizan_write_verify_test (
+  id NVARCHAR(64) NOT NULL PRIMARY KEY,
+  test_code NVARCHAR(40) NOT NULL,
+  note NVARCHAR(250) NOT NULL,
+  created_by NVARCHAR(120) NULL,
+  created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+);`;
+
+export async function verifySqlDatabaseWrite(options?: {
+  keepRow?: boolean;
+  note?: string;
+  actor?: string;
+}): Promise<SqlWriteVerifyResult> {
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return {
+      ok: false,
+      error: 'ابتدا اتصال به SQL Server را برقرار کنید.',
+    };
+  }
+
+  const startedAt = Date.now();
+  const keepRow = options?.keepRow !== false;
+  const id = `verify-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const testCode = `TEST-${String(Math.floor(1000 + Math.random() * 9000))}-${String(Date.now()).slice(-4)}`;
+  const note = String(options?.note || 'تست واقعی ذخیره و خواندن اطلاعات در SQL Server').trim().slice(0, 240);
+  const actor = String(options?.actor || 'admin').trim().slice(0, 110);
+
+  try {
+    await activePool.request().query(VERIFY_TABLE_DDL);
+
+    const insReq = activePool.request();
+    insReq.input('id', sql.NVarChar(64), id);
+    insReq.input('testCode', sql.NVarChar(40), testCode);
+    insReq.input('note', sql.NVarChar(250), note);
+    insReq.input('createdBy', sql.NVarChar(120), actor);
+    await insReq.query(`
+      INSERT INTO dbo.mizan_write_verify_test (id, test_code, note, created_by)
+      VALUES (@id, @testCode, @note, @createdBy);
+    `);
+
+    const selReq = activePool.request();
+    selReq.input('id', sql.NVarChar(64), id);
+    const selRes = await selReq.query(`
+      SELECT id, test_code, note, created_by, created_at
+      FROM dbo.mizan_write_verify_test
+      WHERE id = @id;
+    `);
+    const row = selRes.recordset[0] as
+      | { id: string; test_code: string; note: string; created_by: string | null; created_at: Date | string }
+      | undefined;
+
+    if (!row) {
+      return {
+        ok: false,
+        error: 'رکورد تستی ثبت شد اما هنگام خواندن مجدد از دیتابیس پیدا نشد.',
+      };
+    }
+
+    if (!keepRow) {
+      const delReq = activePool.request();
+      delReq.input('id', sql.NVarChar(64), id);
+      await delReq.query('DELETE FROM dbo.mizan_write_verify_test WHERE id = @id;');
+    }
+
+    const cntRes = await activePool.request().query('SELECT COUNT(1) AS cnt FROM dbo.mizan_write_verify_test;');
+    const totalTestRows = Number(cntRes.recordset[0]?.cnt ?? 0) || 0;
+
+    return {
+      ok: true,
+      testCode: row.test_code,
+      record: {
+        id: row.id,
+        testCode: row.test_code,
+        note: row.note,
+        createdBy: row.created_by,
+        createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+      },
+      keptInTable: keepRow,
+      database: activeConfig.database,
+      tableName: 'dbo.mizan_write_verify_test',
+      selectQuery: `SELECT TOP (50) * FROM dbo.mizan_write_verify_test ORDER BY created_at DESC;`,
+      totalTestRows,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return { ok: false, error: safe.message };
+  }
+}
+
+export async function deleteSqlVerifyTestRows(): Promise<{ ok: boolean; deleted: number; error?: string }> {
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return { ok: false, deleted: 0, error: 'اتصال فعال به SQL Server برقرار نیست.' };
+  }
+  try {
+    const existsRes = await activePool.request().query(`
+      SELECT OBJECT_ID(N'dbo.mizan_write_verify_test', N'U') AS obj_id;
+    `);
+    if (!existsRes.recordset[0]?.obj_id) {
+      return { ok: true, deleted: 0 };
+    }
+    const delRes = await activePool.request().query('DELETE FROM dbo.mizan_write_verify_test;');
+    const deleted = Array.isArray(delRes.rowsAffected) ? delRes.rowsAffected.reduce((a, b) => a + b, 0) : 0;
+    return { ok: true, deleted };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return { ok: false, deleted: 0, error: safe.message };
+  }
+}
+
+// Strict whitelisted deletion order (children before parents)
+const SQL_RESET_DELETE_ORDER: readonly string[] = [
+  'invoice_items',
+  'invoices',
+  'journal_voucher_lines',
+  'journal_vouchers',
+  'treasury_transactions',
+  'checks',
+  'inventory_voucher_items',
+  'inventory_vouchers',
+  'warehouse_transfer_items',
+  'warehouse_transfers',
+  'stock_movements',
+  'warehouse_stock',
+  'products',
+  'contacts',
+  'error_logs',
+  'document_counters',
+];
+
+const IMMUTABLE_TRIGGERS_BY_TABLE: Record<string, readonly string[]> = {
+  invoices: ['TR_invoices_no_delete', 'TR_invoices_immutable'],
+  journal_vouchers: ['TR_journal_vouchers_no_delete', 'TR_journal_vouchers_immutable'],
+  inventory_vouchers: ['TR_inventory_vouchers_no_delete'],
+  stock_movements: ['TR_stock_movements_immutable'],
+};
+
+export async function resetSelectedSqlData(
+  rawCategoryIds: unknown,
+  actor = 'admin'
+): Promise<{
+  ok: boolean;
+  categories: ResetCategoryId[];
+  deletedByTable: Record<string, number>;
+  totalDeleted: number;
+  error?: string;
+}> {
+  const categories = normalizeResetCategorySelection(rawCategoryIds);
+  if (categories.length === 0) {
+    return {
+      ok: false,
+      categories: [],
+      deletedByTable: {},
+      totalDeleted: 0,
+      error: 'هیچ بخشی برای حذف انتخاب نشده است.',
+    };
+  }
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return {
+      ok: false,
+      categories,
+      deletedByTable: {},
+      totalDeleted: 0,
+      error: 'اتصال فعال به SQL Server برقرار نیست.',
+    };
+  }
+
+  const tablesToClear = new Set<string>();
+  for (const id of categories) {
+    const def = RESET_CATEGORIES.find((c) => c.id === id);
+    if (!def) continue;
+    for (const t of def.sqlTables) tablesToClear.add(t);
+  }
+
+  const orderedTables = SQL_RESET_DELETE_ORDER.filter((t) => tablesToClear.has(t));
+  if (orderedTables.length === 0) {
+    return { ok: true, categories, deletedByTable: {}, totalDeleted: 0 };
+  }
+
+  const disabledTriggers: Array<{ table: string; trigger: string }> = [];
+  const deletedByTable: Record<string, number> = {};
+  let totalDeleted = 0;
+
+  try {
+    // Check which tables & triggers actually exist in this DB
+    const tblRes = await activePool.request().query(`
+      SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID(N'dbo');
+    `);
+    const existingTables = new Set<string>(
+      ((tblRes.recordset || []) as Array<{ name?: string }>)
+        .map((r) => String(r.name ?? ''))
+        .filter(Boolean)
+    );
+
+    const trgRes = await activePool.request().query(`
+      SELECT name FROM sys.triggers WHERE is_disabled = 0;
+    `);
+    const existingTriggers = new Set<string>(
+      ((trgRes.recordset || []) as Array<{ name?: string }>)
+        .map((r) => String(r.name ?? ''))
+        .filter(Boolean)
+    );
+
+    const tx = new sql.Transaction(activePool);
+    await tx.begin();
+    try {
+      for (const table of orderedTables) {
+        if (!existingTables.has(table)) continue;
+        const triggers = IMMUTABLE_TRIGGERS_BY_TABLE[table] || [];
+        for (const trg of triggers) {
+          if (existingTriggers.has(trg)) {
+            await new sql.Request(tx).query(`DISABLE TRIGGER dbo.[${trg}] ON dbo.[${table}];`);
+            disabledTriggers.push({ table, trigger: trg });
+          }
+        }
+        const delRes = await new sql.Request(tx).query(`DELETE FROM dbo.[${table}];`);
+        const count = Array.isArray(delRes.rowsAffected)
+          ? delRes.rowsAffected.reduce((a, b) => a + b, 0)
+          : 0;
+        deletedByTable[table] = count;
+        totalDeleted += count;
+      }
+
+      // Re-enable all temporarily disabled immutability triggers inside the same transaction
+      for (const { table, trigger } of disabledTriggers) {
+        await new sql.Request(tx).query(`ENABLE TRIGGER dbo.[${trigger}] ON dbo.[${table}];`);
+      }
+
+      await tx.commit();
+    } catch (innerErr) {
+      await tx.rollback().catch(() => {});
+      throw innerErr;
+    }
+
+    // Best-effort audit entry after commit
+    if (existingTables.has('audit_logs')) {
+      try {
+        const logReq = activePool.request();
+        logReq.input('action', sql.NVarChar(80), 'SYSTEM_SELECTIVE_RESET');
+        logReq.input('entityType', sql.NVarChar(64), 'system');
+        logReq.input('entityId', sql.NVarChar(128), activeConfig.database);
+        logReq.input(
+          'summary',
+          sql.NVarChar(500),
+          `خام کردن انتخابی (${categories.join(', ')}) توسط ${actor} — جمع رکوردهای حذف‌شده: ${totalDeleted}`
+        );
+        await logReq.query(`
+          INSERT INTO dbo.audit_logs (actor_user_id, action, entity_type, entity_id, summary)
+          VALUES (NULL, @action, @entityType, @entityId, @summary);
+        `);
+      } catch {
+        // Ignore if audit log table has extra strict constraints
+      }
+    }
+
+    return {
+      ok: true,
+      categories,
+      deletedByTable,
+      totalDeleted,
+    };
+  } catch (err) {
+    // Safety net: ensure triggers are re-enabled even after unexpected failure
+    for (const { table, trigger } of disabledTriggers) {
+      await activePool
+        .request()
+        .query(`ENABLE TRIGGER dbo.[${trigger}] ON dbo.[${table}];`)
+        .catch(() => {});
+    }
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return {
+      ok: false,
+      categories,
+      deletedByTable,
+      totalDeleted,
+      error: safe.message,
+    };
+  }
+}
+
+export async function createNativeSqlBackup(customDirectory?: string): Promise<{
+  ok: boolean;
+  backupPath?: string;
+  driveLetter?: string | null;
+  isNonSystemDrive?: boolean;
+  database?: string;
+  message?: string;
+  error?: string;
+}> {
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return { ok: false, error: 'اتصال فعال به SQL Server برقرار نیست.' };
+  }
+
+  let customPath: string | null = null;
+  if (customDirectory && customDirectory.trim()) {
+    const validated = validateCustomDataDirectory(customDirectory);
+    if (!validated.ok) {
+      return { ok: false, error: validated.error };
+    }
+    customPath = validated.path;
+  }
+
+  try {
+    const { drives, instanceDefaultDataPath } = await probeHostDrivesAndDefaultPath(activePool);
+    const chosen = selectPreferredDataDirectory(drives, {
+      folderName: 'MizanBackups',
+      instanceDefaultDataPath,
+      customDirectory: customPath,
+    });
+    const backupDir = chosen.directory || 'C:\\MizanBackups';
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const safeDb = activeConfig.database.replace(/[^A-Za-z0-9_]/g, '_');
+    const backupPath = `${backupDir.replace(/\\+$/, '')}\\${safeDb}_${stamp}.bak`;
+
+    try {
+      const mkReq = activePool.request();
+      mkReq.input('dirPath', sql.NVarChar(260), backupDir);
+      await mkReq.query('EXEC master.dbo.xp_create_subdir @dirPath;');
+    } catch {
+      // Directory may already exist or caller lacks xp_create_subdir permission
+    }
+
+    const escapedPath = backupPath.replace(/'/g, "''");
+    await activePool
+      .request()
+      .query(`BACKUP DATABASE [${activeConfig.database}] TO DISK = N'${escapedPath}' WITH INIT, COPY_ONLY;`);
+
+    const msg = chosen.isNonSystemDrive
+      ? `فایل پشتیبان SQL (.bak) در درایو غیر از ویندوز (${chosen.driveLetter}:) ذخیره شد: ${backupPath}`
+      : `فایل پشتیبان SQL (.bak) ذخیره شد: ${backupPath}`;
+
+    return {
+      ok: true,
+      backupPath,
+      driveLetter: chosen.driveLetter,
+      isNonSystemDrive: chosen.isNonSystemDrive,
+      database: activeConfig.database,
+      message: msg,
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return { ok: false, error: safe.message };
   }
 }

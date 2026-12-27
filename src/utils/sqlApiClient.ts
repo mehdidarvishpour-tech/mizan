@@ -286,3 +286,85 @@ export async function logoutServerApi(): Promise<void> {
     setMemoryAuthToken(null);
   }
 }
+
+export interface SqlTableCountDto {
+  tableName: string;
+  rowCount: number;
+  selectQuery: string;
+}
+
+export function fetchSqlTableCountsApi(): Promise<{
+  ok: boolean;
+  database?: string;
+  server?: string;
+  tables: SqlTableCountDto[];
+  error?: string;
+}> {
+  return apiJson('/api/setup/table-counts', { method: 'GET' });
+}
+
+export interface SqlWriteVerifyResultDto {
+  ok: boolean;
+  testCode?: string;
+  record?: {
+    id: string;
+    testCode: string;
+    note: string;
+    createdBy: string | null;
+    createdAt: string;
+  };
+  keptInTable?: boolean;
+  database?: string;
+  tableName?: string;
+  selectQuery?: string;
+  totalTestRows?: number;
+  latencyMs?: number;
+  error?: string;
+}
+
+export function verifySqlWriteApi(payload?: {
+  keepRow?: boolean;
+  note?: string;
+}): Promise<SqlWriteVerifyResultDto> {
+  return apiJson('/api/setup/verify-write', {
+    method: 'POST',
+    body: JSON.stringify(payload ?? { keepRow: true }),
+  });
+}
+
+export function clearSqlVerifyTestRowsApi(): Promise<{
+  ok: boolean;
+  deleted: number;
+  error?: string;
+}> {
+  return apiJson('/api/setup/verify-write', { method: 'DELETE' });
+}
+
+export function resetSelectedSqlDataApi(categories: string[]): Promise<{
+  ok: boolean;
+  categories: string[];
+  deletedByTable: Record<string, number>;
+  totalDeleted: number;
+  error?: string;
+}> {
+  return apiJson('/api/setup/reset-data', {
+    method: 'POST',
+    body: JSON.stringify({ categories }),
+  });
+}
+
+export function createNativeSqlBackupApi(customDirectory?: string): Promise<{
+  ok: boolean;
+  backupPath?: string;
+  driveLetter?: string | null;
+  isNonSystemDrive?: boolean;
+  database?: string;
+  message?: string;
+  error?: string;
+}> {
+  return apiJson('/api/setup/backup-sql', {
+    method: 'POST',
+    body: JSON.stringify({ customDirectory: customDirectory || undefined }),
+  });
+}
+

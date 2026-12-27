@@ -38,6 +38,7 @@ import {
   sanitizeDropboxFolderPath,
 } from '../utils/backupDestinations';
 import { SqlSetupPanel } from './SqlSetupPanel';
+import { DataResetAndVerifyPanel } from './DataResetAndVerifyPanel';
 import { GithubUpdateSettingsPanel } from './AppUpdateManager';
 
 export type SettingsTab =
@@ -51,6 +52,7 @@ export type SettingsTab =
   | 'messengers'
   | 'sms'
   | 'backup'
+  | 'data_maintenance'
   | 'sql_database'
   | 'updates'
   | 'general';
@@ -66,6 +68,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'messengers', label: 'ارسال لینک و پیام‌رسان‌ها' },
   { id: 'sms', label: 'تنظیمات پیامک' },
   { id: 'backup', label: 'پشتیبان‌گیری و فضای ابری' },
+  { id: 'data_maintenance', label: 'خام کردن و تست دیتابیس' },
   { id: 'sql_database', label: 'دیتابیس SQL (نصب خودکار)' },
   { id: 'updates', label: 'آپدیت از گیت‌هاب' },
   { id: 'general', label: 'تنظیمات کلی' },
@@ -117,9 +120,13 @@ const ToggleRow: React.FC<ToggleRowProps> = ({ title, description, checked, onCh
 
 interface SettingsViewProps {
   initialTab?: SettingsTab;
+  onOpenBackupModal?: () => void;
 }
 
-export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales' }) => {
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  initialTab = 'sales',
+  onOpenBackupModal,
+}) => {
   const { state, updateSettings, exportBackup, importBackup, resetSampleData, notify } = useStore();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [draft, setDraft] = useState<StoreSettings>(() => ({
@@ -2006,6 +2013,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
           </div>
         )}
 
+        {/* 9.5 خام کردن انتخابی برنامه، پشتیبان بومی و تست ذخیره در SQL */}
+        {activeTab === 'data_maintenance' && (
+          <div className="p-6">
+            <DataResetAndVerifyPanel onOpenBackupModal={onOpenBackupModal} />
+          </div>
+        )}
+
         {/* 10. راه‌اندازی خودکار دیتابیس SQL */}
         {activeTab === 'sql_database' && (
           <div className="p-6">
@@ -2116,6 +2130,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
                   </button>
                   <button
                     type="button"
+                    onClick={() => setActiveTab('data_maintenance')}
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-rose-800 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg transition-colors"
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    <span>خام کردن انتخابی و تست ذخیره SQL</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={resetSampleData}
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg transition-colors"
                   >
@@ -2136,7 +2158,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ initialTab = 'sales'
         )}
 
         {/* Shared Save Footer */}
-        {activeTab !== 'sql_database' && activeTab !== 'updates' && (
+        {activeTab !== 'sql_database' && activeTab !== 'data_maintenance' && activeTab !== 'updates' && (
           <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
             <span className="text-xs text-slate-500">
               تغییرات با زدن دکمه ذخیره در حافظه نرم‌افزار ثبت می‌شوند.

@@ -62,6 +62,8 @@ import {
 } from './server/authService.ts';
 import {
   bootSqlServerFromSavedConfig,
+  createNativeSqlBackup,
+  deleteSqlVerifyTestRows,
   discoverSqlServerDatabases,
   getActiveAuthService,
   getActiveClientRegistry,
@@ -75,8 +77,11 @@ import {
   getActiveSqlPool,
   getActiveSyncProcessor,
   getSqlServerStatus,
+  getSqlTableRowCounts,
   initializeSqlServerAndMigrate,
+  resetSelectedSqlData,
   testSqlServerConnection,
+  verifySqlDatabaseWrite,
 } from './server/sqlConnection.ts';
 import { GovernanceService } from './server/governanceService.ts';
 import { type SqlServerConfigInput, clearSavedSqlPassword } from './server/sqlConfigStore.ts';
@@ -438,6 +443,59 @@ app.get('/api/setup/migrations', requireMizanAuth, requireMizanAdmin, async (_re
     latestSchemaVersion: status.latestSchemaVersion,
     migrations: status.migrations,
   });
+});
+
+app.get('/api/setup/table-counts', allowIfUnconfiguredOrAdmin, async (_req, res) => {
+  const result = await getSqlTableRowCounts();
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/setup/verify-write', allowIfUnconfiguredOrAdmin, async (req: AuthedRequest, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as { keepRow?: boolean; note?: string };
+  const result = await verifySqlDatabaseWrite({
+    keepRow: body.keepRow !== false,
+    note: typeof body.note === 'string' ? body.note : undefined,
+    actor: req.mizanUser?.username || 'admin',
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.delete('/api/setup/verify-write', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const result = await deleteSqlVerifyTestRows();
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/setup/reset-data', allowIfUnconfiguredOrAdmin, async (req: AuthedRequest, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as { categories?: unknown };
+  const result = await resetSelectedSqlData(
+    body.categories,
+    req.mizanUser?.username || 'admin'
+  );
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/setup/backup-sql', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as { customDirectory?: string };
+  const result = await createNativeSqlBackup(
+    typeof body.customDirectory === 'string' ? body.customDirectory : undefined
+  );
+  res.status(result.ok ? 200 : 400).json(result);
 });
 
 // ==================== Server-Side Authentication (scrypt) & Users ====================

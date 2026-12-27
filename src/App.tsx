@@ -1935,20 +1935,20 @@ const StoreWorkspace: React.FC = () => {
                       ? 'bg-teal-50 text-teal-800 border-teal-200'
                       : sqlSync.pendingCount > 0
                         ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
-                        : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                        : 'bg-emerald-50 text-emerald-800 border-emerald-400 hover:bg-emerald-100'
                   : cloudSync.mode === 'offline' || cloudSync.mode === 'pending'
                     ? 'bg-amber-50 text-amber-900 border-amber-200 hover:bg-amber-100'
                     : cloudSync.mode === 'error'
                       ? 'bg-rose-50 text-rose-800 border-rose-200 hover:bg-rose-100'
                       : cloudSync.mode === 'synced'
-                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
                         : cloudSync.mode === 'syncing' || cloudSync.mode === 'connecting'
                           ? 'bg-teal-50 text-teal-800 border-teal-200'
                           : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
               }`}
               title={
                 sqlSync.connected
-                  ? `ذخیره خودکار در دیتابیس SQL (${sqlSync.databaseName || ''})`
+                  ? `متصل به دیتابیس SQL (${sqlSync.databaseName || ''}${sqlSync.serverName ? ` — ${sqlSync.serverName}` : ''})`
                   : 'وضعیت اتصال به دیتابیس سرور و صف همگام‌سازی آفلاین'
               }
             >
@@ -1956,7 +1956,7 @@ const StoreWorkspace: React.FC = () => {
                 sqlSync.isSyncing ? (
                   <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
                 ) : (
-                  <Database className="w-3.5 h-3.5 shrink-0" />
+                  <Database className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
                 )
               ) : cloudSync.mode === 'offline' ? (
                 <WifiOff className="w-3.5 h-3.5 shrink-0" />
@@ -1975,7 +1975,7 @@ const StoreWorkspace: React.FC = () => {
                       ? 'خطای SQL'
                       : sqlSync.pendingCount > 0
                         ? `SQL در صف (${toPersianDigits(sqlSync.pendingCount)})`
-                        : 'SQL همگام'
+                        : 'SQL متصل'
                   : cloudSync.mode === 'offline'
                     ? cloudSync.pendingCount > 0
                       ? `آفلاین (${toPersianDigits(cloudSync.pendingCount)})`
@@ -2232,6 +2232,7 @@ const StoreWorkspace: React.FC = () => {
                   <SettingsView
                     key={`${settingsInitialTab}-${settingsJumpKey}`}
                     initialTab={settingsInitialTab}
+                    onOpenBackupModal={() => setBackupModalOpen(true)}
                   />
                 );
                 break;

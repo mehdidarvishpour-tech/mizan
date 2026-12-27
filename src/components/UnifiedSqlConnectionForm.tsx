@@ -39,6 +39,7 @@ import {
   parseMizanDatabaseName,
 } from '../../shared/dbNamingStandard';
 import { toPersianDigits } from '../utils/format';
+import { emitSqlStatusChanged } from '../utils/sqlAutoSync';
 
 export interface UnifiedSqlConnectionFormProps {
   initialStatus?: SqlSetupStatusDto | null;
@@ -127,6 +128,14 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
           setEncrypt(Boolean(res.config.encrypt));
           setTrustServerCertificate(res.config.trustServerCertificate !== false);
         }
+        emitSqlStatusChanged({
+          connected: Boolean(res.connected),
+          engine: 'mssql',
+          serverName: res.config?.server,
+          port: res.config?.port,
+          databaseName: res.config?.database,
+          username: res.config?.username,
+        });
         onStatusChange?.(res);
       })
       .catch(() => {
@@ -356,6 +365,14 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
       setPassword('');
       setDbSelectMode('list');
       setStorageInfo(res.storageInfo ?? null);
+      emitSqlStatusChanged({
+        connected: Boolean(res.status.connected),
+        engine: 'mssql',
+        serverName: res.status.config?.server,
+        port: res.status.config?.port,
+        databaseName: res.status.config?.database,
+        username: res.status.config?.username,
+      });
       onStatusChange?.(res.status);
       onInitialized?.({
         status: res.status,
@@ -434,6 +451,14 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
       setStatus(res.status);
       setPassword('');
       setStorageInfo(res.storageInfo ?? null);
+      emitSqlStatusChanged({
+        connected: Boolean(res.status.connected),
+        engine: 'mssql',
+        serverName: res.status.config?.server,
+        port: res.status.config?.port,
+        databaseName: res.status.config?.database,
+        username: res.status.config?.username,
+      });
       onStatusChange?.(res.status);
       onInitialized?.({
         status: res.status,
