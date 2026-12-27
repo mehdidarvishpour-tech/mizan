@@ -79,6 +79,7 @@ export interface SqlSetupPayload {
   fiscalYear?: number;
   isSandbox?: boolean;
   displayTitle?: string;
+  dataDirectory?: string;
 }
 
 let memoryAccessToken: string | null = null;
@@ -196,10 +197,20 @@ export function testSqlConnectionApi(payload: SqlSetupPayload): Promise<{
   });
 }
 
+export interface DatabaseStorageInfoDto {
+  storageDirectory: string | null;
+  dataFilePath: string | null;
+  logFilePath: string | null;
+  driveLetter: string | null;
+  isNonSystemDrive: boolean;
+  message: string;
+}
+
 export function createSqlDatabaseApi(payload: SqlSetupPayload): Promise<{
   ok: boolean;
   createdDatabase: boolean;
   appliedMigrations: MigrationRecordDto[];
+  storageInfo?: DatabaseStorageInfoDto;
   status: SqlSetupStatusDto;
   error?: string;
 }> {
@@ -213,6 +224,7 @@ export function initializeSqlDatabaseApi(payload: SqlSetupPayload): Promise<{
   ok: boolean;
   createdDatabase: boolean;
   appliedMigrations: MigrationRecordDto[];
+  storageInfo?: DatabaseStorageInfoDto;
   status: SqlSetupStatusDto;
   error?: string;
 }> {

@@ -7,6 +7,7 @@ import {
   Database,
   Eye,
   EyeOff,
+  HardDrive,
   KeyRound,
   Loader2,
   Plus,
@@ -16,6 +17,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import {
+  type DatabaseStorageInfoDto,
   type DiscoveredSqlDatabaseDto,
   type DiscoveredSqlServerInstanceDto,
   type MigrationRecordDto,
@@ -95,6 +97,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
   const [fiscalYearInput, setFiscalYearInput] = useState(String(defaultFiscalYear));
   const [isSandboxDb, setIsSandboxDb] = useState(false);
   const [database, setDatabase] = useState(`Mizan_Co_MAIN_FY${defaultFiscalYear}`);
+  const [dataDirectory, setDataDirectory] = useState('');
   const [dbSelectMode, setDbSelectMode] = useState<'auto' | 'list' | 'builder'>('auto');
 
   // Action states
@@ -103,6 +106,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
   >(null);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [storageInfo, setStorageInfo] = useState<DatabaseStorageInfoDto | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -214,6 +218,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
         dbSelectMode === 'builder' && builderResult.ok
           ? builderResult.isSandbox
           : parsedTarget.isSandbox,
+      dataDirectory: dataDirectory.trim() || undefined,
     };
   };
 
@@ -326,6 +331,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
   const handleCreateDatabase = async () => {
     setError(null);
     setSuccessMsg(null);
+    setStorageInfo(null);
     if (!ensureBasicInputs()) return;
     if (!builderResult.ok) {
       setError(builderResult.error);
@@ -349,6 +355,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
       setStatus(res.status);
       setPassword('');
       setDbSelectMode('list');
+      setStorageInfo(res.storageInfo ?? null);
       onStatusChange?.(res.status);
       onInitialized?.({
         status: res.status,
@@ -391,6 +398,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
     e.preventDefault();
     setError(null);
     setSuccessMsg(null);
+    setStorageInfo(null);
     if (!ensureBasicInputs()) return;
     if (dbSelectMode === 'builder' && !builderResult.ok) {
       setError(builderResult.error);
@@ -425,6 +433,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
       setDatabase(payload.database);
       setStatus(res.status);
       setPassword('');
+      setStorageInfo(res.storageInfo ?? null);
       onStatusChange?.(res.status);
       onInitialized?.({
         status: res.status,
@@ -770,6 +779,59 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
         </div>
       )}
 
+      {storageInfo && (
+        <div
+          role="status"
+          className={`rounded-lg border px-3.5 py-2.5 text-xs space-y-1.5 ${
+            storageInfo.isNonSystemDrive
+              ? 'border-emerald-300 bg-emerald-50/80 text-emerald-950'
+              : storageInfo.driveLetter === 'C'
+                ? 'border-amber-300 bg-amber-50 text-amber-950'
+                : 'border-slate-200 bg-slate-50 text-slate-800'
+          }`}
+        >
+          <div className="flex items-center gap-2 font-bold">
+            <HardDrive
+              className={`w-4 h-4 shrink-0 ${
+                storageInfo.isNonSystemDrive
+                  ? 'text-emerald-700'
+                  : storageInfo.driveLetter === 'C'
+                    ? 'text-amber-700'
+                    : 'text-slate-600'
+              }`}
+            />
+            <span>
+              {storageInfo.isNonSystemDrive
+                ? `محل ذخیره دیتابیس (درایو غیر از ویندوز ${storageInfo.driveLetter}:)`
+                : storageInfo.driveLetter === 'C'
+                  ? 'هشدار محل ذخیره دیتابیس (درایو ویندوز C:)'
+                  : 'محل ذخیره فایل‌های دیتابیس'}
+            </span>
+          </div>
+          <p className="leading-relaxed">{storageInfo.message}</p>
+          {(storageInfo.dataFilePath || storageInfo.logFilePath) && (
+            <div className="space-y-1 pt-1 border-t border-current/10 text-[11px]">
+              {storageInfo.dataFilePath && (
+                <div className="flex items-start justify-between gap-2">
+                  <span className="font-semibold shrink-0">فایل داده (MDF):</span>
+                  <code dir="ltr" className="font-mono break-all text-left">
+                    {storageInfo.dataFilePath}
+                  </code>
+                </div>
+              )}
+              {storageInfo.logFilePath && (
+                <div className="flex items-start justify-between gap-2">
+                  <span className="font-semibold shrink-0">فایل لاگ (LDF):</span>
+                  <code dir="ltr" className="font-mono break-all text-left">
+                    {storageInfo.logFilePath}
+                  </code>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Collapsed Advanced Settings */}
       <div className="border-t border-slate-200 pt-2">
         <button
@@ -777,7 +839,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
           onClick={() => setAdvancedOpen((v) => !v)}
           className="w-full py-1.5 flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900"
         >
-          <span>تنظیمات پیشرفته (سال مالی، کد شرکت، پورت و امنیت)</span>
+          <span>تنظیمات پیشرفته (مسیر ذخیره، سال مالی، کد شرکت، پورت و امنیت)</span>
           <ChevronDown
             className={`w-4 h-4 text-slate-400 transition-transform ${
               advancedOpen ? 'rotate-180' : ''
@@ -920,6 +982,24 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
                   className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg text-left tabular-nums"
                 />
               </div>
+            </div>
+
+            <div className="space-y-1">
+              <label className="block text-[11px] font-semibold text-slate-700" htmlFor="adv-data-dir">
+                مسیر ذخیره فایل‌های دیتابیس (پیش‌فرض: درایو غیر از C:)
+              </label>
+              <input
+                id="adv-data-dir"
+                type="text"
+                dir="ltr"
+                value={dataDirectory}
+                onChange={(e) => setDataDirectory(e.target.value)}
+                placeholder="D:\MizanData"
+                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg text-left"
+              />
+              <p className="text-[11px] text-slate-500">
+                در صورت خالی بودن، برنامه به‌صورت خودکار اولین درایو غیر از C: را انتخاب می‌کند.
+              </p>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">

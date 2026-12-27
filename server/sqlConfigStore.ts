@@ -32,6 +32,7 @@ export interface SqlServerConfigInput {
   fiscalYear?: number;
   isSandbox?: boolean;
   displayTitle?: string;
+  dataDirectory?: string;
 }
 
 export interface NormalizedSqlServerConfig {

@@ -54,6 +54,14 @@ import {
   pickRecommendedMizanDatabase,
   sortDiscoveredDatabases,
 } from '../shared/dbNamingStandard.ts';
+import {
+  type DatabaseStorageInfo,
+  type FixedDriveInfo,
+  buildCreateDatabaseSql,
+  buildStorageLocationMessage,
+  selectPreferredDataDirectory,
+  validateCustomDataDirectory,
+} from './sqlStoragePath.ts';
 
 export interface DiscoveredSqlDatabase {
   name: string;
@@ -616,6 +624,107 @@ export async function testSqlServerConnection(
   }
 }
 
+async function probeHostDrivesAndDefaultPath(
+  adminPool: sql.ConnectionPool
+): Promise<{ drives: FixedDriveInfo[]; instanceDefaultDataPath: string | null }> {
+  const drives: FixedDriveInfo[] = [];
+  try {
+    const dmRes = await adminPool.request().query(`
+      SELECT fixed_drive_path, free_space_in_bytes
+      FROM sys.dm_os_enumerate_fixed_drives;
+    `);
+    for (const r of (dmRes.recordset || []) as Array<{
+      fixed_drive_path?: string;
+      free_space_in_bytes?: string | number;
+    }>) {
+      if (!r.fixed_drive_path) continue;
+      const bytes = Number(r.free_space_in_bytes ?? 0);
+      drives.push({
+        drive: String(r.fixed_drive_path).trim(),
+        freeSpaceMb: Number.isFinite(bytes) && bytes > 0 ? Math.floor(bytes / (1024 * 1024)) : 0,
+      });
+    }
+  } catch {
+    try {
+      const xpRes = await adminPool.request().query('EXEC master.dbo.xp_fixeddrives;');
+      for (const r of (xpRes.recordset || []) as Array<{ drive?: string; 'MB free'?: number }>) {
+        if (!r.drive) continue;
+        drives.push({
+          drive: `${String(r.drive).trim()}:\\`,
+          freeSpaceMb: Number(r['MB free'] ?? 0) || 0,
+        });
+      }
+    } catch {
+      // Restricted user without drive enumeration permissions
+    }
+  }
+
+  let instanceDefaultDataPath: string | null = null;
+  try {
+    const propRes = await adminPool.request().query(`
+      SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS NVARCHAR(400)) AS default_data_path;
+    `);
+    const raw = propRes.recordset[0]?.default_data_path;
+    if (raw && String(raw).trim()) {
+      instanceDefaultDataPath = String(raw).trim();
+    }
+  } catch {
+    instanceDefaultDataPath = null;
+  }
+
+  return { drives, instanceDefaultDataPath };
+}
+
+async function fetchActualDatabaseStorageInfo(
+  pool: sql.ConnectionPool,
+  databaseName: string,
+  createdDatabase: boolean,
+  fallbackReason?: 'custom' | 'non_system_drive' | 'system_drive_fallback' | 'server_default',
+  plannedPaths?: { dataFilePath: string | null; logFilePath: string | null }
+): Promise<DatabaseStorageInfo> {
+  let dataFilePath = plannedPaths?.dataFilePath ?? null;
+  let logFilePath = plannedPaths?.logFilePath ?? null;
+  try {
+    const req = pool.request();
+    req.input('dbName', sql.NVarChar(128), databaseName);
+    const res = await req.query(`
+      SELECT type, physical_name
+      FROM sys.master_files
+      WHERE database_id = DB_ID(@dbName)
+      ORDER BY type ASC, file_id ASC;
+    `);
+    for (const r of (res.recordset || []) as Array<{ type?: number; physical_name?: string }>) {
+      if (Number(r.type) === 0 && r.physical_name && !dataFilePath) {
+        dataFilePath = String(r.physical_name).trim();
+      } else if (Number(r.type) === 1 && r.physical_name && !logFilePath) {
+        logFilePath = String(r.physical_name).trim();
+      } else if (Number(r.type) === 0 && r.physical_name) {
+        dataFilePath = String(r.physical_name).trim();
+      } else if (Number(r.type) === 1 && r.physical_name) {
+        logFilePath = String(r.physical_name).trim();
+      }
+    }
+  } catch {
+    try {
+      const localRes = await pool.request().query(`
+        SELECT type, physical_name FROM sys.database_files ORDER BY type ASC, file_id ASC;
+      `);
+      for (const r of (localRes.recordset || []) as Array<{ type?: number; physical_name?: string }>) {
+        if (Number(r.type) === 0 && r.physical_name) dataFilePath = String(r.physical_name).trim();
+        if (Number(r.type) === 1 && r.physical_name) logFilePath = String(r.physical_name).trim();
+      }
+    } catch {
+      // Keep planned paths
+    }
+  }
+
+  const info = buildStorageLocationMessage(dataFilePath, createdDatabase, fallbackReason);
+  return {
+    ...info,
+    logFilePath,
+  };
+}
+
 export async function initializeSqlServerAndMigrate(
   rawInput: Partial<SqlServerConfigInput>
 ): Promise<
@@ -624,6 +733,7 @@ export async function initializeSqlServerAndMigrate(
       status: SqlServerStatusDto;
       createdDatabase: boolean;
       appliedMigrations: AppliedMigrationRecord[];
+      storageInfo: DatabaseStorageInfo;
     }
   | { ok: false; code: string; error: string }
 > {
@@ -635,7 +745,23 @@ export async function initializeSqlServerAndMigrate(
   const cfg = validated.config;
   const shouldSavePassword = rawInput.savePassword !== false;
 
+  // Validate custom storage directory upfront if provided
+  let customDirectory: string | null = null;
+  if (rawInput.dataDirectory && rawInput.dataDirectory.trim()) {
+    const dirCheck = validateCustomDataDirectory(rawInput.dataDirectory);
+    if (!dirCheck.ok) {
+      return { ok: false, code: 'INVALID_DATA_DIRECTORY', error: dirCheck.error };
+    }
+    customDirectory = dirCheck.path;
+  }
+
   let createdDatabase = false;
+  let storageReason: 'custom' | 'non_system_drive' | 'system_drive_fallback' | 'server_default' =
+    'server_default';
+  let plannedPaths: { dataFilePath: string | null; logFilePath: string | null } = {
+    dataFilePath: null,
+    logFilePath: null,
+  };
   let adminPool: sql.ConnectionPool | null = null;
   try {
     // Check/create target database via master when possible
@@ -645,8 +771,39 @@ export async function initializeSqlServerAndMigrate(
       checkReq.input('dbName', sql.NVarChar(128), cfg.database);
       const existsRes = await checkReq.query('SELECT name FROM sys.databases WHERE name = @dbName;');
       if (existsRes.recordset.length === 0) {
-        // cfg.database strictly validated by /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
-        await adminPool.request().query(`CREATE DATABASE [${cfg.database}];`);
+        const { drives, instanceDefaultDataPath } = await probeHostDrivesAndDefaultPath(adminPool);
+        const preferred = selectPreferredDataDirectory(drives, {
+          instanceDefaultDataPath,
+          customDirectory,
+        });
+        storageReason = preferred.reason;
+
+        if (preferred.directory) {
+          // Ensure target directory exists on SQL Server host using parameterized xp_create_subdir
+          try {
+            const dirReq = adminPool.request();
+            dirReq.input('dirPath', sql.NVarChar(400), preferred.directory);
+            await dirReq.query('EXEC master.dbo.xp_create_subdir @dirPath;');
+          } catch {
+            // Directory may already exist or user may lack xp_create_subdir permission
+          }
+
+          const createStmt = buildCreateDatabaseSql(cfg.database, preferred.directory);
+          try {
+            await adminPool.request().query(createStmt.sqlText);
+            plannedPaths = {
+              dataFilePath: createStmt.dataFilePath,
+              logFilePath: createStmt.logFilePath,
+            };
+          } catch {
+            // Graceful fallback to SQL Server default path if explicit path is blocked (e.g. Linux SQL host)
+            await adminPool.request().query(`CREATE DATABASE [${cfg.database}];`);
+            storageReason = 'server_default';
+          }
+        } else {
+          // cfg.database strictly validated by /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
+          await adminPool.request().query(`CREATE DATABASE [${cfg.database}];`);
+        }
         createdDatabase = true;
       }
     } catch (err) {
@@ -668,6 +825,13 @@ export async function initializeSqlServerAndMigrate(
     const migResult = await runSqlMigrations(nextPool, sql);
     await ensureMizanDbMetadata(nextPool, cfg.database, migResult.currentVersion, rawInput).catch(
       () => undefined
+    );
+    const storageInfo = await fetchActualDatabaseStorageInfo(
+      nextPool,
+      cfg.database,
+      createdDatabase,
+      storageReason,
+      plannedPaths
     );
 
     // Save encrypted configuration ONLY after connection + migration succeed
@@ -716,6 +880,7 @@ export async function initializeSqlServerAndMigrate(
       ok: true,
       createdDatabase,
       appliedMigrations: migResult.appliedNow,
+      storageInfo,
       status: await getSqlServerStatus(),
     };
   } catch (err) {
