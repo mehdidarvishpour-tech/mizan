@@ -28,6 +28,10 @@ export interface SqlServerConfigInput {
   trustServerCertificate?: boolean;
   savePassword?: boolean;
   useSavedPassword?: boolean;
+  companyCode?: string;
+  fiscalYear?: number;
+  isSandbox?: boolean;
+  displayTitle?: string;
 }
 
 export interface NormalizedSqlServerConfig {

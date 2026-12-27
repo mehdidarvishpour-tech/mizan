@@ -75,6 +75,10 @@ export interface SqlSetupPayload {
   trustServerCertificate?: boolean;
   savePassword?: boolean;
   useSavedPassword?: boolean;
+  companyCode?: string;
+  fiscalYear?: number;
+  isSandbox?: boolean;
+  displayTitle?: string;
 }
 
 let memoryAccessToken: string | null = null;
@@ -129,6 +133,35 @@ export interface DiscoveredSqlDatabaseDto {
   name: string;
   state: string;
   isMizanDb: boolean;
+  kind?: 'standard_fiscal' | 'master' | 'legacy_mizan' | 'other';
+  companyCode?: string | null;
+  fiscalYear?: number | null;
+  isSandbox?: boolean;
+  followsStandard?: boolean;
+  schemaVersion?: number | null;
+  displayTitle?: string | null;
+}
+
+export interface DiscoveredSqlServerInstanceDto {
+  serverAddress: string;
+  host: string;
+  serverName: string;
+  instanceName?: string;
+  port?: number;
+  version?: string;
+  isClustered?: boolean;
+  source: 'udp_browser' | 'tcp_probe';
+}
+
+export function discoverSqlServersApi(): Promise<{
+  ok: boolean;
+  isCloudRuntime: boolean;
+  servers: DiscoveredSqlServerInstanceDto[];
+  note: string;
+}> {
+  return apiJson('/api/setup/discover-servers', {
+    method: 'POST',
+  });
 }
 
 export function discoverSqlDatabasesApi(payload: SqlSetupPayload): Promise<{
@@ -154,9 +187,23 @@ export function testSqlConnectionApi(payload: SqlSetupPayload): Promise<{
   canCreateDatabase?: boolean;
   databases?: DiscoveredSqlDatabaseDto[];
   detectedMizanDatabase?: string | null;
+  latencyMs?: number;
   error?: string;
 }> {
   return apiJson('/api/setup/test-connection', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createSqlDatabaseApi(payload: SqlSetupPayload): Promise<{
+  ok: boolean;
+  createdDatabase: boolean;
+  appliedMigrations: MigrationRecordDto[];
+  status: SqlSetupStatusDto;
+  error?: string;
+}> {
+  return apiJson('/api/setup/create-database', {
     method: 'POST',
     body: JSON.stringify(payload),
   });

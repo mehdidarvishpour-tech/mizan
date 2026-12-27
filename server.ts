@@ -80,6 +80,7 @@ import {
 } from './server/sqlConnection.ts';
 import { GovernanceService } from './server/governanceService.ts';
 import { type SqlServerConfigInput, clearSavedSqlPassword } from './server/sqlConfigStore.ts';
+import { discoverSqlServersOnNetwork } from './server/sqlServerDiscovery.ts';
 import {
   generateLocalTlsCertificate,
   loadNetworkModeConfig,
@@ -363,6 +364,15 @@ app.get('/api/setup/status', async (_req, res) => {
   res.json({ ok: true, ...status });
 });
 
+app.post('/api/setup/discover-servers', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const result = await discoverSqlServersOnNetwork({ timeoutMs: 1500 });
+  res.json(result);
+});
+
 app.post('/api/setup/discover-databases', allowIfUnconfiguredOrAdmin, async (req, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
@@ -380,6 +390,16 @@ app.post('/api/setup/test-connection', allowIfUnconfiguredOrAdmin, async (req, r
   }
   const body = (req.body || {}) as Partial<SqlServerConfigInput>;
   const result = await testSqlServerConnection(body);
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/setup/create-database', allowIfUnconfiguredOrAdmin, async (req, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const body = (req.body || {}) as Partial<SqlServerConfigInput>;
+  const result = await initializeSqlServerAndMigrate(body);
   res.status(result.ok ? 200 : 400).json(result);
 });
 

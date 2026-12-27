@@ -154,7 +154,7 @@ export interface ParsedSqlHost {
 }
 
 export function parseServerHostAndInstance(raw: string): ParsedSqlHost | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/^\(local\)(?=$|[\\,:])/i, 'localhost');
   if (!trimmed || trimmed.length > 200 || UNSAFE_HOST_CHARS.test(trimmed)) return null;
   if (/^[a-zA-Z]+:\/\//.test(trimmed)) return null; // disallow URI schemes
   if (/\s/.test(trimmed)) return null;
@@ -197,7 +197,7 @@ export function parseServerHostAndInstance(raw: string): ParsedSqlHost | null {
     }
   }
 
-  if (hostPart === '.') hostPart = 'localhost';
+  if (hostPart === '.' || hostPart.toLowerCase() === '(local)') hostPart = 'localhost';
   if (!/^[A-Za-z0-9._\-\[\]:]+$/.test(hostPart)) return null;
 
   return { host: hostPart, instanceName, port };

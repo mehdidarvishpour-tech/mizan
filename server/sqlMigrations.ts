@@ -1035,4 +1035,42 @@ async function seedCoreDefaultsIfEmpty(pool: sql.ConnectionPool, sqlLib: typeof 
         VALUES (@groupId, @perm, 1);
     `);
   }
+
+  // Seed default main cash account so treasury is ready on first run
+  await pool.request().query(`
+    IF OBJECT_ID(N'dbo.financial_accounts', N'U') IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM dbo.financial_accounts WHERE id = N'acc-cash-main')
+      INSERT INTO dbo.financial_accounts (
+        id, code, name, account_type, opening_balance, current_balance, is_active
+      ) VALUES (
+        N'acc-cash-main', N'CASH-01', N'صندوق اصلی فروشگاه', N'cash', 0, 0, 1
+      );
+  `);
+
+  // Seed active open fiscal period if none exists yet
+  const nowYear = new Date().getUTCFullYear();
+  let jalaliYear = nowYear - 621;
+  try {
+    const fyDigits = new Intl.DateTimeFormat('en-US-u-ca-persian', { year: 'numeric' })
+      .format(new Date())
+      .replace(/\D/g, '');
+    const parsed = Number(fyDigits);
+    if (Number.isInteger(parsed) && parsed >= 1380 && parsed <= 1450) {
+      jalaliYear = parsed;
+    }
+  } catch {
+    // Fallback already computed above
+  }
+  const fpReq = pool.request();
+  fpReq.input('fpId', sqlLib.NVarChar(64), `fp-${jalaliYear}`);
+  fpReq.input('fpCode', sqlLib.NVarChar(32), `FY-${jalaliYear}`);
+  fpReq.input('fpTitle', sqlLib.NVarChar(120), `سال مالی ${jalaliYear}`);
+  fpReq.input('startDate', sqlLib.Date, new Date(Date.UTC(nowYear, 2, 21)));
+  fpReq.input('endDate', sqlLib.Date, new Date(Date.UTC(nowYear + 1, 2, 20)));
+  await fpReq.query(`
+    IF OBJECT_ID(N'dbo.fiscal_periods', N'U') IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM dbo.fiscal_periods)
+      INSERT INTO dbo.fiscal_periods (id, code, title, start_date, end_date, status)
+      VALUES (@fpId, @fpCode, @fpTitle, @startDate, @endDate, N'open');
+  `);
 }

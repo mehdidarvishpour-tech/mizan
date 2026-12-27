@@ -13,8 +13,11 @@ import {
 import { validateCompanyDbSpec } from '../server/masterRegistry.ts';
 import {
   filterUserDatabaseRows,
+  isNetworkLevelSqlError,
   resolveEffectiveSqlInput,
+  sanitizeSqlErrorMessage,
 } from '../server/sqlConnection.ts';
+import { parseServerHostAndInstance } from '../shared/sqlSchema.ts';
 
 test('validateSqlServerConfigInput با allowSa=true کاربر sa و سایر نام‌های کاربری را می‌پذیرد', () => {
   const saRes = validateSqlServerConfigInput(
@@ -180,4 +183,19 @@ test('filterUserDatabaseRows دیتابیس‌های سیستمی را حذف و
     { name: 'MizanDB', state: 'ONLINE' },
     { name: 'StoreArchive', state: 'ONLINE' },
   ]);
+});
+
+test('خطاهای شبکه/تایم‌اوت سریع تشخیص داده می‌شوند و پیام راهنمای دقیق نمایش می‌دهند', () => {
+  assert.equal(parseServerHostAndInstance('(local)\\SQLEXPRESS')?.host, 'localhost');
+  assert.equal(parseServerHostAndInstance('(local)')?.host, 'localhost');
+  assert.equal(isNetworkLevelSqlError({ code: 'ETIMEDOUT', message: 'Connection timed out' }), true);
+  assert.equal(isNetworkLevelSqlError({ code: 'ELOGIN', message: 'Login failed for user sa' }), false);
+
+  const safeLocal = sanitizeSqlErrorMessage(
+    { code: 'ETIMEDOUT', message: 'Connection timed out for secret123' },
+    'secret123',
+    'localhost'
+  );
+  assert.equal(safeLocal.message.includes('secret123'), false);
+  assert.equal(safeLocal.message.includes('مهلت اتصال'), true);
 });

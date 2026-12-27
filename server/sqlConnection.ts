@@ -1,4 +1,5 @@
 import sql from 'mssql';
+import { isPrivateOrLocalHost } from '../shared/sqlSchema.ts';
 import {
   type NormalizedSqlServerConfig,
   type PublicSqlServerConfig,
@@ -43,11 +44,28 @@ import {
 } from './exactFinancialReportsService.ts';
 import { MoadianService, MssqlMoadianStore } from './moadianService.ts';
 import { BackupDrillService, MssqlBackupDrillExecutor } from './backupDrillService.ts';
+import {
+  MIZAN_DB_STANDARD_VERSION,
+  type MizanDatabaseKind,
+  SYSTEM_SQL_DATABASES,
+  normalizeCompanyCode,
+  parseFiscalYear,
+  parseMizanDatabaseName,
+  pickRecommendedMizanDatabase,
+  sortDiscoveredDatabases,
+} from '../shared/dbNamingStandard.ts';
 
 export interface DiscoveredSqlDatabase {
   name: string;
   state: string;
   isMizanDb: boolean;
+  kind: MizanDatabaseKind;
+  companyCode: string | null;
+  fiscalYear: number | null;
+  isSandbox: boolean;
+  followsStandard: boolean;
+  schemaVersion: number | null;
+  displayTitle: string | null;
 }
 
 export interface SqlDatabaseDiscoveryResult {
@@ -69,6 +87,7 @@ export interface SqlConnectionTestResult {
   canCreateDatabase?: boolean;
   databases?: DiscoveredSqlDatabase[];
   detectedMizanDatabase?: string | null;
+  latencyMs?: number;
   error?: string;
   code?: string;
 }
@@ -100,14 +119,18 @@ let lastSchemaVersion = 0;
 let lastMigrations: AppliedMigrationRecord[] = [];
 let lastError: string | undefined;
 
-function buildMssqlConfig(cfg: NormalizedSqlServerConfig, databaseOverride?: string): sql.config {
+function buildMssqlConfig(
+  cfg: NormalizedSqlServerConfig,
+  databaseOverride?: string,
+  connectTimeoutMs = 10_000
+): sql.config {
   return {
     server: cfg.host,
     user: cfg.username,
     password: cfg.password,
     database: databaseOverride ?? cfg.database,
     port: cfg.instanceName ? undefined : cfg.port,
-    connectionTimeout: 10_000,
+    connectionTimeout: connectTimeoutMs,
     requestTimeout: 25_000,
     pool: {
       max: 12,
@@ -123,7 +146,31 @@ function buildMssqlConfig(cfg: NormalizedSqlServerConfig, databaseOverride?: str
   };
 }
 
-function sanitizeSqlErrorMessage(err: unknown, password?: string): { code: string; message: string } {
+export function isNetworkLevelSqlError(err: unknown): boolean {
+  const anyErr = err as {
+    code?: string;
+    originalError?: { code?: string; message?: string };
+    message?: string;
+  };
+  const hay = `${anyErr?.code || ''} ${anyErr?.originalError?.code || ''} ${anyErr?.originalError?.message || ''} ${anyErr?.message || ''}`.toLowerCase();
+  return (
+    hay.includes('etimedout') ||
+    hay.includes('esocket') ||
+    hay.includes('econnrefused') ||
+    hay.includes('enotfound') ||
+    hay.includes('ehostunreach') ||
+    hay.includes('enetunreach') ||
+    hay.includes('einstlookup') ||
+    hay.includes('timeout') ||
+    hay.includes('failed to connect')
+  );
+}
+
+export function sanitizeSqlErrorMessage(
+  err: unknown,
+  password?: string,
+  host?: string
+): { code: string; message: string } {
   const anyErr = err as {
     code?: string;
     number?: number;
@@ -139,6 +186,11 @@ function sanitizeSqlErrorMessage(err: unknown, password?: string): { code: strin
   }
   msg = msg.replace(/[\r\n]+/g, ' ').trim().slice(0, 320);
 
+  const isCloudLocalTarget =
+    process.platform !== 'win32' && Boolean(host && isPrivateOrLocalHost(host));
+  const cloudHint =
+    'توجه: در نسخه پیش‌نمایش ابری امکان دسترسی مستقیم به SQL Server داخل کامپیوتر یا شبکه داخلی شما وجود ندارد. برای اتصال به سرور داخلی یا .\\SQLEXPRESS، برنامه را روی کامپیوتر ویندوز یا سرور شبکه خود اجرا کنید (یا از آدرس IP/دامنه عمومی سرور SQL استفاده نمایید).';
+
   const lower = `${code} ${msg}`.toLowerCase();
   if (lower.includes('elogin') || lower.includes('18456') || lower.includes('login failed')) {
     return {
@@ -149,21 +201,33 @@ function sanitizeSqlErrorMessage(err: unknown, password?: string): { code: strin
   if (lower.includes('econnrefused')) {
     return {
       code,
-      message:
-        'اتصال به SQL Server رد شد. بررسی کنید سرویس SQL Server فعال باشد و پروتکل TCP/IP روی پورت تنظیم‌شده باز باشد.',
+      message: isCloudLocalTarget
+        ? cloudHint
+        : 'اتصال به SQL Server رد شد. بررسی کنید سرویس SQL Server فعال باشد و پروتکل TCP/IP روی پورت تنظیم‌شده باز باشد.',
     };
   }
   if (lower.includes('einstlookup')) {
     return {
       code,
-      message:
-        'Instance نام‌دار پیدا نشد. سرویس SQL Server Browser را فعال کنید یا پورت TCP را مستقیم وارد نمایید.',
+      message: isCloudLocalTarget
+        ? cloudHint
+        : 'Instance نام‌دار پیدا نشد. سرویس SQL Server Browser را فعال کنید یا پورت TCP (معمولاً 1433) را مستقیم وارد نمایید.',
     };
   }
-  if (lower.includes('etimedout') || lower.includes('esocket') || lower.includes('timeout')) {
+  if (
+    lower.includes('etimedout') ||
+    lower.includes('esocket') ||
+    lower.includes('timeout') ||
+    lower.includes('enotfound') ||
+    lower.includes('ehostunreach') ||
+    lower.includes('enetunreach') ||
+    lower.includes('failed to connect')
+  ) {
     return {
       code,
-      message: 'مهلت اتصال به SQL Server به پایان رسید. آدرس سرور و فایروال شبکه را بررسی کنید.',
+      message: isCloudLocalTarget
+        ? `مهلت اتصال به «${host}» به پایان رسید. ${cloudHint}`
+        : 'مهلت اتصال به SQL Server به پایان رسید. آدرس سرور را بررسی کنید، TCP/IP را در SQL Server Configuration Manager فعال نمایید، سرویس SQL Server Browser را روشن کنید و پورت 1433 را در فایروال ویندوز باز بگذارید.',
     };
   }
   if (lower.includes('262') || lower.includes('create database permission')) {
@@ -175,8 +239,6 @@ function sanitizeSqlErrorMessage(err: unknown, password?: string): { code: strin
   return { code, message: msg };
 }
 
-const SYSTEM_DATABASES = new Set(['master', 'model', 'msdb', 'tempdb']);
-
 export function filterUserDatabaseRows(
   rows: Array<{ name?: string; state_desc?: string }>
 ): Array<{ name: string; state: string }> {
@@ -186,11 +248,80 @@ export function filterUserDatabaseRows(
     const name = String(r.name ?? '').trim();
     if (!name) continue;
     const lower = name.toLowerCase();
-    if (SYSTEM_DATABASES.has(lower) || seen.has(lower)) continue;
+    if (SYSTEM_SQL_DATABASES.has(lower) || seen.has(lower)) continue;
     seen.add(lower);
     out.push({ name, state: String(r.state_desc ?? 'ONLINE').trim() || 'ONLINE' });
   }
   return out;
+}
+
+function quoteSqlBracketIdentifier(name: string): string {
+  return `[${name.replace(/\]/g, ']]')}]`;
+}
+
+async function ensureMizanDbMetadata(
+  pool: sql.ConnectionPool,
+  databaseName: string,
+  schemaVersion: number,
+  input?: Partial<SqlServerConfigInput>
+): Promise<void> {
+  const parsed = parseMizanDatabaseName(databaseName);
+  const companyCode =
+    (input?.companyCode ? normalizeCompanyCode(input.companyCode) : null) ||
+    parsed.companyCode ||
+    'MAIN';
+  const fiscalYear =
+    (input?.fiscalYear !== undefined ? parseFiscalYear(input.fiscalYear) : null) ??
+    parsed.fiscalYear;
+  const isSandbox = input?.isSandbox !== undefined ? Boolean(input.isSandbox) : parsed.isSandbox;
+  const dbRole = parsed.kind === 'master' ? 'master' : 'fiscal';
+  const displayTitle = String(input?.displayTitle ?? '').trim().slice(0, 160) || null;
+
+  await pool.request().query(`
+    IF OBJECT_ID(N'dbo.mizan_db_metadata', N'U') IS NULL
+    CREATE TABLE dbo.mizan_db_metadata (
+      id INT NOT NULL PRIMARY KEY,
+      standard_version NVARCHAR(16) NOT NULL,
+      db_role NVARCHAR(24) NOT NULL,
+      company_code NVARCHAR(40) NULL,
+      fiscal_year INT NULL,
+      is_sandbox BIT NOT NULL DEFAULT 0,
+      display_title NVARCHAR(160) NULL,
+      schema_version INT NOT NULL DEFAULT 0,
+      initialized_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+      updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+      CONSTRAINT CK_mizan_db_metadata_singleton CHECK (id = 1)
+    );
+  `);
+
+  const req = pool.request();
+  req.input('stdVer', sql.NVarChar(16), MIZAN_DB_STANDARD_VERSION);
+  req.input('dbRole', sql.NVarChar(24), dbRole);
+  req.input('companyCode', sql.NVarChar(40), companyCode);
+  req.input('fiscalYear', sql.Int, fiscalYear);
+  req.input('isSandbox', sql.Bit, isSandbox ? 1 : 0);
+  req.input('displayTitle', sql.NVarChar(160), displayTitle);
+  req.input('schemaVersion', sql.Int, schemaVersion);
+  await req.query(`
+    IF EXISTS (SELECT 1 FROM dbo.mizan_db_metadata WHERE id = 1)
+      UPDATE dbo.mizan_db_metadata
+      SET
+        standard_version = @stdVer,
+        db_role = @dbRole,
+        company_code = COALESCE(@companyCode, company_code),
+        fiscal_year = COALESCE(@fiscalYear, fiscal_year),
+        is_sandbox = @isSandbox,
+        display_title = COALESCE(@displayTitle, display_title),
+        schema_version = @schemaVersion,
+        updated_at = SYSUTCDATETIME()
+      WHERE id = 1;
+    ELSE
+      INSERT INTO dbo.mizan_db_metadata (
+        id, standard_version, db_role, company_code, fiscal_year, is_sandbox, display_title, schema_version
+      ) VALUES (
+        1, @stdVer, @dbRole, @companyCode, @fiscalYear, @isSandbox, @displayTitle, @schemaVersion
+      );
+  `);
 }
 
 async function probeDatabasesOnPool(
@@ -207,45 +338,112 @@ async function probeDatabasesOnPool(
     `);
     rawRows = (listRes.recordset || []) as Array<{ name?: string; state_desc?: string }>;
   } catch {
-    if (fallbackDbName && !SYSTEM_DATABASES.has(fallbackDbName.toLowerCase())) {
+    if (fallbackDbName && !SYSTEM_SQL_DATABASES.has(fallbackDbName.toLowerCase())) {
       rawRows = [{ name: fallbackDbName, state_desc: 'ONLINE' }];
     }
   }
 
   const userDbs = filterUserDatabaseRows(rawRows);
   const databases: DiscoveredSqlDatabase[] = [];
-  let detectedMizanDatabase: string | null = null;
 
   for (let i = 0; i < userDbs.length; i += 1) {
     const item = userDbs[i]!;
+    const parsedName = parseMizanDatabaseName(item.name);
     let isMizanDb = false;
-    // Probe up to first 25 databases safely using QUOTENAME to identify existing Mizan schema
-    if (i < 25) {
+    let companyCode = parsedName.companyCode;
+    let fiscalYear = parsedName.fiscalYear;
+    let isSandbox = parsedName.isSandbox;
+    let followsStandard = parsedName.followsStandard;
+    let schemaVersion: number | null = null;
+    let displayTitle: string | null = null;
+
+    // Probe up to first 40 databases safely using QUOTENAME to identify existing Mizan schema & metadata
+    if (i < 40) {
       try {
         const probeReq = pool.request();
         probeReq.input('dbName', sql.NVarChar(128), item.name);
         const probeRes = await probeReq.query(`
           SELECT
+            CASE WHEN OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.mizan_db_metadata', N'U') IS NOT NULL THEN 1 ELSE 0 END AS has_meta,
             CASE
               WHEN OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.schema_migrations', N'U') IS NOT NULL
                 OR OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.mizan_kv_store', N'U') IS NOT NULL
                 OR OBJECT_ID(QUOTENAME(@dbName) + N'.dbo.users', N'U') IS NOT NULL
               THEN 1 ELSE 0
-            END AS is_mizan;
+            END AS has_mizan_tables;
         `);
-        isMizanDb = Number(probeRes.recordset[0]?.is_mizan ?? 0) === 1;
+        const probeRow = probeRes.recordset[0] as
+          | { has_meta?: number; has_mizan_tables?: number }
+          | undefined;
+        const hasMeta = Number(probeRow?.has_meta ?? 0) === 1;
+        const hasTables = Number(probeRow?.has_mizan_tables ?? 0) === 1;
+        isMizanDb = hasMeta || hasTables;
+
+        if (hasMeta) {
+          const quotedDb = quoteSqlBracketIdentifier(item.name);
+          const metaRes = await pool.request().query(`
+            SELECT TOP 1 company_code, fiscal_year, is_sandbox, display_title, schema_version
+            FROM ${quotedDb}.dbo.mizan_db_metadata
+            WHERE id = 1;
+          `);
+          const meta = metaRes.recordset[0] as
+            | {
+                company_code?: string | null;
+                fiscal_year?: number | null;
+                is_sandbox?: boolean | number;
+                display_title?: string | null;
+                schema_version?: number | null;
+              }
+            | undefined;
+          if (meta) {
+            if (meta.company_code) companyCode = String(meta.company_code).trim().toUpperCase();
+            if (meta.fiscal_year !== null && meta.fiscal_year !== undefined) {
+              const fy = parseFiscalYear(Number(meta.fiscal_year));
+              if (fy !== null) fiscalYear = fy;
+            }
+            if (meta.is_sandbox !== undefined) isSandbox = Boolean(meta.is_sandbox);
+            if (meta.display_title) displayTitle = String(meta.display_title).trim();
+            if (meta.schema_version !== null && meta.schema_version !== undefined) {
+              schemaVersion = Number(meta.schema_version);
+            }
+            if (parsedName.followsStandard || (companyCode && fiscalYear !== null)) {
+              followsStandard = true;
+            }
+          }
+        }
       } catch {
         // User may not have read permission on other databases on this server
         isMizanDb = false;
       }
     }
-    if (isMizanDb && !detectedMizanDatabase) {
-      detectedMizanDatabase = item.name;
-    }
-    databases.push({ name: item.name, state: item.state, isMizanDb });
+
+    const kind: MizanDatabaseKind =
+      parsedName.kind === 'master'
+        ? 'master'
+        : followsStandard && fiscalYear !== null
+          ? 'standard_fiscal'
+          : isMizanDb || parsedName.kind === 'legacy_mizan'
+            ? 'legacy_mizan'
+            : 'other';
+
+    databases.push({
+      name: item.name,
+      state: item.state,
+      isMizanDb,
+      kind,
+      companyCode,
+      fiscalYear,
+      isSandbox,
+      followsStandard,
+      schemaVersion,
+      displayTitle,
+    });
   }
 
-  return { databases, detectedMizanDatabase };
+  const sorted = sortDiscoveredDatabases(databases);
+  const detectedMizanDatabase = pickRecommendedMizanDatabase(sorted);
+
+  return { databases: sorted, detectedMizanDatabase };
 }
 
 function normalizeServerKey(rawServer?: string, instanceName?: string): string {
@@ -303,9 +501,10 @@ export async function discoverSqlServerDatabases(
   let probePool: sql.ConnectionPool | null = null;
   try {
     try {
-      probePool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master')).connect();
-    } catch {
-      probePool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database)).connect();
+      probePool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master', 6_000)).connect();
+    } catch (firstErr) {
+      if (isNetworkLevelSqlError(firstErr)) throw firstErr;
+      probePool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database, 6_000)).connect();
     }
 
     const verRes = await probePool.request().query(`
@@ -339,7 +538,7 @@ export async function discoverSqlServerDatabases(
       detectedMizanDatabase,
     };
   } catch (err) {
-    const safe = sanitizeSqlErrorMessage(err, cfg.password);
+    const safe = sanitizeSqlErrorMessage(err, cfg.password, cfg.host);
     return { ok: false, code: safe.code, error: safe.message };
   } finally {
     await probePool?.close().catch(() => {});
@@ -356,13 +555,15 @@ export async function testSqlServerConnection(
   }
   const cfg = validated.config;
 
+  const startedAt = Date.now();
   let testPool: sql.ConnectionPool | null = null;
   try {
-    // First try connecting directly to target database; fall back to master if it doesn't exist yet
+    // First try connecting directly to target database; fall back to master only for non-network errors
     try {
-      testPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database)).connect();
-    } catch {
-      testPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master')).connect();
+      testPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database, 6_000)).connect();
+    } catch (firstErr) {
+      if (isNetworkLevelSqlError(firstErr)) throw firstErr;
+      testPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master', 6_000)).connect();
     }
 
     const verRes = await testPool.request().query(`
@@ -400,10 +601,16 @@ export async function testSqlServerConnection(
       canCreateDatabase,
       databases,
       detectedMizanDatabase,
+      latencyMs: Math.max(1, Date.now() - startedAt),
     };
   } catch (err) {
-    const safe = sanitizeSqlErrorMessage(err, cfg.password);
-    return { ok: false, code: safe.code, error: safe.message };
+    const safe = sanitizeSqlErrorMessage(err, cfg.password, cfg.host);
+    return {
+      ok: false,
+      code: safe.code,
+      error: safe.message,
+      latencyMs: Math.max(1, Date.now() - startedAt),
+    };
   } finally {
     await testPool?.close().catch(() => {});
   }
@@ -433,7 +640,7 @@ export async function initializeSqlServerAndMigrate(
   try {
     // Check/create target database via master when possible
     try {
-      adminPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master')).connect();
+      adminPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, 'master', 6_000)).connect();
       const checkReq = adminPool.request();
       checkReq.input('dbName', sql.NVarChar(128), cfg.database);
       const existsRes = await checkReq.query('SELECT name FROM sys.databases WHERE name = @dbName;');
@@ -443,8 +650,9 @@ export async function initializeSqlServerAndMigrate(
         createdDatabase = true;
       }
     } catch (err) {
+      if (isNetworkLevelSqlError(err)) throw err;
       // If user only has access to an existing database (no master access), proceed to target db directly
-      const checkTarget = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database))
+      const checkTarget = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database, 6_000))
         .connect()
         .catch(() => null);
       if (!checkTarget) {
@@ -458,6 +666,9 @@ export async function initializeSqlServerAndMigrate(
     // Connect target database pool and run versioned relational migrations
     const nextPool = await new sql.ConnectionPool(buildMssqlConfig(cfg, cfg.database)).connect();
     const migResult = await runSqlMigrations(nextPool, sql);
+    await ensureMizanDbMetadata(nextPool, cfg.database, migResult.currentVersion, rawInput).catch(
+      () => undefined
+    );
 
     // Save encrypted configuration ONLY after connection + migration succeed
     await saveSqlServerConfig(cfg, { omitPassword: !shouldSavePassword });
@@ -508,7 +719,7 @@ export async function initializeSqlServerAndMigrate(
       status: await getSqlServerStatus(),
     };
   } catch (err) {
-    const safe = sanitizeSqlErrorMessage(err, cfg.password);
+    const safe = sanitizeSqlErrorMessage(err, cfg.password, cfg.host);
     lastError = safe.message;
     return { ok: false, code: safe.code, error: safe.message };
   }
@@ -558,7 +769,7 @@ export async function bootSqlServerFromSavedConfig(): Promise<void> {
     lastMigrations = migResult.allApplied;
     lastError = undefined;
   } catch (err) {
-    lastError = sanitizeSqlErrorMessage(err, saved.password).message;
+    lastError = sanitizeSqlErrorMessage(err, saved.password, saved.host).message;
   }
 }
 
