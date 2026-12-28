@@ -5,6 +5,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileSpreadsheet,
   FileText,
   History,
   Link2,
@@ -37,6 +38,7 @@ import {
   resolvePrintSettings,
   resolveSharingSettings,
 } from '../utils/printAndShare';
+import { exportInvoiceToExcel } from '../utils/customLayouts';
 import {
   dispatchPrintJob,
   formatPrinterEndpoint,
@@ -278,6 +280,11 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
     await copyTextSafely(customMessage);
     markCopied('message');
     await handlePrintNow();
+  };
+
+  const handleExportExcel = () => {
+    exportInvoiceToExcel(invoice, state.settings, contact);
+    notify('فایل اکسل فاکتور دانلود شد.', 'success');
   };
 
   const canShare = sharingSettings.enabled && !sharedView;
@@ -672,6 +679,15 @@ export const InvoicePreviewModal: React.FC<InvoicePreviewModalProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>خروجی اکسل</span>
+            </button>
+
             <button
               type="button"
               onClick={onClose}

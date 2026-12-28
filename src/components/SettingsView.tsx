@@ -40,6 +40,8 @@ import {
 import { SqlSetupPanel } from './SqlSetupPanel';
 import { DataResetAndVerifyPanel } from './DataResetAndVerifyPanel';
 import { GithubUpdateSettingsPanel } from './AppUpdateManager';
+import { StoreLogoControl } from './StoreLogoControl';
+import { PrintLayoutsStudio } from './PrintLayoutsStudio';
 
 export type SettingsTab =
   | 'sales'
@@ -1298,12 +1300,34 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {activeTab === 'print_templates' && (
           <div>
             <div className="px-6 py-4 border-b border-slate-200">
-              <h2 className="text-sm font-bold text-slate-900">تنظیمات قالب‌های چاپی فاکتور</h2>
+              <h2 className="text-sm font-bold text-slate-900">
+                لوگو، قالب‌های چاپی و طراحی لایوت‌های دلخواه
+              </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                قالب پیش‌فرض چاپ (رولی ۸ سانتی، A5 یا A4)، حالت پیش‌فرض پس از چاپ و بخش‌های قابل نمایش روی فاکتور را تنظیم کنید.
+                بارگذاری لوگوی فروشگاه، ویرایش تمامی قالب‌های چاپی در همه بخش‌ها، ساخت لایوت دلخواه و خروجی اکسل.
               </p>
             </div>
             <div className="p-6 space-y-6">
+              <StoreLogoControl
+                logoUrl={draft.storeLogoUrl}
+                showInSystem={draft.showLogoInSystem !== false}
+                onChangeLogo={(url) => setField('storeLogoUrl', url)}
+                onChangeShowInSystem={(show) => setField('showLogoInSystem', show)}
+                onNotify={notify}
+              />
+
+              <div className="pt-2 border-t border-slate-200">
+                <PrintLayoutsStudio
+                  settings={draft}
+                  onChangeLayouts={(customLayouts, activeLayoutIds) => {
+                    setDraft((prev) => ({ ...prev, customLayouts, activeLayoutIds }));
+                  }}
+                  onNotify={notify}
+                />
+              </div>
+
+              <div className="pt-4 border-t border-slate-200 space-y-4">
+                <h3 className="text-sm font-bold text-slate-900">تنظیمات سریع چاپگر فاکتور</h3>
               {/* Default Template Selector */}
               <div className="space-y-2.5">
                 <label className="block text-xs font-semibold text-slate-700">
@@ -1343,6 +1367,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     );
                   })}
                 </div>
+              </div>
               </div>
 
               {/* Action Mode & Paper Params */}
@@ -2059,6 +2084,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </p>
             </div>
             <div className="p-6 space-y-5">
+              <StoreLogoControl
+                logoUrl={draft.storeLogoUrl}
+                showInSystem={draft.showLogoInSystem !== false}
+                onChangeLogo={(url) => setField('storeLogoUrl', url)}
+                onChangeShowInSystem={(show) => setField('showLogoInSystem', show)}
+                onNotify={notify}
+              />
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1.5">

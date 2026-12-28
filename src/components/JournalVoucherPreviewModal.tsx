@@ -3,13 +3,20 @@ import {
   ArrowLeftRight,
   CheckCircle2,
   FileCheck2,
+  FileSpreadsheet,
   Package,
   Printer,
   ReceiptText,
 } from 'lucide-react';
 import type { JournalVoucher } from '../types/store';
 import { useStore } from '../context/StoreContext';
-import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
+import { formatJalaliDate, formatTimeFa, formatToman, toPersianDigits } from '../utils/format';
+import {
+  ACCENT_STYLE_MAP,
+  exportSingleVoucherToExcel,
+  getActiveLayoutForModule,
+  getLogoSizeClass,
+} from '../utils/customLayouts';
 import { Modal } from './Modal';
 
 interface JournalVoucherPreviewModalProps {
@@ -37,8 +44,10 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
   onOpenTransaction,
   onOpenCheck,
 }) => {
-  const { state } = useStore();
+  const { state, notify } = useStore();
   if (!voucher) return null;
+  const activeLayout = getActiveLayoutForModule(state.settings, 'journal_voucher');
+  const accent = ACCENT_STYLE_MAP[activeLayout.accentColor] ?? ACCENT_STYLE_MAP.teal;
 
   const hasTraceLinks = Boolean(
     voucher.linkedInvoiceId ||
@@ -60,19 +69,36 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
     >
       <div className="space-y-5">
         <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b border-slate-200">
-            <div>
-              <h3 className="text-base font-extrabold text-slate-900">
-                {state.settings.storeName}
-              </h3>
-              <p className="text-xs text-slate-600 mt-1">{voucher.description}</p>
-              {voucher.contactName && (
-                <p className="text-xs text-slate-500 mt-1">
-                  طرف‌حساب: <strong className="text-slate-800">{voucher.contactName}</strong>
-                </p>
+          <div className={`flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-4 border-b-2 ${accent.border}`}>
+            <div className={`flex items-start gap-3 ${activeLayout.logoPosition === 'center' ? 'flex-col items-center text-center' : activeLayout.logoPosition === 'left' ? 'flex-row-reverse' : ''}`}>
+              {activeLayout.showLogo && state.settings.storeLogoUrl && (
+                <img
+                  src={state.settings.storeLogoUrl}
+                  alt={state.settings.storeName}
+                  className={`${getLogoSizeClass(activeLayout.logoSize)} object-contain shrink-0`}
+                />
               )}
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  {state.settings.storeName}
+                </h3>
+                {activeLayout.headerSubtitle && (
+                  <p className={`text-[11px] font-semibold ${accent.text}`}>
+                    {activeLayout.headerSubtitle}
+                  </p>
+                )}
+                <p className="text-xs text-slate-600 mt-1">{voucher.description}</p>
+                {voucher.contactName && (
+                  <p className="text-xs text-slate-500 mt-1">
+                    طرف‌حساب: <strong className="text-slate-800">{voucher.contactName}</strong>
+                  </p>
+                )}
+              </div>
             </div>
             <div className="sm:text-left space-y-1 text-xs">
+              <div className={`font-bold ${accent.text}`}>
+                {activeLayout.headerTitle || 'سند حسابداری'}
+              </div>
               <div className="tabular-nums text-slate-600">
                 شماره سند:{' '}
                 <strong className="text-slate-900 font-bold">{voucher.voucherNumber}</strong>
@@ -80,6 +106,11 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
               <div className="tabular-nums text-slate-600">
                 تاریخ سند:{' '}
                 <strong className="text-slate-900">{formatJalaliDate(voucher.date)}</strong>
+                {voucher.createdAt && formatTimeFa(voucher.createdAt, true) !== '—' && (
+                  <span dir="ltr" className="mr-1.5 text-slate-500">
+                    ({formatTimeFa(voucher.createdAt, true)})
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -191,15 +222,40 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
               </tfoot>
             </table>
           </div>
+          {activeLayout.showSignatures && (
+            <div className="flex items-center justify-between gap-4 pt-8 border-t border-slate-200 text-xs font-semibold text-slate-600">
+              <span>{activeLayout.signatureRightLabel || 'تنظیم‌کننده / حسابدار'}</span>
+              {activeLayout.signatureCenterLabel && (
+                <span>{activeLayout.signatureCenterLabel}</span>
+              )}
+              <span>{activeLayout.signatureLeftLabel || 'تأیید مدیریت'}</span>
+            </div>
+          )}
+          {activeLayout.footerText && (
+            <div className="text-center text-[11px] text-slate-500 pt-1">
+              {activeLayout.footerText}
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 no-print">
+        <div className="flex flex-wrap items-center justify-end gap-2 no-print">
           <button
             type="button"
             onClick={onClose}
             className="px-4 py-2 text-sm font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
           >
             بستن
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              exportSingleVoucherToExcel(voucher, state.settings, activeLayout);
+              notify('فایل اکسل سند حسابداری دانلود شد.', 'success');
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg transition-colors"
+          >
+            <FileSpreadsheet className="w-4 h-4" />
+            <span>خروجی اکسل</span>
           </button>
           <button
             type="button"

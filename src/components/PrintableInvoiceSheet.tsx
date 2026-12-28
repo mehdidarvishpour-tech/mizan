@@ -18,6 +18,11 @@ import {
   toPersianDigits,
 } from '../utils/format';
 import { formatInvoiceItemVariants } from '../utils/productVariants';
+import {
+  ACCENT_STYLE_MAP,
+  getActiveLayoutForModule,
+  getLogoSizeClass,
+} from '../utils/customLayouts';
 
 interface PrintableInvoiceSheetProps {
   invoice: Invoice;
@@ -39,9 +44,28 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
   shareLink,
 }) => {
   const isSale = invoice.type === 'sale';
+  const activeLayout = getActiveLayoutForModule(
+    settings,
+    isSale ? 'invoice_sale' : 'invoice_purchase'
+  );
+  const accent = ACCENT_STYLE_MAP[activeLayout.accentColor] ?? ACCENT_STYLE_MAP.teal;
   const settlement = getInvoiceSettlementStatus(invoice);
-  const footerText = printSettings.customFooterText?.trim() || settings.invoiceFooterNote?.trim() || '';
+  const footerText =
+    activeLayout.footerText?.trim() ||
+    printSettings.customFooterText?.trim() ||
+    settings.invoiceFooterNote?.trim() ||
+    '';
   const voucherNumber = linkedVoucher?.voucherNumber || invoice.journalVoucherNumber;
+  const showLogoImg = Boolean(activeLayout.showLogo && settings.storeLogoUrl);
+  const logoAlignClass =
+    activeLayout.logoPosition === 'center'
+      ? 'mx-auto'
+      : activeLayout.logoPosition === 'left'
+        ? 'mr-auto'
+        : '';
+  const effectiveHeaderSubtitle = activeLayout.headerSubtitle?.trim() || printSettings.headerSubtitle;
+  const sigRight = activeLayout.signatureRightLabel?.trim() || 'مهر و امضاء فروشنده';
+  const sigLeft = activeLayout.signatureLeftLabel?.trim() || 'امضاء خریدار';
 
   const orderTypeLabel =
     invoice.orderType === 'dine_in' && invoice.tableNumber
@@ -76,10 +100,17 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
       >
         {/* Thermal Header */}
         <div className="text-center pb-2.5 border-b border-dashed border-slate-400 space-y-0.5">
+          {showLogoImg && (
+            <img
+              src={settings.storeLogoUrl}
+              alt={settings.storeName}
+              className={`${getLogoSizeClass(activeLayout.logoSize)} object-contain mx-auto mb-1`}
+            />
+          )}
           <div className="text-sm font-extrabold text-slate-900">{settings.storeName}</div>
-          {printSettings.headerSubtitle && (
+          {effectiveHeaderSubtitle && (
             <div className="text-[10px] font-medium text-slate-600">
-              {printSettings.headerSubtitle}
+              {effectiveHeaderSubtitle}
             </div>
           )}
           {printSettings.showStoreAddress && settings.storeAddress && (
@@ -301,14 +332,22 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
         data-print-template="a5"
         className={`mx-auto w-full max-w-[580px] bg-white border border-slate-300 rounded-lg p-4 space-y-4 text-slate-900 ${fontSizeClass}`}
       >
-        <div className="flex items-start justify-between gap-3 pb-3 border-b-2 border-teal-700">
-          <div className="min-w-0">
-            <h3 className="text-base font-extrabold text-slate-900">{settings.storeName}</h3>
-            {printSettings.headerSubtitle && (
-              <div className="text-[11px] text-teal-800 font-medium">
-                {printSettings.headerSubtitle}
-              </div>
+        <div className={`flex items-start justify-between gap-3 pb-3 border-b-2 ${accent.border}`}>
+          <div className={`flex items-start gap-2.5 min-w-0 ${activeLayout.logoPosition === 'center' ? 'flex-col items-center text-center' : activeLayout.logoPosition === 'left' ? 'flex-row-reverse' : ''}`}>
+            {showLogoImg && (
+              <img
+                src={settings.storeLogoUrl}
+                alt={settings.storeName}
+                className={`${getLogoSizeClass(activeLayout.logoSize)} object-contain shrink-0 ${logoAlignClass}`}
+              />
             )}
+            <div className="min-w-0">
+              <h3 className="text-base font-extrabold text-slate-900">{settings.storeName}</h3>
+              {effectiveHeaderSubtitle && (
+                <div className={`text-[11px] font-medium ${accent.text}`}>
+                  {effectiveHeaderSubtitle}
+                </div>
+              )}
             {printSettings.showStoreAddress && settings.storeAddress && (
               <p className="text-[10px] text-slate-600 mt-0.5">{settings.storeAddress}</p>
             )}
@@ -319,6 +358,7 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
               {printSettings.showTaxInfo && settings.economicCode && (
                 <span>کد اقتصادی: {settings.economicCode}</span>
               )}
+            </div>
             </div>
           </div>
           <div className="text-left shrink-0 space-y-0.5">
@@ -527,8 +567,8 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
           <div className="flex items-end justify-between gap-4 pt-4 border-t border-slate-200 text-[10px] text-slate-500">
             {printSettings.showSignatures ? (
               <div className="flex items-center gap-10">
-                <span>مهر و امضاء فروشنده</span>
-                <span>امضاء خریدار</span>
+                <span>{sigRight}</span>
+                <span>{sigLeft}</span>
               </div>
             ) : (
               <div />
@@ -552,14 +592,22 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
       className={`bg-white border border-slate-200 rounded-lg p-6 space-y-6 text-slate-900 ${fontSizeClass}`}
     >
       {/* Store & Invoice Header */}
-      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-5 border-b border-slate-200">
-        <div>
-          <h3 className="text-lg font-extrabold text-slate-900">{settings.storeName}</h3>
-          {printSettings.headerSubtitle && (
-            <p className="text-xs font-semibold text-teal-700 mt-0.5">
-              {printSettings.headerSubtitle}
-            </p>
+      <div className={`flex flex-col sm:flex-row sm:items-start justify-between gap-4 pb-5 border-b-2 ${accent.border}`}>
+        <div className={`flex items-start gap-3.5 ${activeLayout.logoPosition === 'center' ? 'flex-col items-center text-center' : activeLayout.logoPosition === 'left' ? 'flex-row-reverse' : ''}`}>
+          {showLogoImg && (
+            <img
+              src={settings.storeLogoUrl}
+              alt={settings.storeName}
+              className={`${getLogoSizeClass(activeLayout.logoSize)} object-contain shrink-0 ${logoAlignClass}`}
+            />
           )}
+          <div>
+            <h3 className="text-lg font-extrabold text-slate-900">{settings.storeName}</h3>
+            {effectiveHeaderSubtitle && (
+              <p className={`text-xs font-semibold mt-0.5 ${accent.text}`}>
+                {effectiveHeaderSubtitle}
+              </p>
+            )}
           {printSettings.showStoreAddress && settings.storeAddress && (
             <p className="text-xs text-slate-500 mt-1">{settings.storeAddress}</p>
           )}
@@ -574,6 +622,7 @@ export const PrintableInvoiceSheet: React.FC<PrintableInvoiceSheetProps> = ({
               ? ` · شناسه ملی: ${settings.nationalId}`
               : ''}
           </p>
+          </div>
         </div>
         <div className="sm:text-left space-y-1">
           <div className="text-sm font-bold text-teal-800">

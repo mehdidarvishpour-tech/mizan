@@ -36,7 +36,6 @@ import {
   PackageCheck,
   Plus,
   ReceiptText,
-  RotateCcw,
   Scale,
   Settings,
   ShieldAlert,
@@ -357,7 +356,6 @@ const StoreWorkspace: React.FC = () => {
     state,
     toasts,
     dismissToast,
-    resetSampleData,
     cloudSync,
     sqlSync,
     notify,
@@ -1158,6 +1156,7 @@ const StoreWorkspace: React.FC = () => {
     return (
       <LoginView
         storeName={state.settings.storeName}
+        logoUrl={state.settings.showLogoInSystem !== false ? state.settings.storeLogoUrl : undefined}
         users={state.users}
         userGroups={state.userGroups}
         onAuthenticated={handleAuthenticated}
@@ -1283,9 +1282,16 @@ const StoreWorkspace: React.FC = () => {
             navigateToTab('dashboard');
             setMobileNavOpen(false);
           }}
-          className="text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap"
+          className="flex items-center gap-2 text-lg font-extrabold tracking-tight text-slate-900 whitespace-nowrap min-w-0"
         >
-          میزان
+          {state.settings.storeLogoUrl && state.settings.showLogoInSystem !== false && (
+            <img
+              src={state.settings.storeLogoUrl}
+              alt={state.settings.storeName}
+              className="h-7 w-7 rounded object-contain shrink-0"
+            />
+          )}
+          <span className="truncate">میزان</span>
         </button>
         <div className="flex items-center gap-1">
           <button
@@ -2439,17 +2445,6 @@ const StoreWorkspace: React.FC = () => {
                 >
                   <CloudUpload className="w-3.5 h-3.5" />
                   <span>پشتیبان‌گیری</span>
-                </button>
-              )}
-              {effectiveIsAdmin && (
-                <button
-                  type="button"
-                  onClick={resetSampleData}
-                  className="p-1 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors"
-                  title="بازنشانی به داده‌های نمونه"
-                  aria-label="بازنشانی به داده‌های نمونه"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>

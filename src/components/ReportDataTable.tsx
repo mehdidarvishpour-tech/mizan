@@ -32,7 +32,20 @@ import {
   getOperatorsForColumnType,
   OPERATOR_LABELS,
 } from '../utils/reportEngine';
-import { daysAgoISO, formatJalaliDate, formatNumber, todayISODate, toPersianDigits } from '../utils/format';
+import { useStore } from '../context/StoreContext';
+import {
+  ACCENT_STYLE_MAP,
+  getActiveLayoutForModule,
+  getLogoSizeClass,
+} from '../utils/customLayouts';
+import {
+  daysAgoISO,
+  formatJalaliDate,
+  formatNumber,
+  formatTimeFa,
+  todayISODate,
+  toPersianDigits,
+} from '../utils/format';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { LiveClockBadge } from './LiveClockBadge';
 
@@ -90,6 +103,13 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
   onOpenCheck,
   extraHeaderActions,
 }) => {
+  const { state } = useStore();
+  const reportLayout = useMemo(
+    () => getActiveLayoutForModule(state.settings, 'report'),
+    [state.settings]
+  );
+  const reportAccent = ACCENT_STYLE_MAP[reportLayout.accentColor] ?? ACCENT_STYLE_MAP.teal;
+  const showPrintLogo = Boolean(reportLayout.showLogo && state.settings.storeLogoUrl);
   const [search, setSearch] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -289,6 +309,13 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
       columns: visibleColumns,
       rows: processedRows,
       includeTotals: hasAnySummable,
+      meta: {
+        storeName: state.settings.storeName,
+        headerTitle: reportLayout.headerTitle || title,
+        subtitle: reportLayout.headerSubtitle || undefined,
+        footer: reportLayout.footerText || undefined,
+        timestamp: `${formatJalaliDate(todayISODate())} ${formatTimeFa(new Date(), true)}`,
+      },
     });
   };
 
@@ -393,8 +420,50 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Custom Print Header (visible only when printing) */}
+      <div
+        className={`hidden print:flex items-center gap-4 pb-3 mb-2 border-b-2 ${reportAccent.border} ${
+          reportLayout.logoPosition === 'center'
+            ? 'flex-col text-center'
+            : reportLayout.logoPosition === 'left'
+              ? 'flex-row-reverse justify-between'
+              : 'justify-between'
+        }`}
+      >
+        <div
+          className={`flex items-center gap-3 ${
+            reportLayout.logoPosition === 'center' ? 'flex-col' : ''
+          }`}
+        >
+          {showPrintLogo && (
+            <img
+              src={state.settings.storeLogoUrl}
+              alt={state.settings.storeName}
+              className={`${getLogoSizeClass(reportLayout.logoSize)} object-contain`}
+            />
+          )}
+          <div>
+            <div className={`text-base font-extrabold ${reportAccent.text}`}>
+              {state.settings.storeName}
+            </div>
+            <div className="text-sm font-bold text-slate-900">
+              {reportLayout.headerTitle || title}
+            </div>
+            {reportLayout.headerSubtitle && (
+              <div className="text-xs text-slate-500 mt-0.5">{reportLayout.headerSubtitle}</div>
+            )}
+          </div>
+        </div>
+        {reportLayout.showDateTime !== false && (
+          <div className="text-xs text-slate-600 tabular-nums shrink-0 text-left">
+            <div>تاریخ: {formatJalaliDate(todayISODate())}</div>
+            <div>ساعت: {formatTimeFa(new Date(), true)}</div>
+          </div>
+        )}
+      </div>
+
       {/* Report Title & Actions Card */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5">
+      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 print:border-0 print:p-0">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -1102,6 +1171,13 @@ export const ReportDataTable: React.FC<ReportDataTableProps> = ({
           </div>
         )}
       </div>
+
+      {/* Custom Print Footer (visible only when printing) */}
+      {reportLayout.footerText && reportLayout.enabledSections.includes('footer') && (
+        <div className="hidden print:block text-center text-xs text-slate-600 pt-3 mt-4 border-t border-slate-300">
+          {reportLayout.footerText}
+        </div>
+      )}
     </div>
   );
 };

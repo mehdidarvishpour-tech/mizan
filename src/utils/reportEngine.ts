@@ -340,8 +340,15 @@ export function exportReportToExcel(params: {
   columns: ReportColumn[];
   rows: ReportRow[];
   includeTotals?: boolean;
+  meta?: {
+    storeName?: string;
+    headerTitle?: string;
+    subtitle?: string;
+    footer?: string;
+    timestamp?: string;
+  };
 }) {
-  const { title, columns, rows, includeTotals = true } = params;
+  const { title, columns, rows, includeTotals = true, meta } = params;
   const header = columns.map((c) => c.label);
   const body = rows.map((row) =>
     columns.map((col) => {
@@ -369,7 +376,24 @@ export function exportReportToExcel(params: {
     body.push(totalRow);
   }
 
-  const ws = XLSX.utils.aoa_to_sheet([header, ...body]);
+  const sheetRows: (string | number)[][] = [];
+  if (meta?.storeName || meta?.headerTitle) {
+    sheetRows.push([meta.storeName || '', meta.headerTitle || title].filter(Boolean));
+  }
+  if (meta?.subtitle) {
+    sheetRows.push([meta.subtitle]);
+  }
+  if (meta?.timestamp) {
+    sheetRows.push(['تاریخ و ساعت خروجی:', meta.timestamp]);
+  }
+  if (sheetRows.length > 0) sheetRows.push([]);
+  sheetRows.push(header, ...body);
+  if (meta?.footer) {
+    sheetRows.push([]);
+    sheetRows.push([meta.footer]);
+  }
+
+  const ws = XLSX.utils.aoa_to_sheet(sheetRows);
   ws['!cols'] = columns.map((c) => ({ wch: Math.max(14, c.label.length + 6) }));
   // Right-to-left sheet view for Persian Excel readability
   ws['!dir'] = 'rtl';

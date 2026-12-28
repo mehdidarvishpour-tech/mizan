@@ -381,6 +381,12 @@ export interface StoreSettings {
   // تنظیمات نمایش یادآوری‌ها و یادداشت‌ها در پیشخوان
   reminderDashboardSettings?: ReminderDashboardSettings;
 
+  // لوگو و لایوت‌های دلخواه چاپی در همه بخش‌ها
+  storeLogoUrl?: string;
+  showLogoInSystem?: boolean;
+  customLayouts?: CustomPrintLayout[];
+  activeLayoutIds?: Partial<Record<PrintLayoutModule, string>>;
+
   // تنظیمات قالب‌های چاپی فاکتور
   printSettings?: InvoicePrintSettings;
 
@@ -504,8 +510,71 @@ export interface InvoicePrintSettings {
   showSignatures: boolean;
   showShareLinkBox: boolean;
   showFooterNote: boolean;
+  showLogo?: boolean;
+  logoPosition?: 'right' | 'center' | 'left';
+  logoSize?: 'sm' | 'md' | 'lg';
+  accentColor?: PrintAccentColor;
+  showDateTime?: boolean;
+  headerTitleOverride?: string;
   headerSubtitle?: string;
+  signatureRightLabel?: string;
+  signatureLeftLabel?: string;
   customFooterText?: string;
+}
+
+export type PrintAccentColor = 'teal' | 'slate' | 'indigo' | 'emerald' | 'amber' | 'rose';
+
+export type PrintLayoutModule =
+  | 'invoice_sale'
+  | 'invoice_purchase'
+  | 'journal_voucher'
+  | 'report'
+  | 'treasury'
+  | 'check'
+  | 'label';
+
+export type PrintLayoutSectionId =
+  | 'logo_header'
+  | 'document_meta'
+  | 'party_info'
+  | 'items_table'
+  | 'totals_summary'
+  | 'settlement_info'
+  | 'notes'
+  | 'signatures'
+  | 'footer'
+  | 'share_link';
+
+export interface CustomPrintLayout {
+  id: string;
+  name: string;
+  module: PrintLayoutModule;
+  paperSize: 'roll_80mm' | 'a5' | 'a4' | 'a4_landscape' | 'custom';
+  accentColor: PrintAccentColor;
+  fontScale: 'sm' | 'md' | 'lg';
+  showLogo: boolean;
+  logoPosition: 'right' | 'center' | 'left';
+  logoSize: 'sm' | 'md' | 'lg';
+  headerTitle?: string;
+  headerSubtitle?: string;
+  footerText?: string;
+  showStoreAddress: boolean;
+  showStorePhone: boolean;
+  showTaxInfo: boolean;
+  showDateTime: boolean;
+  showSignatures: boolean;
+  signatureRightLabel?: string;
+  signatureCenterLabel?: string;
+  signatureLeftLabel?: string;
+  showBorders: boolean;
+  stripedRows: boolean;
+  compactPadding: boolean;
+  visibleColumns?: string[];
+  sectionOrder: PrintLayoutSectionId[];
+  enabledSections: PrintLayoutSectionId[];
+  createdAt: string;
+  updatedAt: string;
+  isDefault?: boolean;
 }
 
 export interface InvoiceSharingSettings {
