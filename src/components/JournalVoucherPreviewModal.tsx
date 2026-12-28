@@ -5,6 +5,7 @@ import {
   FileCheck2,
   FileSpreadsheet,
   Package,
+  Pencil,
   Printer,
   ReceiptText,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ interface JournalVoucherPreviewModalProps {
   onOpenInvoice?: (invoiceId: string) => void;
   onOpenTransaction?: (txId: string) => void;
   onOpenCheck?: (checkId: string) => void;
+  onEdit?: (voucher: JournalVoucher) => void;
 }
 
 export const JOURNAL_SOURCE_LABELS: Record<JournalVoucher['source'], string> = {
@@ -43,6 +45,7 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
   onOpenInvoice,
   onOpenTransaction,
   onOpenCheck,
+  onEdit,
 }) => {
   const { state, notify } = useStore();
   if (!voucher) return null;
@@ -257,6 +260,16 @@ export const JournalVoucherPreviewModal: React.FC<JournalVoucherPreviewModalProp
             <FileSpreadsheet className="w-4 h-4" />
             <span>خروجی اکسل</span>
           </button>
+          {onEdit && (
+            <button
+              type="button"
+              onClick={() => onEdit(voucher)}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium text-sky-800 bg-sky-50 border border-sky-200 hover:bg-sky-100 rounded-lg transition-colors"
+            >
+              <Pencil className="w-4 h-4" />
+              <span>ویرایش سند</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => window.print()}

@@ -255,6 +255,42 @@ export interface CreateManualVoucherInput {
   }[];
 }
 
+export interface QaBotPurgeInput {
+  runTag?: string;
+  contactIds?: string[];
+  productIds?: string[];
+  warehouseIds?: string[];
+  invoiceIds?: string[];
+  inventoryVoucherIds?: string[];
+  warehouseTransferIds?: string[];
+  stocktakingIds?: string[];
+  transactionIds?: string[];
+  checkIds?: string[];
+  journalVoucherIds?: string[];
+  reminderIds?: string[];
+  sweepAllQaMarkers?: boolean;
+}
+
+export interface QaBotPurgeResult {
+  totalRemoved: number;
+  counts: {
+    reminders: number;
+    journalVouchers: number;
+    checks: number;
+    transactions: number;
+    stocktakingSessions: number;
+    warehouseTransfers: number;
+    inventoryVouchers: number;
+    invoices: number;
+    stockMovements: number;
+    invoiceAuditLogs: number;
+    products: number;
+    contacts: number;
+    warehouses: number;
+  };
+  remainingTaggedCount: number;
+}
+
 interface StoreContextValue {
   state: StoreState;
   toasts: ToastMessage[];
@@ -577,6 +613,7 @@ interface StoreContextValue {
     appliedCategories: ResetCategoryId[];
     removedCount: number;
   };
+  purgeQaBotRecords: (input: QaBotPurgeInput) => QaBotPurgeResult;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -1732,6 +1769,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         financialAccounts: state.financialAccounts,
       });
 
+      const qaInvoiceSuffix =
+        input.notes?.trim() && /(?:عملیات تست|QA-\d{6})/i.test(input.notes)
+          ? ` — ${input.notes.trim()}`
+          : '';
       const voucher: JournalVoucher = {
         id: voucherId,
         voucherNumber,
@@ -1742,9 +1783,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         contactId: contact.id,
         contactName: contact.name,
         description:
-          input.type === 'sale'
+          (input.type === 'sale'
             ? `سند اتوماتیک فاکتور فروش ${invoiceNumber} — ${contact.name}`
-            : `سند اتوماتیک فاکتور خرید ${invoiceNumber} — ${contact.name}`,
+            : `سند اتوماتیک فاکتور خرید ${invoiceNumber} — ${contact.name}`) + qaInvoiceSuffix,
         lines: journalBuilt.lines,
         totalDebit: journalBuilt.totalDebit,
         totalCredit: journalBuilt.totalCredit,
@@ -1860,11 +1901,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         journalVoucherId: voucher.id,
         journalVoucherNumber: voucher.voucherNumber,
         description:
-          st.method === 'barter'
+          (st.method === 'barter'
             ? `تسویه تهاتری بابت فاکتور ${invoiceNumber}`
             : paidAmount === totalAmount && normalizedSettlements.length === 1
               ? `تسویه کامل فاکتور ${invoiceNumber}${st.financialAccountName ? ` (${st.financialAccountName})` : ''}`
-              : `پرداخت بخشی از فاکتور ${invoiceNumber}${st.financialAccountName ? ` (${st.financialAccountName})` : ''}`,
+              : `پرداخت بخشی از فاکتور ${invoiceNumber}${st.financialAccountName ? ` (${st.financialAccountName})` : ''}`) + qaInvoiceSuffix,
         createdAt: nowIso,
       }));
 
@@ -5159,7 +5200,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               linkedInvoiceNumber: target.linkedInvoiceNumber,
               contactId: target.contactId,
               contactName: target.contactName,
-              description: builtVoucher.description,
+              description:
+                target.description?.trim() && /(?:عملیات تست|QA-\d{6})/i.test(target.description)
+                  ? `${builtVoucher.description} — ${target.description.trim()}`
+                  : builtVoucher.description,
               lines: builtVoucher.lines,
               totalDebit: builtVoucher.totalDebit,
               totalCredit: builtVoucher.totalCredit,
@@ -5925,6 +5969,306 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     notify('داده‌های نمونه فروشگاه بازنشانی شد.', 'info');
   }, [notify]);
 
+  const purgeQaBotRecords = useCallback(
+    (input: QaBotPurgeInput): QaBotPurgeResult => {
+      const tagNeedle = input.runTag ? `QA-${input.runTag}` : '';
+      const sweepAll = Boolean(input.sweepAllQaMarkers);
+      const markerRegex = /(?:\[?عملیات تست ربات|\[?QA-(?:WH-|CHK-)?\d{6}\]?|\[عملیات تست)/i;
+
+      const hasMarker = (text?: string | null): boolean => {
+        if (!text) return false;
+        if (tagNeedle && text.includes(tagNeedle)) return true;
+        if (sweepAll && markerRegex.test(text)) return true;
+        return false;
+      };
+
+      const computePurge = (src: StoreState) => {
+        const contactIds = new Set(input.contactIds ?? []);
+        for (const c of src.contacts) {
+          if (hasMarker(c.name) || hasMarker(c.notes)) contactIds.add(c.id);
+        }
+
+        const productIds = new Set(input.productIds ?? []);
+        for (const p of src.products) {
+          if (hasMarker(p.name) || hasMarker(p.sku) || hasMarker(p.notes)) {
+            productIds.add(p.id);
+          }
+        }
+
+        const warehouseIds = new Set(input.warehouseIds ?? []);
+        for (const w of src.warehouses) {
+          if (!w.isDefault && (hasMarker(w.name) || hasMarker(w.code) || hasMarker(w.notes))) {
+            warehouseIds.add(w.id);
+          }
+        }
+
+        const invoiceIds = new Set(input.invoiceIds ?? []);
+        const invoiceNumbers = new Set<string>();
+        for (const inv of src.invoices) {
+          if (
+            invoiceIds.has(inv.id) ||
+            contactIds.has(inv.contactId) ||
+            hasMarker(inv.notes) ||
+            hasMarker(inv.contactName)
+          ) {
+            invoiceIds.add(inv.id);
+          }
+        }
+        for (const inv of src.invoices) {
+          if (invoiceIds.has(inv.id)) invoiceNumbers.add(inv.invoiceNumber);
+        }
+
+        const inventoryVoucherIds = new Set(input.inventoryVoucherIds ?? []);
+        for (const iv of src.inventoryVouchers ?? []) {
+          if (
+            inventoryVoucherIds.has(iv.id) ||
+            hasMarker(iv.reference) ||
+            hasMarker(iv.notes) ||
+            (iv.warehouseId && warehouseIds.has(iv.warehouseId))
+          ) {
+            inventoryVoucherIds.add(iv.id);
+          }
+        }
+
+        const warehouseTransferIds = new Set(input.warehouseTransferIds ?? []);
+        for (const tr of src.warehouseTransfers ?? []) {
+          if (
+            warehouseTransferIds.has(tr.id) ||
+            hasMarker(tr.notes) ||
+            warehouseIds.has(tr.fromWarehouseId) ||
+            warehouseIds.has(tr.toWarehouseId)
+          ) {
+            warehouseTransferIds.add(tr.id);
+          }
+        }
+
+        const stocktakingIds = new Set(input.stocktakingIds ?? []);
+        for (const st of src.stocktakingSessions ?? []) {
+          if (
+            stocktakingIds.has(st.id) ||
+            hasMarker(st.title) ||
+            hasMarker(st.notes) ||
+            warehouseIds.has(st.warehouseId)
+          ) {
+            stocktakingIds.add(st.id);
+          }
+        }
+
+        const checkIds = new Set(input.checkIds ?? []);
+        for (const chk of src.checks ?? []) {
+          if (
+            checkIds.has(chk.id) ||
+            (chk.contactId && contactIds.has(chk.contactId)) ||
+            (chk.linkedInvoiceId && invoiceIds.has(chk.linkedInvoiceId)) ||
+            hasMarker(chk.serialNumber) ||
+            hasMarker(chk.description) ||
+            hasMarker(chk.contactName)
+          ) {
+            checkIds.add(chk.id);
+          }
+        }
+
+        const transactionIds = new Set(input.transactionIds ?? []);
+        for (const tx of src.transactions) {
+          if (
+            transactionIds.has(tx.id) ||
+            contactIds.has(tx.contactId) ||
+            (tx.linkedInvoiceId && invoiceIds.has(tx.linkedInvoiceId)) ||
+            (tx.linkedCheckId && checkIds.has(tx.linkedCheckId)) ||
+            hasMarker(tx.description) ||
+            hasMarker(tx.contactName)
+          ) {
+            transactionIds.add(tx.id);
+          }
+        }
+
+        const stockMovementIds = new Set<string>();
+        const removedMovements: StockMovement[] = [];
+        for (const m of src.stockMovements) {
+          const hit =
+            productIds.has(m.productId) ||
+            (m.sourceDocumentId &&
+              (invoiceIds.has(m.sourceDocumentId) ||
+                inventoryVoucherIds.has(m.sourceDocumentId) ||
+                warehouseTransferIds.has(m.sourceDocumentId))) ||
+            hasMarker(m.note) ||
+            hasMarker(m.productName);
+          if (hit) {
+            stockMovementIds.add(m.id);
+            removedMovements.push(m);
+          }
+        }
+
+        const linkedVoucherIdsFromDocs = new Set<string>();
+        for (const inv of src.invoices) {
+          if (invoiceIds.has(inv.id) && inv.journalVoucherId) {
+            linkedVoucherIdsFromDocs.add(inv.journalVoucherId);
+          }
+        }
+        for (const iv of src.inventoryVouchers ?? []) {
+          if (inventoryVoucherIds.has(iv.id) && iv.journalVoucherId) {
+            linkedVoucherIdsFromDocs.add(iv.journalVoucherId);
+          }
+        }
+        for (const tr of src.warehouseTransfers ?? []) {
+          if (warehouseTransferIds.has(tr.id) && tr.journalVoucherId) {
+            linkedVoucherIdsFromDocs.add(tr.journalVoucherId);
+          }
+        }
+        for (const tx of src.transactions) {
+          if (transactionIds.has(tx.id) && tx.journalVoucherId) {
+            linkedVoucherIdsFromDocs.add(tx.journalVoucherId);
+          }
+        }
+        for (const chk of src.checks ?? []) {
+          if (checkIds.has(chk.id) && chk.journalVoucherId) {
+            linkedVoucherIdsFromDocs.add(chk.journalVoucherId);
+          }
+        }
+        for (const m of removedMovements) {
+          if (m.journalVoucherId) linkedVoucherIdsFromDocs.add(m.journalVoucherId);
+        }
+
+        const journalVoucherIds = new Set<string>([
+          ...(input.journalVoucherIds ?? []),
+          ...linkedVoucherIdsFromDocs,
+        ]);
+        for (const jv of src.journalVouchers) {
+          if (
+            journalVoucherIds.has(jv.id) ||
+            (jv.contactId && contactIds.has(jv.contactId)) ||
+            (jv.linkedInvoiceId && invoiceIds.has(jv.linkedInvoiceId)) ||
+            (jv.linkedTransactionId && transactionIds.has(jv.linkedTransactionId)) ||
+            (jv.linkedCheckId && checkIds.has(jv.linkedCheckId)) ||
+            (jv.linkedStockMovementId && stockMovementIds.has(jv.linkedStockMovementId)) ||
+            hasMarker(jv.description) ||
+            hasMarker(jv.contactName) ||
+            jv.lines.some((l) => hasMarker(l.description))
+          ) {
+            journalVoucherIds.add(jv.id);
+          }
+        }
+
+        const reminderIds = new Set(input.reminderIds ?? []);
+        for (const r of src.reminders ?? []) {
+          if (
+            reminderIds.has(r.id) ||
+            hasMarker(r.title) ||
+            hasMarker(r.content) ||
+            (r.followUps ?? []).some((f) => hasMarker(f.note))
+          ) {
+            reminderIds.add(r.id);
+          }
+        }
+
+        const auditLogIds = new Set<string>();
+        for (const log of src.invoiceAuditLogs ?? []) {
+          if (
+            invoiceIds.has(log.invoiceId) ||
+            invoiceNumbers.has(log.invoiceNumber) ||
+            hasMarker(log.summary)
+          ) {
+            auditLogIds.add(log.id);
+          }
+        }
+
+        // Reverse stock impact only for non-QA products touched by removed movements
+        const stockReverseByProduct = new Map<string, number>();
+        for (const m of removedMovements) {
+          if (productIds.has(m.productId)) continue;
+          stockReverseByProduct.set(
+            m.productId,
+            (stockReverseByProduct.get(m.productId) ?? 0) - m.quantityDelta
+          );
+        }
+
+        // Safe warehouse deletion (never remove default or warehouses still used by non-QA products)
+        const remainingProducts = src.products.filter((p) => !productIds.has(p.id));
+        const safeWarehouseIds = new Set<string>();
+        for (const w of src.warehouses) {
+          if (!warehouseIds.has(w.id) || w.isDefault) continue;
+          const used = remainingProducts.some(
+            (p) => p.warehouseNumber === w.code || p.warehouseNumber === w.name
+          );
+          if (!used) safeWarehouseIds.add(w.id);
+        }
+
+        const nextProducts = remainingProducts.map((p) => {
+          const rev = stockReverseByProduct.get(p.id);
+          return rev ? { ...p, stock: Math.max(0, p.stock + rev) } : p;
+        });
+
+        const nextState: StoreState = {
+          ...src,
+          reminders: (src.reminders ?? []).filter((r) => !reminderIds.has(r.id)),
+          journalVouchers: src.journalVouchers.filter((jv) => !journalVoucherIds.has(jv.id)),
+          checks: (src.checks ?? []).filter((c) => !checkIds.has(c.id)),
+          transactions: src.transactions.filter((tx) => !transactionIds.has(tx.id)),
+          stocktakingSessions: (src.stocktakingSessions ?? []).filter(
+            (st) => !stocktakingIds.has(st.id)
+          ),
+          warehouseTransfers: (src.warehouseTransfers ?? []).filter(
+            (tr) => !warehouseTransferIds.has(tr.id)
+          ),
+          inventoryVouchers: (src.inventoryVouchers ?? []).filter(
+            (iv) => !inventoryVoucherIds.has(iv.id)
+          ),
+          invoices: src.invoices.filter((inv) => !invoiceIds.has(inv.id)),
+          stockMovements: src.stockMovements.filter((m) => !stockMovementIds.has(m.id)),
+          invoiceAuditLogs: (src.invoiceAuditLogs ?? []).filter((l) => !auditLogIds.has(l.id)),
+          products: nextProducts,
+          contacts: src.contacts.filter((c) => !contactIds.has(c.id)),
+          warehouses: src.warehouses.filter((w) => !safeWarehouseIds.has(w.id)),
+        };
+
+        const counts = {
+          reminders: (src.reminders?.length ?? 0) - (nextState.reminders?.length ?? 0),
+          journalVouchers: src.journalVouchers.length - nextState.journalVouchers.length,
+          checks: (src.checks?.length ?? 0) - (nextState.checks?.length ?? 0),
+          transactions: src.transactions.length - nextState.transactions.length,
+          stocktakingSessions:
+            (src.stocktakingSessions?.length ?? 0) - (nextState.stocktakingSessions?.length ?? 0),
+          warehouseTransfers:
+            (src.warehouseTransfers?.length ?? 0) - (nextState.warehouseTransfers?.length ?? 0),
+          inventoryVouchers:
+            (src.inventoryVouchers?.length ?? 0) - (nextState.inventoryVouchers?.length ?? 0),
+          invoices: src.invoices.length - nextState.invoices.length,
+          stockMovements: src.stockMovements.length - nextState.stockMovements.length,
+          invoiceAuditLogs:
+            (src.invoiceAuditLogs?.length ?? 0) - (nextState.invoiceAuditLogs?.length ?? 0),
+          products: src.products.length - nextState.products.length,
+          contacts: src.contacts.length - nextState.contacts.length,
+          warehouses: src.warehouses.length - nextState.warehouses.length,
+        };
+
+        const totalRemoved = Object.values(counts).reduce((a, b) => a + b, 0);
+
+        const remainingTaggedCount =
+          nextState.contacts.filter((c) => hasMarker(c.name) || hasMarker(c.notes)).length +
+          nextState.products.filter((p) => hasMarker(p.name) || hasMarker(p.notes)).length +
+          nextState.invoices.filter((i) => hasMarker(i.notes) || hasMarker(i.contactName)).length +
+          nextState.transactions.filter((t) => hasMarker(t.description)).length +
+          (nextState.checks ?? []).filter((c) => hasMarker(c.description) || hasMarker(c.serialNumber)).length +
+          nextState.journalVouchers.filter((j) => hasMarker(j.description)).length +
+          (nextState.inventoryVouchers ?? []).filter((v) => hasMarker(v.notes) || hasMarker(v.reference)).length +
+          (nextState.warehouseTransfers ?? []).filter((t) => hasMarker(t.notes)).length +
+          (nextState.stocktakingSessions ?? []).filter((s) => hasMarker(s.title) || hasMarker(s.notes)).length +
+          (nextState.reminders ?? []).filter((r) => hasMarker(r.title) || hasMarker(r.content)).length;
+
+        return { nextState, counts, totalRemoved, remainingTaggedCount };
+      };
+
+      const preview = computePurge(stateRef.current);
+      setState((prev) => computePurge(prev).nextState);
+      return {
+        totalRemoved: preview.totalRemoved,
+        counts: preview.counts,
+        remainingTaggedCount: preview.remainingTaggedCount,
+      };
+    },
+    []
+  );
+
   const resetSelectedData = useCallback(
     (categoryIds: ResetCategoryId[]) => {
       const normalized = normalizeResetCategorySelection(categoryIds);
@@ -6269,6 +6613,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         importBackup,
         resetSampleData,
         resetSelectedData,
+        purgeQaBotRecords,
         cloudSync: (() => {
           void syncMetaTick;
           const meta = getSyncMetaSnapshot();

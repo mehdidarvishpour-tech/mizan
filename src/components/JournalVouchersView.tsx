@@ -14,6 +14,7 @@ import {
   FileCheck2,
   GitMerge,
   ListOrdered,
+  Lock,
   Pencil,
   Plus,
   ReceiptText,
@@ -84,6 +85,17 @@ interface ManualLineDraft {
   credit: string;
 }
 
+const normalizeAmountInput = (raw: string): string =>
+  String(raw ?? '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 1632))
+    .replace(/[^\d]/g, '');
+
+const parseAmount = (raw: string): number => {
+  const cleaned = normalizeAmountInput(raw);
+  return cleaned ? Number(cleaned) || 0 : 0;
+};
+
 const parseVoucherNumeric = (voucherNumber: string): number => {
   const en = String(voucherNumber ?? '').replace(/[۰-۹]/g, (d) =>
     String(d.charCodeAt(0) - 1776)
@@ -94,9 +106,11 @@ const parseVoucherNumeric = (voucherNumber: string): number => {
 
 export const JournalVouchersView: React.FC<{
   offlineCoordinator?: OfflineSyncCoordinator;
-}> = ({ offlineCoordinator }) => {
+  isAdmin?: boolean;
+}> = ({ offlineCoordinator, isAdmin = true }) => {
   const {
     state,
+    notify,
     addManualJournalVoucher,
     updateJournalVoucher,
     hideJournalVouchers,
@@ -280,8 +294,8 @@ export const JournalVouchersView: React.FC<{
   }, [state.invoices, state.transactions, state.journalVouchers, activeVouchers, filteredActive]);
 
   const editorTotals = useMemo(() => {
-    const debit = editorLines.reduce((s, l) => s + Math.max(0, Number(l.debit) || 0), 0);
-    const credit = editorLines.reduce((s, l) => s + Math.max(0, Number(l.credit) || 0), 0);
+    const debit = editorLines.reduce((s, l) => s + Math.max(0, parseAmount(l.debit)), 0);
+    const credit = editorLines.reduce((s, l) => s + Math.max(0, parseAmount(l.credit)), 0);
     return { debit, credit, diff: debit - credit, balanced: debit > 0 && debit === credit };
   }, [editorLines]);
 
@@ -392,8 +406,17 @@ export const JournalVouchersView: React.FC<{
     );
   };
 
+  const ensureAdmin = (): boolean => {
+    if (!isAdmin) {
+      notify('درج سند دستی و ویرایش اسناد حسابداری فقط توسط مدیریت سیستم مجاز است.', 'error');
+      return false;
+    }
+    return true;
+  };
+
   // Editor modal handlers (Create & Edit)
   const handleOpenManual = () => {
+    if (!ensureAdmin()) return;
     setEditingVoucher(null);
     setEditorDate(todayISODate());
     setEditorContactId('');
@@ -407,6 +430,7 @@ export const JournalVouchersView: React.FC<{
   };
 
   const handleOpenEdit = (v: JournalVoucher) => {
+    if (!ensureAdmin()) return;
     setEditingVoucher(v);
     setEditorDate(v.date);
     setEditorContactId(v.contactId ?? '');
@@ -437,10 +461,10 @@ export const JournalVouchersView: React.FC<{
   const handleAutoBalanceLine = (uid: string) => {
     const otherDebit = editorLines
       .filter((l) => l.uid !== uid)
-      .reduce((s, l) => s + Math.max(0, Number(l.debit) || 0), 0);
+      .reduce((s, l) => s + Math.max(0, parseAmount(l.debit)), 0);
     const otherCredit = editorLines
       .filter((l) => l.uid !== uid)
-      .reduce((s, l) => s + Math.max(0, Number(l.credit) || 0), 0);
+      .reduce((s, l) => s + Math.max(0, parseAmount(l.credit)), 0);
     const diff = otherDebit - otherCredit;
     if (diff === 0) return;
     setEditorLines((prev) =>
@@ -458,18 +482,29 @@ export const JournalVouchersView: React.FC<{
 
   const handleSubmitEditor = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensureAdmin()) return;
     setEditorError('');
+    const normalizedLines = editorLines.map((l) => ({
+      accountCode: l.accountCode.trim(),
+      accountName: l.accountName.trim(),
+      description: l.description.trim(),
+      debit: parseAmount(l.debit),
+      credit: parseAmount(l.credit),
+    }));
+    const nonZeroLines = normalizedLines.filter((l) => l.debit > 0 || l.credit > 0);
+    if (nonZeroLines.some((l) => !l.accountCode || !l.accountName)) {
+      setEditorError('برای تمام سطرهای دارای مبلغ باید یک حساب معتبر از کدینگ انتخاب کنید.');
+      return;
+    }
+    if (nonZeroLines.length < 2) {
+      setEditorError('سند باید حداقل شامل دو سطر (بدهکار و بستانکار) با حساب معتبر باشد.');
+      return;
+    }
     const payload = {
       date: editorDate,
       description: editorDesc,
       contactId: editorContactId || undefined,
-      lines: editorLines.map((l) => ({
-        accountCode: l.accountCode,
-        accountName: l.accountName,
-        description: l.description,
-        debit: Number(l.debit) || 0,
-        credit: Number(l.credit) || 0,
-      })),
+      lines: nonZeroLines,
     };
     if (editingVoucher) {
       const res = updateJournalVoucher(editingVoucher.id, payload);
@@ -496,6 +531,7 @@ export const JournalVouchersView: React.FC<{
 
   // Coding transfer modal handlers
   const handleOpenTransfer = (onlySelected = false) => {
+    if (!ensureAdmin()) return;
     setTransferFromCode(usedAccounts[0]?.code ?? '');
     setTransferToCode('');
     setTransferDateFrom('');
@@ -507,6 +543,7 @@ export const JournalVouchersView: React.FC<{
 
   const handleSubmitTransfer = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensureAdmin()) return;
     setTransferError('');
     const res = transferAccountCoding({
       fromCode: transferFromCode,
@@ -524,6 +561,7 @@ export const JournalVouchersView: React.FC<{
 
   // Merge modal handlers
   const handleOpenMerge = () => {
+    if (!ensureAdmin()) return;
     if (validSelectedActiveIds.length < 2) return;
     const nums = mergeSelectedVouchers.map((v) => v.voucherNumber).join('، ');
     setMergeDate(todayISODate());
@@ -536,6 +574,7 @@ export const JournalVouchersView: React.FC<{
 
   const handleSubmitMerge = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensureAdmin()) return;
     setMergeError('');
     const res = mergeJournalVouchers({
       voucherIds: validSelectedActiveIds,
@@ -555,6 +594,7 @@ export const JournalVouchersView: React.FC<{
   // Renumber modal handler
   const handleSubmitRenumber = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!ensureAdmin()) return;
     const startNum = Number(renumberStart) || 1001;
     renumberJournalVouchers({
       sortBy: renumberSortBy,
@@ -568,6 +608,7 @@ export const JournalVouchersView: React.FC<{
 
   // Hide confirmation handler
   const handleConfirmHide = () => {
+    if (!ensureAdmin()) return;
     if (hideTargetIds.length === 0) return;
     hideJournalVouchers(hideTargetIds, hideReason);
     setSelectedActiveIds((prev) => prev.filter((id) => !hideTargetIds.includes(id)));
@@ -577,6 +618,7 @@ export const JournalVouchersView: React.FC<{
 
   // Permanent delete confirmation handler
   const handleConfirmPermDelete = () => {
+    if (!ensureAdmin()) return;
     if (permDeleteIds.length === 0) return;
     permanentlyDeleteJournalVouchers(permDeleteIds);
     setSelectedHiddenIds((prev) => prev.filter((id) => !permDeleteIds.includes(id)));
@@ -637,15 +679,17 @@ export const JournalVouchersView: React.FC<{
                 </span>
               </span>
             )}
-            <button
-              type="button"
-              onClick={syncMissingJournalVouchers}
-              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md whitespace-nowrap"
-              title="بررسی و صدور اسناد حسابداری برای کلیه عملیات جامانده"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span>همگام‌سازی</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={syncMissingJournalVouchers}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-md whitespace-nowrap"
+                title="بررسی و صدور اسناد حسابداری برای کلیه عملیات جامانده"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>همگام‌سازی</span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -695,27 +739,37 @@ export const JournalVouchersView: React.FC<{
 
           {viewTab === 'active' && (
             <div className="flex flex-wrap items-center gap-2 pb-2">
-              <button
-                type="button"
-                onClick={() => handleOpenTransfer(false)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <Replace className="w-3.5 h-3.5 text-teal-700" />
-                <span>انتقال بین کدینگ</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setRenumberSortBy(sortBy);
-                  setRenumberDir('asc');
-                  setRenumberStart('1001');
-                  setRenumberOpen(true);
-                }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <ListOrdered className="w-3.5 h-3.5 text-sky-700" />
-                <span>شماره‌گذاری مجدد</span>
-              </button>
+              {isAdmin ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenTransfer(false)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <Replace className="w-3.5 h-3.5 text-teal-700" />
+                    <span>انتقال بین کدینگ</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!ensureAdmin()) return;
+                      setRenumberSortBy(sortBy);
+                      setRenumberDir('asc');
+                      setRenumberStart('1001');
+                      setRenumberOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <ListOrdered className="w-3.5 h-3.5 text-sky-700" />
+                    <span>شماره‌گذاری مجدد</span>
+                  </button>
+                </>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded-lg whitespace-nowrap">
+                  <Lock className="w-3.5 h-3.5 shrink-0" />
+                  <span>حالت مشاهده — درج و ویرایش در اختیار مدیریت است</span>
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => exportJournalVouchersToExcel(filteredActive)}
@@ -724,14 +778,16 @@ export const JournalVouchersView: React.FC<{
                 <Download className="w-3.5 h-3.5" />
                 <span>خروجی اکسل</span>
               </button>
-              <button
-                type="button"
-                onClick={handleOpenManual}
-                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap"
-              >
-                <Plus className="w-4 h-4" />
-                <span>ثبت سند دستی</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleOpenManual}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>ثبت سند دستی</span>
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -865,7 +921,7 @@ export const JournalVouchersView: React.FC<{
           </div>
 
           {/* Contextual Bulk Action Bar (Active Tab) */}
-          {viewTab === 'active' && validSelectedActiveIds.length > 0 && (
+          {isAdmin && viewTab === 'active' && validSelectedActiveIds.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-teal-50 border border-teal-200 rounded-lg text-xs">
               <div className="font-bold text-teal-900 tabular-nums">
                 {toPersianDigits(validSelectedActiveIds.length)} سند انتخاب شده است
@@ -891,6 +947,7 @@ export const JournalVouchersView: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
+                    if (!ensureAdmin()) return;
                     setHideTargetIds(validSelectedActiveIds);
                     setHideReason('');
                   }}
@@ -911,7 +968,7 @@ export const JournalVouchersView: React.FC<{
           )}
 
           {/* Contextual Bulk Action Bar (Hidden Tab) */}
-          {viewTab === 'hidden' && validSelectedHiddenIds.length > 0 && (
+          {isAdmin && viewTab === 'hidden' && validSelectedHiddenIds.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs">
               <div className="font-bold text-amber-900 tabular-nums">
                 {toPersianDigits(validSelectedHiddenIds.length)} سند مخفی انتخاب شده است
@@ -920,6 +977,7 @@ export const JournalVouchersView: React.FC<{
                 <button
                   type="button"
                   onClick={() => {
+                    if (!ensureAdmin()) return;
                     restoreJournalVouchers(validSelectedHiddenIds);
                     setSelectedHiddenIds([]);
                   }}
@@ -930,7 +988,10 @@ export const JournalVouchersView: React.FC<{
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPermDeleteIds(validSelectedHiddenIds)}
+                  onClick={() => {
+                    if (!ensureAdmin()) return;
+                    setPermDeleteIds(validSelectedHiddenIds);
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-red-600 hover:bg-red-700 rounded-md"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
@@ -1093,33 +1154,41 @@ export const JournalVouchersView: React.FC<{
                             >
                               <Eye className="w-4 h-4" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEdit(v)}
-                              className="p-1.5 text-slate-500 hover:text-sky-700 hover:bg-sky-50 rounded-md transition-colors"
-                              title="ویرایش سند و تغییر کدینگ"
-                            >
-                              <Pencil className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => duplicateJournalVoucher(v.id)}
-                              className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md transition-colors"
-                              title="کپی سند"
-                            >
-                              <Copy className="w-4 h-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setHideTargetIds([v.id]);
-                                setHideReason('');
-                              }}
-                              className="p-1.5 text-slate-400 hover:text-amber-700 hover:bg-amber-50 rounded-md transition-colors"
-                              title="حذف موقت و مخفی‌سازی از گزارش‌ها"
-                            >
-                              <EyeOff className="w-4 h-4" />
-                            </button>
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenEdit(v)}
+                                  className="p-1.5 text-slate-500 hover:text-sky-700 hover:bg-sky-50 rounded-md transition-colors"
+                                  title="ویرایش سند و تغییر کدینگ"
+                                >
+                                  <Pencil className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!ensureAdmin()) return;
+                                    duplicateJournalVoucher(v.id);
+                                  }}
+                                  className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md transition-colors"
+                                  title="کپی سند"
+                                >
+                                  <Copy className="w-4 h-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!ensureAdmin()) return;
+                                    setHideTargetIds([v.id]);
+                                    setHideReason('');
+                                  }}
+                                  className="p-1.5 text-slate-400 hover:text-amber-700 hover:bg-amber-50 rounded-md transition-colors"
+                                  title="حذف موقت و مخفی‌سازی از گزارش‌ها"
+                                >
+                                  <EyeOff className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1214,23 +1283,33 @@ export const JournalVouchersView: React.FC<{
                             >
                               <Eye className="w-4 h-4" />
                             </button>
-                            <button
-                              type="button"
-                              onClick={() => restoreJournalVouchers([v.id])}
-                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md"
-                              title="فعال‌سازی مجدد و بازگشت به گزارش‌ها"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              <span>فعال‌سازی</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setPermDeleteIds([v.id])}
-                              className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md"
-                              title="حذف کامل و دائم"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
+                            {isAdmin && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!ensureAdmin()) return;
+                                    restoreJournalVouchers([v.id]);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-md"
+                                  title="فعال‌سازی مجدد و بازگشت به گزارش‌ها"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  <span>فعال‌سازی</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (!ensureAdmin()) return;
+                                    setPermDeleteIds([v.id]);
+                                  }}
+                                  className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md"
+                                  title="حذف کامل و دائم"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -1250,6 +1329,14 @@ export const JournalVouchersView: React.FC<{
         onOpenInvoice={openInvoiceById}
         onOpenTransaction={openTxById}
         onOpenCheck={openCheckById}
+        onEdit={
+          isAdmin
+            ? (v) => {
+                setPreviewVoucher(null);
+                handleOpenEdit(v);
+              }
+            : undefined
+        }
       />
 
       {/* Trace Preview: Linked Invoice */}
@@ -1382,7 +1469,7 @@ export const JournalVouchersView: React.FC<{
         }}
         title={
           editingVoucher
-            ? `ویرایش و تغییر کدینگ سند ${editingVoucher.voucherNumber}`
+            ? `ویرایش ${editingVoucher.source === 'manual' ? 'سند دستی' : 'سند خودکار'} ${editingVoucher.voucherNumber}`
             : 'ثبت سند حسابداری دستی (دوطرفه)'
         }
         subtitle="برای ذخیره، جمع ستون بدهکار و بستانکار باید دقیقاً برابر و بزرگتر از صفر باشد."
@@ -1482,32 +1569,38 @@ export const JournalVouchersView: React.FC<{
                       </td>
                       <td className="py-2 px-2">
                         <input
-                          type="number"
-                          min={0}
+                          type="text"
+                          inputMode="numeric"
+                          dir="ltr"
                           value={line.debit}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const next = normalizeAmountInput(e.target.value);
                             setEditorLines((prev) =>
                               prev.map((l) =>
-                                l.uid === line.uid ? { ...l, debit: e.target.value, credit: '' } : l
+                                l.uid === line.uid ? { ...l, debit: next, credit: '' } : l
                               )
-                            )
-                          }
-                          className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded tabular-nums"
+                            );
+                          }}
+                          placeholder="0"
+                          className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded tabular-nums text-left"
                         />
                       </td>
                       <td className="py-2 px-2">
                         <input
-                          type="number"
-                          min={0}
+                          type="text"
+                          inputMode="numeric"
+                          dir="ltr"
                           value={line.credit}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const next = normalizeAmountInput(e.target.value);
                             setEditorLines((prev) =>
                               prev.map((l) =>
-                                l.uid === line.uid ? { ...l, credit: e.target.value, debit: '' } : l
+                                l.uid === line.uid ? { ...l, credit: next, debit: '' } : l
                               )
-                            )
-                          }
-                          className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded tabular-nums"
+                            );
+                          }}
+                          placeholder="0"
+                          className="w-full px-2 py-1.5 text-xs border border-slate-200 rounded tabular-nums text-left"
                         />
                       </td>
                       <td className="py-2 px-2 text-center whitespace-nowrap">

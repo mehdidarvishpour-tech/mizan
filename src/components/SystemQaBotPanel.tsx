@@ -197,6 +197,16 @@ function normalizeError(err: unknown): { cause: string; technical: string } {
   return { cause: text, technical: text };
 }
 
+const QA_MARKER_RE = /(?:\[?عملیات تست ربات|\[?QA-(?:WH-|CHK-)?\d{6}\]?|\[عملیات تست)/i;
+
+function qaDesc(runTag: string, label: string): string {
+  return `عملیات تست ربات - ${label} [QA-${runTag}]`;
+}
+
+function hasQaMarker(text?: string | null): boolean {
+  return Boolean(text && QA_MARKER_RE.test(text));
+}
+
 export const SystemQaBotPanel: React.FC = () => {
   const store = useStore();
   const storeRef = useRef(store);
@@ -249,6 +259,23 @@ export const SystemQaBotPanel: React.FC = () => {
   }, [steps]);
 
   const artifactTotal = countArtifacts(artifacts);
+
+  const leftoverQaCount = useMemo(() => {
+    const st = store.state;
+    return (
+      st.contacts.filter((c) => hasQaMarker(c.name) || hasQaMarker(c.notes)).length +
+      st.products.filter((p) => hasQaMarker(p.name) || hasQaMarker(p.sku) || hasQaMarker(p.notes)).length +
+      st.warehouses.filter((w) => !w.isDefault && (hasQaMarker(w.name) || hasQaMarker(w.code) || hasQaMarker(w.notes))).length +
+      st.invoices.filter((i) => hasQaMarker(i.notes) || hasQaMarker(i.contactName)).length +
+      st.transactions.filter((t) => hasQaMarker(t.description) || hasQaMarker(t.contactName)).length +
+      (st.checks ?? []).filter((c) => hasQaMarker(c.description) || hasQaMarker(c.serialNumber)).length +
+      st.journalVouchers.filter((j) => hasQaMarker(j.description) || hasQaMarker(j.contactName) || j.lines.some((l) => hasQaMarker(l.description))).length +
+      (st.inventoryVouchers ?? []).filter((v) => hasQaMarker(v.notes) || hasQaMarker(v.reference)).length +
+      (st.warehouseTransfers ?? []).filter((t) => hasQaMarker(t.notes)).length +
+      (st.stocktakingSessions ?? []).filter((s) => hasQaMarker(s.title) || hasQaMarker(s.notes)).length +
+      (st.reminders ?? []).filter((r) => hasQaMarker(r.title) || hasQaMarker(r.content)).length
+    );
+  }, [store.state]);
 
   const upsertStep = (next: QaStepResult) => {
     setSteps((prev) => {
@@ -347,12 +374,12 @@ export const SystemQaBotPanel: React.FC = () => {
     if (needsMaster) {
       const okBuyer = await runStep('master', 'master_buyer', 'تعریف مشتری تستی', async () => {
         const created = storeRef.current.addContact({
-          name: `مشتری تست [QA-${runTag}]`,
+          name: `مشتری [عملیات تست QA-${runTag}]`,
           role: 'buyer',
           phone: '09120000001',
-          address: 'آدرس آزمایشی ربات تست',
+          address: qaDesc(runTag, 'آدرس آزمایشی'),
           openingBalance: 0,
-          notes: `QA-${runTag}`,
+          notes: qaDesc(runTag, 'تعریف مشتری تستی'),
         });
         buyerId = created.id;
         tracked.contactIds.push(created.id);
@@ -364,11 +391,11 @@ export const SystemQaBotPanel: React.FC = () => {
 
       const okSupplier = await runStep('master', 'master_supplier', 'تعریف تأمین‌کننده تستی', async () => {
         const created = storeRef.current.addContact({
-          name: `تأمین‌کننده تست [QA-${runTag}]`,
+          name: `تأمین‌کننده [عملیات تست QA-${runTag}]`,
           role: 'seller',
           phone: '09120000002',
           openingBalance: 0,
-          notes: `QA-${runTag}`,
+          notes: qaDesc(runTag, 'تعریف تأمین‌کننده تستی'),
         });
         supplierId = created.id;
         tracked.contactIds.push(created.id);
@@ -383,8 +410,8 @@ export const SystemQaBotPanel: React.FC = () => {
           sku: `QA-${runTag}`,
           barcode: productBarcode,
           alternateBarcodes: [],
-          name: `کالای تست [QA-${runTag}]`,
-          category: 'تست خودکار',
+          name: `کالا [عملیات تست QA-${runTag}]`,
+          category: 'عملیات تست',
           unit: 'عدد',
           purchasePrice: 100000,
           salePrice: 150000,
@@ -393,7 +420,7 @@ export const SystemQaBotPanel: React.FC = () => {
           isActive: true,
           isTaxable: true,
           taxRate: 10,
-          notes: `QA-${runTag}`,
+          notes: qaDesc(runTag, 'تعریف کالا تستی'),
         });
         if (!created || created.salePrice !== 150000) {
           throw {
@@ -440,10 +467,10 @@ export const SystemQaBotPanel: React.FC = () => {
           const whCode = `QA-WH-${runTag}`;
           const res = storeRef.current.addWarehouse({
             code: whCode,
-            name: `انبار تست [QA-${runTag}]`,
+            name: `انبار [عملیات تست QA-${runTag}]`,
             type: 'shop',
             isActive: true,
-            notes: `QA-${runTag}`,
+            notes: qaDesc(runTag, 'تعریف انبار موقت'),
           });
           if (!res.ok) {
             throw { cause: res.error || 'خطا در ایجاد انبار تستی', technicalDetail: JSON.stringify(res) };
@@ -477,7 +504,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: total,
           paymentMethod: 'bank_transfer',
-          notes: `فاکتور خرید نقدی تستی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور خرید نقدی'),
         });
         if (!res.ok || !res.invoice) {
           throw {
@@ -513,7 +540,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: 0,
           paymentMethod: 'bank_transfer',
-          notes: `فاکتور خرید نسیه تستی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور خرید نسیه'),
         });
         if (!res.ok || !res.invoice) {
           throw {
@@ -540,7 +567,7 @@ export const SystemQaBotPanel: React.FC = () => {
     ) {
       const p = storeRef.current.state.products.find((x) => x.id === productId);
       if (p && p.stock < 15) {
-        storeRef.current.adjustStock(productId, 20, `تأمین موجودی تست [QA-${runTag}]`, date);
+        storeRef.current.adjustStock(productId, 20, qaDesc(runTag, 'تأمین موجودی اولیه'), date);
         stockAdjustDelta += 20;
         await waitForStateFlush();
       }
@@ -562,7 +589,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: qty * unitPrice,
           paymentMethod: 'pos',
-          notes: `فروش ساده نقدی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور فروش ساده نقدی'),
         });
         if (!res.ok || !res.invoice) {
           throw { cause: res.error || 'خطا در فروش ساده نقدی', technicalDetail: JSON.stringify(res) };
@@ -590,7 +617,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: 0,
           paymentMethod: 'cash',
-          notes: `فروش ساده نسیه [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور فروش ساده نسیه'),
         });
         if (!res.ok || !res.invoice) {
           throw { cause: res.error || 'خطا در فروش ساده نسیه', technicalDetail: JSON.stringify(res) };
@@ -619,7 +646,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: 100000,
           paymentMethod: 'cash',
-          notes: `فروش ترکیبی/جزئی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور فروش ترکیبی/جزئی'),
         });
         if (!res.ok || !res.invoice) {
           throw { cause: res.error || 'خطا در فروش ترکیبی/جزئی', technicalDetail: JSON.stringify(res) };
@@ -648,7 +675,7 @@ export const SystemQaBotPanel: React.FC = () => {
           cashReceived: 200000,
           changeAmount: 35000,
           paymentMethod: 'cash',
-          notes: `فروش هایپرمارکتی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور فروش هایپرمارکتی'),
         });
         if (!res.ok || !res.invoice) {
           throw { cause: res.error || 'خطا در فروش هایپرمارکتی', technicalDetail: JSON.stringify(res) };
@@ -680,7 +707,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: 170000,
           paymentMethod: 'pos',
-          notes: `فروش رستورانی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'فاکتور فروش رستورانی'),
         });
         if (!res.ok || !res.invoice) {
           throw { cause: res.error || 'خطا در فروش رستورانی', technicalDetail: JSON.stringify(res) };
@@ -707,7 +734,7 @@ export const SystemQaBotPanel: React.FC = () => {
           taxPercent: 0,
           paidAmount: 300000,
           paymentMethod: 'pos',
-          notes: `فاکتور فروش ویرایش‌شده [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'ویرایش فاکتور فروش ساده'),
         });
         if (!res.ok) {
           throw { cause: res.error || 'ویرایش فاکتور ناموفق بود.', technicalDetail: JSON.stringify(res) };
@@ -739,7 +766,7 @@ export const SystemQaBotPanel: React.FC = () => {
         const ok = storeRef.current.adjustStock(
           productId,
           2,
-          `تعدیل تست [QA-${runTag}]`,
+          qaDesc(runTag, 'تعدیل موجودی انبار'),
           date
         );
         if (!ok) throw new Error('ثبت تعدیل موجودی ناموفق بود.');
@@ -759,7 +786,7 @@ export const SystemQaBotPanel: React.FC = () => {
           warehouseId: primaryWarehouseId,
           items: [{ productId, quantity: 1, unitCost: 100000 }],
           reference: `QA-${runTag}`,
-          notes: `رسید تستی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'رسید انبار'),
           createJournalEntry: true,
         });
         if (!res.ok || !res.voucher) {
@@ -785,7 +812,7 @@ export const SystemQaBotPanel: React.FC = () => {
           items: [{ productId, quantity: 1 }],
           affectsSellableStock: false,
           createJournalEntry: false,
-          notes: `انتقال تستی [QA-${runTag}]`,
+          notes: qaDesc(runTag, 'انتقال بین انبارها'),
         });
         if (!res.ok || !res.transfer) {
           throw { cause: res.error || 'خطا در ثبت انتقال بین انبار', technicalDetail: JSON.stringify(res) };
@@ -800,12 +827,12 @@ export const SystemQaBotPanel: React.FC = () => {
       const okStocktake = await runStep('inventory', 'inv_stocktake', 'ایجاد جلسه انبارگردانی', async () => {
         if (!productId || !primaryWarehouseId) throw new Error('کالا یا انبار موجود نیست.');
         const res = storeRef.current.createStocktakingSession({
-          title: `انبارگردانی تستی [QA-${runTag}]`,
+          title: qaDesc(runTag, 'جلسه انبارگردانی'),
           date,
           warehouseId: primaryWarehouseId,
           counterName: 'ربات تست',
           productIds: [productId],
-          notes: `QA-${runTag}`,
+          notes: qaDesc(runTag, 'انبارگردانی آزمایشی'),
         });
         if (!res.ok || !res.session) {
           throw { cause: res.error || 'خطا در ایجاد انبارگردانی', technicalDetail: JSON.stringify(res) };
@@ -829,7 +856,7 @@ export const SystemQaBotPanel: React.FC = () => {
           amount: Math.min(50000, creditSaleAmount || 50000),
           method: 'cash',
           linkedInvoiceId: creditSaleInvoiceId ?? undefined,
-          description: `دریافت تستی [QA-${runTag}]`,
+          description: qaDesc(runTag, 'دریافت وجه خزانه‌داری'),
         });
         if (!tx) throw new Error('ثبت دریافت وجه ناموفق بود.');
         tracked.transactionIds.push(tx.id);
@@ -848,7 +875,7 @@ export const SystemQaBotPanel: React.FC = () => {
           amount: Math.min(50000, creditPurchaseAmount || 50000),
           method: 'bank_transfer',
           linkedInvoiceId: creditPurchaseInvoiceId ?? undefined,
-          description: `پرداخت تستی [QA-${runTag}]`,
+          description: qaDesc(runTag, 'پرداخت وجه خزانه‌داری'),
         });
         if (!tx) throw new Error('ثبت پرداخت وجه ناموفق بود.');
         tracked.transactionIds.push(tx.id);
@@ -871,8 +898,8 @@ export const SystemQaBotPanel: React.FC = () => {
           issueDate: date,
           dueDate: date,
           contactId: buyerId,
-          contactName: `مشتری تست [QA-${runTag}]`,
-          description: `چک تستی [QA-${runTag}]`,
+          contactName: `مشتری [عملیات تست QA-${runTag}]`,
+          description: qaDesc(runTag, 'چک دریافتی'),
         });
         if (!res.ok) {
           throw { cause: res.error || 'خطا در ثبت چک دریافتی', technicalDetail: JSON.stringify(res) };
@@ -891,20 +918,20 @@ export const SystemQaBotPanel: React.FC = () => {
       const okManualJv = await runStep('treasury_accounting', 'acc_manual_jv', 'ثبت سند حسابداری دستی تراز', async () => {
         const res = storeRef.current.addManualJournalVoucher({
           date,
-          description: `سند دستی تستی [QA-${runTag}]`,
+          description: qaDesc(runTag, 'سند حسابداری دستی'),
           contactId: buyerId ?? undefined,
           lines: [
             {
               accountCode: '1101',
               accountName: 'صندوق',
-              description: `بدهکار تستی [QA-${runTag}]`,
+              description: qaDesc(runTag, 'سطر بدهکار سند دستی'),
               debit: 50000,
               credit: 0,
             },
             {
               accountCode: '1103',
               accountName: 'حساب‌های دریافتنی',
-              description: `بستانکار تستی [QA-${runTag}]`,
+              description: qaDesc(runTag, 'سطر بستانکار سند دستی'),
               debit: 0,
               credit: 50000,
             },
@@ -950,8 +977,8 @@ export const SystemQaBotPanel: React.FC = () => {
       const okRem = await runStep('reminders', 'rem_crud', 'ثبت، ویرایش و پیگیری یادآوری و یادداشت', async () => {
         const created = storeRef.current.addReminder({
           kind: 'reminder',
-          title: `یادآوری تست [QA-${runTag}]`,
-          content: 'بررسی عملکرد یادآوری و پیگیری در پیشخوان',
+          title: qaDesc(runTag, 'یادآوری'),
+          content: qaDesc(runTag, 'بررسی عملکرد یادآوری و پیگیری در پیشخوان'),
           date,
           time: '12:00',
           priority: 'high',
@@ -962,7 +989,7 @@ export const SystemQaBotPanel: React.FC = () => {
         persistTracked();
         await waitForStateFlush();
         storeRef.current.updateReminder(created.id, { status: 'in_progress' });
-        storeRef.current.addReminderFollowUp(created.id, 'پیگیری آزمایشی انجام شد.', 'done', 'ربات تست');
+        storeRef.current.addReminderFollowUp(created.id, qaDesc(runTag, 'پیگیری آزمایشی'), 'done', 'ربات تست');
         await waitForStateFlush();
         const found = (storeRef.current.state.reminders ?? []).find((r) => r.id === created.id);
         if (!found || found.status !== 'done' || (found.followUps?.length ?? 0) < 1) {
@@ -980,7 +1007,7 @@ export const SystemQaBotPanel: React.FC = () => {
     if (selectedSuites.includes('backup_sql')) {
       const okBackup = await runStep('backup_sql', 'backup_sql_roundtrip', 'تولید پشتیبان SQL و تست خواندن مجدد', async () => {
         const { sql: sqlDump, sizeBytes } = serializeStoreSqlBackup(storeRef.current.state);
-        if (!sqlDump || sqlDump.length < 100 || !sqlDump.includes('INSERT INTO')) {
+        if (!sqlDump || sqlDump.length < 100 || !/(INSERT\s+INTO|MERGE\s+\[dbo\])/i.test(sqlDump)) {
           throw {
             cause: 'خروجی پشتیبان SQL خالی یا ناقص تولید شد.',
             technicalDetail: `length=${sqlDump?.length ?? 0}`,
@@ -1016,7 +1043,7 @@ export const SystemQaBotPanel: React.FC = () => {
         const okWrite = await runStep('sql_live', 'sql_write_verify', 'تست نوشتن، خواندن و حذف ایمن در SQL Server', async () => {
           const res = await verifySqlWriteApi({
             keepRow: false,
-            note: `تست خودکار ربات QA-${runTag}`,
+            note: qaDesc(runTag, 'تست نوشتن و حذف SQL'),
           });
           if (!res.ok) {
             throw {
@@ -1069,7 +1096,7 @@ export const SystemQaBotPanel: React.FC = () => {
                   discount: 0,
                   taxPercent: 0,
                   paidAmount: 0,
-                  notes: `تست اتمیک ربات [QA-${runTag}]`,
+                  notes: qaDesc(runTag, 'فاکتور فروش نسیه اتمیک SQL'),
                   items: [
                     {
                       productId,
@@ -1117,127 +1144,80 @@ export const SystemQaBotPanel: React.FC = () => {
     );
   };
 
-  const handleCleanupTestData = async () => {
-    if (!artifacts || cleanupBusy) return;
+  const handleCleanupTestData = async (sweepAll = false) => {
+    if ((!artifacts && !sweepAll) || cleanupBusy) return;
     setCleanupBusy(true);
     setCleanupMessage(null);
-    const tag = `QA-${artifacts.runTag}`;
-    const deletedCounts: string[] = [];
 
     try {
-      // 1. Reminders
-      for (const id of artifacts.reminderIds) {
-        storeRef.current.deleteReminder(id);
-      }
-      if (artifacts.reminderIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.reminderIds.length)} یادآوری`);
+      const res = storeRef.current.purgeQaBotRecords({
+        runTag: artifacts?.runTag,
+        contactIds: artifacts?.contactIds,
+        productIds: artifacts?.productIds,
+        warehouseIds: artifacts?.warehouseIds,
+        invoiceIds: [
+          ...(artifacts?.saleInvoiceIds ?? []),
+          ...(artifacts?.purchaseInvoiceIds ?? []),
+        ],
+        inventoryVoucherIds: artifacts?.inventoryVoucherIds,
+        warehouseTransferIds: artifacts?.warehouseTransferIds,
+        stocktakingIds: artifacts?.stocktakingIds,
+        transactionIds: artifacts?.transactionIds,
+        checkIds: artifacts?.checkIds,
+        journalVoucherIds: artifacts?.journalVoucherIds,
+        reminderIds: artifacts?.reminderIds,
+        sweepAllQaMarkers: sweepAll || !artifacts?.runTag,
+      });
+
+      await waitForStateFlush(200);
+
+      // Flush deletes to SQL Server immediately if connected
+      let sqlNote = '';
+      if (storeRef.current.sqlSync.connected) {
+        const flushRes = await flushSqlOutbox();
+        if (flushRes.error) {
+          sqlNote = ` (هشدار همگام‌سازی حذف با SQL: ${flushRes.error})`;
+        } else if (flushRes.flushed > 0) {
+          sqlNote = ` (${toPersianDigits(flushRes.flushed)} تغییر حذف به SQL Server ارسال شد)`;
+        }
       }
 
-      // 2. Manual & tag-matched auto journal vouchers (e.g. from adjustStock)
-      const matchedJvIds = Array.from(
-        new Set([
-          ...artifacts.journalVoucherIds,
-          ...storeRef.current.state.journalVouchers
-            .filter((jv) => (jv.description ?? '').includes(tag))
-            .map((jv) => jv.id),
-        ])
-      );
-      if (matchedJvIds.length > 0) {
-        storeRef.current.permanentlyDeleteJournalVouchers(matchedJvIds);
-        deletedCounts.push(`${toPersianDigits(matchedJvIds.length)} سند حسابداری`);
-      }
+      const deletedCounts: string[] = [];
+      if (res.counts.invoices) deletedCounts.push(`${toPersianDigits(res.counts.invoices)} فاکتور`);
+      if (res.counts.journalVouchers) deletedCounts.push(`${toPersianDigits(res.counts.journalVouchers)} سند حسابداری`);
+      if (res.counts.transactions) deletedCounts.push(`${toPersianDigits(res.counts.transactions)} تراکنش`);
+      if (res.counts.checks) deletedCounts.push(`${toPersianDigits(res.counts.checks)} چک`);
+      if (res.counts.inventoryVouchers) deletedCounts.push(`${toPersianDigits(res.counts.inventoryVouchers)} رسید/حواله`);
+      if (res.counts.warehouseTransfers) deletedCounts.push(`${toPersianDigits(res.counts.warehouseTransfers)} انتقال انبار`);
+      if (res.counts.stocktakingSessions) deletedCounts.push(`${toPersianDigits(res.counts.stocktakingSessions)} انبارگردانی`);
+      if (res.counts.stockMovements) deletedCounts.push(`${toPersianDigits(res.counts.stockMovements)} گردش انبار`);
+      if (res.counts.invoiceAuditLogs) deletedCounts.push(`${toPersianDigits(res.counts.invoiceAuditLogs)} لاگ فاکتور`);
+      if (res.counts.reminders) deletedCounts.push(`${toPersianDigits(res.counts.reminders)} یادآوری`);
+      if (res.counts.products) deletedCounts.push(`${toPersianDigits(res.counts.products)} کالا`);
+      if (res.counts.contacts) deletedCounts.push(`${toPersianDigits(res.counts.contacts)} طرف‌حساب`);
+      if (res.counts.warehouses) deletedCounts.push(`${toPersianDigits(res.counts.warehouses)} انبار`);
 
-      // 3. Checks
-      for (const id of artifacts.checkIds) {
-        storeRef.current.deleteCheck(id);
+      if (res.remainingTaggedCount === 0) {
+        saveArtifacts(null);
+        setArtifacts(null);
+        setCleanupPromptOpen(false);
+        setCleanupConfirmOpen(false);
+        setCleanupMessage(
+          deletedCounts.length > 0
+            ? `تمامی عملیات و اسناد تست به‌صورت کامل حذف شد: ${deletedCounts.join('، ')}.${sqlNote}`
+            : 'هیچ رکورد یا سند تستی در سیستم باقی نمانده بود.'
+        );
+        storeRef.current.notify('تمامی رکوردها و اسناد آزمایشی ربات تست حذف شدند.', 'success');
+      } else {
+        setCleanupConfirmOpen(false);
+        setCleanupMessage(
+          `${deletedCounts.join('، ')} حذف شد، اما ${toPersianDigits(res.remainingTaggedCount)} مورد هنوز باقیمانده است.${sqlNote}`
+        );
+        storeRef.current.notify(
+          `${toPersianDigits(res.remainingTaggedCount)} رکورد تستی هنوز باقی مانده است؛ مجدداً پاکسازی همه را بزنید.`,
+          'error'
+        );
       }
-      if (artifacts.checkIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.checkIds.length)} چک`);
-      }
-
-      // 4. Transactions
-      for (const id of artifacts.transactionIds) {
-        storeRef.current.deleteTransaction(id);
-      }
-      if (artifacts.transactionIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.transactionIds.length)} تراکنش`);
-      }
-      await waitForStateFlush(100);
-
-      // 5. Stocktaking sessions
-      for (const id of artifacts.stocktakingIds) {
-        storeRef.current.deleteStocktakingSession(id);
-      }
-      if (artifacts.stocktakingIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.stocktakingIds.length)} انبارگردانی`);
-      }
-
-      // 6. Warehouse transfers
-      for (const id of artifacts.warehouseTransferIds) {
-        storeRef.current.deleteWarehouseTransfer(id);
-      }
-      if (artifacts.warehouseTransferIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.warehouseTransferIds.length)} انتقال انبار`);
-      }
-
-      // 7. Inventory vouchers
-      for (const id of artifacts.inventoryVoucherIds) {
-        storeRef.current.deleteInventoryVoucher(id);
-      }
-      if (artifacts.inventoryVoucherIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.inventoryVoucherIds.length)} رسید/حواله`);
-      }
-      await waitForStateFlush(100);
-
-      // 8. Invoices: ALWAYS delete sale invoices BEFORE purchase invoices so stock reverses safely!
-      for (const id of [...artifacts.saleInvoiceIds].reverse()) {
-        storeRef.current.deleteInvoice(id);
-      }
-      await waitForStateFlush(120);
-      for (const id of [...artifacts.purchaseInvoiceIds].reverse()) {
-        storeRef.current.deleteInvoice(id);
-      }
-      await waitForStateFlush(120);
-      const totalInv = artifacts.saleInvoiceIds.length + artifacts.purchaseInvoiceIds.length;
-      if (totalInv) {
-        deletedCounts.push(`${toPersianDigits(totalInv)} فاکتور`);
-      }
-
-      // 9. Products
-      for (const id of artifacts.productIds) {
-        storeRef.current.deleteProduct(id);
-      }
-      if (artifacts.productIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.productIds.length)} کالا`);
-      }
-      await waitForStateFlush(100);
-
-      // 10. Contacts
-      for (const id of artifacts.contactIds) {
-        storeRef.current.deleteContact(id);
-      }
-      if (artifacts.contactIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.contactIds.length)} طرف‌حساب`);
-      }
-
-      // 11. Warehouses
-      for (const id of artifacts.warehouseIds) {
-        storeRef.current.deleteWarehouse(id);
-      }
-      if (artifacts.warehouseIds.length) {
-        deletedCounts.push(`${toPersianDigits(artifacts.warehouseIds.length)} انبار`);
-      }
-
-      saveArtifacts(null);
-      setArtifacts(null);
-      setCleanupPromptOpen(false);
-      setCleanupConfirmOpen(false);
-      setCleanupMessage(
-        deletedCounts.length > 0
-          ? `تمامی عملیات تست پاکسازی شد: ${deletedCounts.join('، ')}.`
-          : 'موردی برای پاکسازی باقی نمانده بود.'
-      );
-      storeRef.current.notify('تمامی رکوردهای آزمایشی ربات تست حذف شدند.', 'success');
     } finally {
       setCleanupBusy(false);
     }
@@ -1370,23 +1350,31 @@ export const SystemQaBotPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Existing leftover test run notice */}
-      {!cleanupPromptOpen && artifactTotal > 0 && !running && (
-        <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs text-slate-700">
-            <strong>{toPersianDigits(artifactTotal)} رکورد آزمایشی</strong> از اجرای{' '}
-            <span dir="ltr" className="font-mono font-semibold">
-              QA-{artifacts?.runTag}
-            </span>{' '}
-            هنوز در برنامه موجود است.
+      {/* Existing leftover test records notice (scans live store even across earlier runs) */}
+      {!cleanupPromptOpen && (artifactTotal > 0 || leftoverQaCount > 0) && !running && (
+        <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-amber-950">
+            <strong>{toPersianDigits(Math.max(artifactTotal, leftoverQaCount))} رکورد/سند دارای برچسب «عملیات تست»</strong>{' '}
+            در سیستم شناسایی شد
+            {artifacts?.runTag ? (
+              <>
+                {' '}
+                (آخرین اجرا:{' '}
+                <span dir="ltr" className="font-mono font-semibold">
+                  QA-{artifacts.runTag}
+                </span>
+                )
+              </>
+            ) : null}
+            .
           </div>
           <button
             type="button"
             onClick={() => setCleanupConfirmOpen(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded-lg"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-rose-700 bg-white border border-rose-300 hover:bg-rose-50 rounded-lg"
           >
             <Trash2 className="w-3.5 h-3.5" />
-            <span>حذف عملیات تست</span>
+            <span>حذف کامل همه عملیات تست</span>
           </button>
         </div>
       )}
@@ -1574,13 +1562,15 @@ export const SystemQaBotPanel: React.FC = () => {
       <Modal
         open={cleanupConfirmOpen}
         onClose={() => !cleanupBusy && setCleanupConfirmOpen(false)}
-        title="تأیید حذف عملیات آزمایشی ربات تست"
-        subtitle={`فقط رکوردهای علامت‌گذاری‌شده با برچسب QA-${artifacts?.runTag ?? ''} حذف می‌شوند.`}
+        title="تأیید حذف کامل عملیات آزمایشی ربات تست"
+        subtitle="کلیه فاکتورها، اسناد حسابداری، تراکنش‌ها، چک‌ها، انبارگردانی و اطلاعات پایه دارای برچسب «عملیات تست / QA» به‌صورت کامل حذف می‌شوند."
         size="md"
       >
         <div className="space-y-4 text-xs text-slate-700 leading-6">
           <p>
-            آیا از حذف <strong>{toPersianDigits(artifactTotal)} رکورد آزمایشی</strong> ساخته‌شده توسط ربات تست مطمئن هستید؟ هیچ فاکتور، کالا، طرف‌حساب یا سند واقعی شما تغییر نخواهد کرد.
+            آیا از حذف یکجای{' '}
+            <strong>{toPersianDigits(Math.max(artifactTotal, leftoverQaCount))} رکورد/سند آزمایشی</strong>{' '}
+            و تمام اسناد حسابداری و گردش‌های انبار مرتبط با آن‌ها مطمئن هستید؟ هیچ فاکتور، کالا، طرف‌حساب یا سند واقعی شما تغییر نخواهد کرد.
           </p>
           <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
             <button
@@ -1594,7 +1584,7 @@ export const SystemQaBotPanel: React.FC = () => {
             <button
               type="button"
               disabled={cleanupBusy}
-              onClick={() => void handleCleanupTestData()}
+              onClick={() => void handleCleanupTestData(true)}
               className="inline-flex items-center gap-1.5 px-4 py-2 font-bold text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-50 rounded-lg"
             >
               {cleanupBusy ? (

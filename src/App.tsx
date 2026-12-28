@@ -2230,7 +2230,12 @@ const StoreWorkspace: React.FC = () => {
                 );
                 break;
               case 'journal_vouchers':
-                content = <JournalVouchersView offlineCoordinator={offlineCoordinator} />;
+                content = (
+                  <JournalVouchersView
+                    offlineCoordinator={offlineCoordinator}
+                    isAdmin={effectiveIsAdmin}
+                  />
+                );
                 break;
               case 'document_flow':
                 content = (
