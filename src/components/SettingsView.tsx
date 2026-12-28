@@ -2165,7 +2165,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
                   >
                     <Download className="w-4 h-4 text-teal-700" />
-                    <span>دریافت فایل پشتیبان (JSON)</span>
+                    <span>دریافت فایل پشتیبان SQL (.sql)</span>
                   </button>
                   <button
                     type="button"
@@ -2194,7 +2194,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <input
                     ref={fileInputRef}
                     type="file"
-                    accept="application/json"
+                    accept=".sql,.json,application/sql,application/json,text/plain"
                     onChange={handleImportFile}
                     className="hidden"
                   />
@@ -2208,7 +2208,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {activeTab !== 'sql_database' && activeTab !== 'data_maintenance' && activeTab !== 'updates' && (
           <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
             <span className="text-xs text-slate-500">
-              تغییرات با زدن دکمه ذخیره در حافظه نرم‌افزار ثبت می‌شوند.
+              تغییرات بلافاصله در دیتابیس SQL (در صورت اتصال) و حافظه نرم‌افزار ثبت می‌شوند.
             </span>
             <button
               type="submit"

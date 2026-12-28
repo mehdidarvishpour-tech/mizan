@@ -2,6 +2,7 @@ import type { CloudBackupSettings, StoreSettings, StoreState } from '../types/st
 import {
   SQL_COLLECTION_TABLES,
   SQL_ENGINE_DEFAULTS,
+  SQL_SINGLETON_KEYS,
   type SqlEngine,
   generateFullSqlScript,
 } from '../../shared/sqlSchema';
@@ -188,7 +189,7 @@ export function extractStoreStateFromSqlDump(rawSql: string): string {
   );
   const restored: Record<string, unknown> = {};
   for (const def of SQL_COLLECTION_TABLES) {
-    if (def.collectionKey !== 'settings') {
+    if (!SQL_SINGLETON_KEYS.has(def.collectionKey)) {
       restored[def.collectionKey] = [];
     }
   }
@@ -226,8 +227,8 @@ export function extractStoreStateFromSqlDump(rawSql: string): string {
     }
     if (!parsedObj) continue;
 
-    if (colKey === 'settings') {
-      restored['settings'] = parsedObj;
+    if (SQL_SINGLETON_KEYS.has(colKey)) {
+      restored[colKey] = parsedObj;
     } else {
       const arr = restored[colKey] as unknown[];
       arr.push(parsedObj);

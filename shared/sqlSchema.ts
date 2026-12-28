@@ -24,10 +24,14 @@ export interface SqlCollectionTableDef {
     | 'productionOrders'
     | 'invoiceAuditLogs'
     | 'networkEvents'
-    | 'wordpressOrders';
+    | 'wordpressOrders'
+    | 'reminders'
+    | 'documentCounters';
   tableName: string;
   labelFa: string;
 }
+
+export const SQL_SINGLETON_KEYS = new Set<string>(['settings', 'documentCounters']);
 
 export const SQL_COLLECTION_TABLES: readonly SqlCollectionTableDef[] = [
   { collectionKey: 'settings', tableName: 'mizan_settings', labelFa: 'تنظیمات فروشگاه' },
@@ -53,6 +57,8 @@ export const SQL_COLLECTION_TABLES: readonly SqlCollectionTableDef[] = [
   { collectionKey: 'invoiceAuditLogs', tableName: 'mizan_invoice_audit_logs', labelFa: 'لاگ تغییرات فاکتورها' },
   { collectionKey: 'networkEvents', tableName: 'mizan_network_events', labelFa: 'رویدادهای شبکه و کلاینت‌ها' },
   { collectionKey: 'wordpressOrders', tableName: 'mizan_wordpress_orders', labelFa: 'سفارشات فروشگاه وردپرس' },
+  { collectionKey: 'reminders', tableName: 'mizan_reminders', labelFa: 'یادآوری‌ها و یادداشت‌ها' },
+  { collectionKey: 'documentCounters', tableName: 'mizan_document_counters', labelFa: 'شمارنده‌های اسناد و فاکتورها' },
 ] as const;
 
 export const SQL_ENGINE_DEFAULTS: Record<
@@ -403,7 +409,7 @@ export function generateFullSqlScript(
       const rawVal = options.dataSnapshot[def.collectionKey];
       if (!rawVal) continue;
       const items: Array<{ id: string; payload: Record<string, unknown> }> = [];
-      if (def.collectionKey === 'settings' && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+      if (SQL_SINGLETON_KEYS.has(def.collectionKey) && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
         items.push({ id: 'main', payload: rawVal as Record<string, unknown> });
       } else if (Array.isArray(rawVal)) {
         for (const row of rawVal) {

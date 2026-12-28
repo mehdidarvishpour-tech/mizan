@@ -353,19 +353,19 @@ export const DataResetAndVerifyPanel: React.FC<DataResetAndVerifyPanelProps> = (
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={handleDownloadJsonBackup}
+              onClick={handleDownloadSqlBackup}
               className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
             >
-              <Download className="w-4 h-4" />
-              <span>دانلود پشتیبان (JSON)</span>
+              <Database className="w-4 h-4" />
+              <span>دانلود پشتیبان SQL (.sql)</span>
             </button>
             <button
               type="button"
-              onClick={handleDownloadSqlBackup}
-              className="inline-flex items-center gap-1.5 px-4 py-2 font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-lg"
+              onClick={handleDownloadJsonBackup}
+              className="inline-flex items-center gap-1.5 px-4 py-2 font-medium text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
             >
-              <Database className="w-4 h-4" />
-              <span>دانلود اسکریپت پشتیبان (.sql)</span>
+              <Download className="w-4 h-4" />
+              <span>دانلود JSON</span>
             </button>
             <button
               type="button"

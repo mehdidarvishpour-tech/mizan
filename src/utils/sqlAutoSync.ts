@@ -1,10 +1,12 @@
 import {
   SQL_COLLECTION_TABLES,
+  SQL_SINGLETON_KEYS,
   type SqlBatchChange,
   type SqlConnectionStatus,
   type SqlDiagnosticError,
 } from '../../shared/sqlSchema';
 import type { StoreState } from '../types/store';
+import { getAuthHeaders } from './sqlApiClient';
 import { recordTableSavesBatch } from './systemDiagnostics';
 
 const SQL_OUTBOX_KEY = 'mizan_sql_outbox_v1';
@@ -129,8 +131,8 @@ export function buildSqlFingerprints(state: StoreState): Map<string, string> {
   const raw = state as unknown as Record<string, unknown>;
   for (const def of SQL_COLLECTION_TABLES) {
     const val = raw[def.collectionKey];
-    if (def.collectionKey === 'settings' && val && typeof val === 'object' && !Array.isArray(val)) {
-      fp.set('settings::main', hashQuick(JSON.stringify(val)));
+    if (SQL_SINGLETON_KEYS.has(def.collectionKey) && val && typeof val === 'object' && !Array.isArray(val)) {
+      fp.set(`${def.collectionKey}::main`, hashQuick(JSON.stringify(val)));
     } else if (Array.isArray(val)) {
       for (const row of val) {
         if (row && typeof row === 'object' && 'id' in row && typeof row.id === 'string') {
@@ -155,11 +157,11 @@ export function diffStateIntoSqlOutbox(
   // Detect upserts
   for (const def of SQL_COLLECTION_TABLES) {
     const val = raw[def.collectionKey];
-    if (def.collectionKey === 'settings' && val && typeof val === 'object' && !Array.isArray(val)) {
-      const key = 'settings::main';
+    if (SQL_SINGLETON_KEYS.has(def.collectionKey) && val && typeof val === 'object' && !Array.isArray(val)) {
+      const key = `${def.collectionKey}::main`;
       if (prevFp.get(key) !== nextFp.get(key)) {
         outbox[key] = {
-          collectionKey: 'settings',
+          collectionKey: def.collectionKey,
           recordId: 'main',
           op: 'upsert',
           payload: val as Record<string, unknown>,
@@ -193,7 +195,7 @@ export function diffStateIntoSqlOutbox(
       if (sepIdx <= 0) continue;
       const collectionKey = key.slice(0, sepIdx) as SqlBatchChange['collectionKey'];
       const recordId = key.slice(sepIdx + 2);
-      if (!recordId || collectionKey === 'settings') continue;
+      if (!recordId || SQL_SINGLETON_KEYS.has(collectionKey)) continue;
       outbox[key] = {
         collectionKey,
         recordId,
@@ -217,9 +219,9 @@ export function enqueueFullSqlWorkspace(state: StoreState, updatedBy: string): n
 
   for (const def of SQL_COLLECTION_TABLES) {
     const val = raw[def.collectionKey];
-    if (def.collectionKey === 'settings' && val && typeof val === 'object' && !Array.isArray(val)) {
-      outbox['settings::main'] = {
-        collectionKey: 'settings',
+    if (SQL_SINGLETON_KEYS.has(def.collectionKey) && val && typeof val === 'object' && !Array.isArray(val)) {
+      outbox[`${def.collectionKey}::main`] = {
+        collectionKey: def.collectionKey,
         recordId: 'main',
         op: 'upsert',
         payload: val as Record<string, unknown>,
@@ -246,9 +248,10 @@ export function enqueueFullSqlWorkspace(state: StoreState, updatedBy: string): n
   return queued;
 }
 
-export async function flushSqlOutbox(): Promise<{
+export async function flushSqlOutbox(options?: { keepalive?: boolean }): Promise<{
   flushed: number;
   remaining: number;
+  status?: number;
   error?: string;
   diagnosis?: SqlDiagnosticError;
 }> {
@@ -271,11 +274,14 @@ export async function flushSqlOutbox(): Promise<{
     const chunkKeys = keys.slice(i, i + chunkSize);
     const changes = chunkKeys.map((k) => outbox[k]);
     try {
+      const bodyStr = JSON.stringify({ changes });
+      const canKeepalive = Boolean(options?.keepalive && bodyStr.length < 55_000);
       const resp = await fetch('/api/sql/sync', {
         method: 'POST',
         credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ changes }),
+        keepalive: canKeepalive,
+        headers: getAuthHeaders(),
+        body: bodyStr,
       });
       const data = (await resp.json()) as {
         ok: boolean;
@@ -286,12 +292,15 @@ export async function flushSqlOutbox(): Promise<{
       };
       if (!resp.ok || !data.ok) {
         const msg = data.diagnosis?.title || data.error || 'خطا در ذخیره خودکار اطلاعات در دیتابیس SQL';
-        meta.lastError = msg;
-        saveMeta(meta);
+        if (resp.status !== 401) {
+          meta.lastError = msg;
+          saveMeta(meta);
+        }
         saveOutboxMap(outbox);
         return {
           flushed: totalFlushed,
           remaining: Object.keys(outbox).length,
+          status: resp.status,
           error: msg,
           diagnosis: data.diagnosis,
         };
@@ -346,4 +355,65 @@ export async function flushSqlOutbox(): Promise<{
   }
 
   return { flushed: totalFlushed, remaining: Object.keys(outbox).length };
+}
+
+export async function pullSqlSnapshot(): Promise<{
+  ok: boolean;
+  status: number;
+  data?: Record<string, unknown>;
+  rowCounts?: Record<string, number>;
+  totalRecords: number;
+  lastSyncAt?: string | null;
+  error?: string;
+}> {
+  try {
+    const resp = await fetch('/api/sql/pull', {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
+    const json = (await resp.json().catch(() => ({}))) as {
+      ok?: boolean;
+      data?: Record<string, unknown>;
+      rowCounts?: Record<string, number>;
+      totalRecords?: number;
+      lastSyncAt?: string | null;
+      error?: string;
+      diagnosis?: SqlDiagnosticError;
+    };
+    if (!resp.ok || !json.ok) {
+      return {
+        ok: false,
+        status: resp.status,
+        totalRecords: 0,
+        error: json.diagnosis?.title || json.error || 'خطا در بازیابی اطلاعات از دیتابیس SQL',
+      };
+    }
+    const counts = json.rowCounts ?? {};
+    const computedTotal =
+      typeof json.totalRecords === 'number'
+        ? json.totalRecords
+        : Object.values(counts).reduce((sum, n) => sum + (Number(n) || 0), 0);
+    if (json.lastSyncAt) {
+      const meta = loadMeta();
+      meta.lastSyncAt = json.lastSyncAt;
+      meta.lastError = null;
+      saveMeta(meta);
+    }
+    return {
+      ok: true,
+      status: resp.status,
+      data: json.data ?? {},
+      rowCounts: counts,
+      totalRecords: computedTotal,
+      lastSyncAt: json.lastSyncAt ?? null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      totalRecords: 0,
+      error: err instanceof Error ? err.message : 'قطع ارتباط با سرور هنگام خواندن اطلاعات از SQL',
+    };
+  }
 }

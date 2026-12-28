@@ -79,7 +79,9 @@ import {
   getSqlServerStatus,
   getSqlTableRowCounts,
   initializeSqlServerAndMigrate,
+  pullSnapshotFromActiveSqlPool,
   resetSelectedSqlData,
+  syncChangesToActiveSqlPool,
   testSqlServerConnection,
   verifySqlDatabaseWrite,
 } from './server/sqlConnection.ts';
@@ -360,6 +362,19 @@ async function allowIfUnconfiguredOrAdmin(
   await requireMizanAuth(req, res, () => {
     requireMizanAdmin(req, res, next);
   });
+}
+
+async function allowIfUnconfiguredOrAuthed(
+  req: AuthedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): Promise<void> {
+  const status = await getSqlServerStatus();
+  if (!status.configured || !status.connected || !status.hasAdmin) {
+    next();
+    return;
+  }
+  await requireMizanAuth(req, res, next);
 }
 
 // ==================== First-Run SQL Server Setup & Migrations ====================
@@ -2175,7 +2190,7 @@ app.post('/api/sql/provision', async (req, res) => {
   res.status(response.diagnosis?.step === 'validate' ? 400 : 502).json(response);
 });
 
-app.post('/api/sql/sync', async (req, res) => {
+app.post('/api/sql/sync', async (req: AuthedRequest, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, applied: 0, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
     return;
@@ -2183,16 +2198,46 @@ app.post('/api/sql/sync', async (req, res) => {
   const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
   const body = req.body as { changes?: unknown };
   const changes = Array.isArray(body?.changes) ? (body.changes as SqlBatchChange[]) : [];
+
+  if (getSqlSessionStatus(sid).connected) {
+    const result = await syncChangesToSql(sid, changes);
+    res.status(result.ok ? 200 : 502).json(result);
+    return;
+  }
+
+  if (getActiveSqlPool()?.connected) {
+    await allowIfUnconfiguredOrAuthed(req, res, async () => {
+      const result = await syncChangesToActiveSqlPool(changes);
+      res.status(result.ok ? 200 : 502).json(result);
+    });
+    return;
+  }
+
   const result = await syncChangesToSql(sid, changes);
   res.status(result.ok ? 200 : 502).json(result);
 });
 
-app.post('/api/sql/pull', async (req, res) => {
+app.post('/api/sql/pull', async (req: AuthedRequest, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
     return;
   }
   const sid = req.cookies?.[SQL_SESSION_COOKIE_NAME] as string | undefined;
+
+  if (getSqlSessionStatus(sid).connected) {
+    const result = await pullSnapshotFromSql(sid);
+    res.status(result.ok ? 200 : 502).json(result);
+    return;
+  }
+
+  if (getActiveSqlPool()?.connected) {
+    await allowIfUnconfiguredOrAuthed(req, res, async () => {
+      const result = await pullSnapshotFromActiveSqlPool();
+      res.status(result.ok ? 200 : 502).json(result);
+    });
+    return;
+  }
+
   const result = await pullSnapshotFromSql(sid);
   res.status(result.ok ? 200 : 502).json(result);
 });

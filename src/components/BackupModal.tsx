@@ -72,7 +72,7 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
 
   const [history, setHistory] = useState<BackupHistoryItem[]>(() => loadBackupHistory());
   const [busyKey, setBusyKey] = useState<string | null>(null);
-  const [backupFormat, setBackupFormat] = useState<BackupFileFormat>('json');
+  const [backupFormat, setBackupFormat] = useState<BackupFileFormat>('sql');
   const [sqlEngine, setSqlEngine] = useState<SqlEngine>(sqlSync.engine ?? 'mssql');
 
   useEffect(() => {
@@ -486,6 +486,17 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
               <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg border border-slate-200">
                 <button
                   type="button"
+                  onClick={() => setBackupFormat('sql')}
+                  className={`px-3 py-1.5 rounded-md font-bold transition-colors ${
+                    backupFormat === 'sql'
+                      ? 'bg-white text-teal-800 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  SQL (.sql) — پیش‌فرض
+                </button>
+                <button
+                  type="button"
                   onClick={() => setBackupFormat('json')}
                   className={`px-3 py-1.5 rounded-md font-bold transition-colors ${
                     backupFormat === 'json'
@@ -494,17 +505,6 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
                   }`}
                 >
                   JSON (.json)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBackupFormat('sql')}
-                  className={`px-3 py-1.5 rounded-md font-bold transition-colors ${
-                    backupFormat === 'sql'
-                      ? 'bg-white text-teal-800 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  SQL (.sql)
                 </button>
               </div>
               <select
@@ -537,19 +537,19 @@ export const BackupModal: React.FC<BackupModalProps> = ({ open, onClose, onOpenS
               <div className="flex flex-wrap items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => handleLocalBackup('json')}
-                  className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
+                  onClick={() => handleLocalBackup('sql')}
+                  className="flex-1 min-w-[130px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors"
                 >
-                  <Download className="w-4 h-4" />
-                  <span>دانلود JSON</span>
+                  <Database className="w-4 h-4" />
+                  <span>دانلود پشتیبان SQL (.sql)</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleLocalBackup('sql')}
-                  className="flex-1 min-w-[120px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-900 rounded-lg transition-colors"
+                  onClick={() => handleLocalBackup('json')}
+                  className="flex-1 min-w-[110px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors"
                 >
-                  <Database className="w-4 h-4" />
-                  <span>دانلود SQL (.sql)</span>
+                  <Download className="w-4 h-4" />
+                  <span>دانلود JSON</span>
                 </button>
                 <button
                   type="button"

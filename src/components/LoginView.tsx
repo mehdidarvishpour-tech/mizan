@@ -146,6 +146,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           username: username.trim(),
           password,
         });
+        window.dispatchEvent(new CustomEvent('mizan:auth-changed'));
         onAuthenticated({
           userId: matchedUser?.id ?? activeUsers[0]?.id ?? 'usr-sql-admin',
           authMethod: 'local',

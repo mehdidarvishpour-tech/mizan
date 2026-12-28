@@ -111,12 +111,17 @@ import {
   enqueueFullSqlWorkspace,
   flushSqlOutbox,
   getSqlSyncMetaSnapshot,
+  pullSqlSnapshot,
 } from '../utils/sqlAutoSync';
-import type { SqlConnectionStatus } from '../../shared/sqlSchema';
+import { SQL_COLLECTION_TABLES, type SqlConnectionStatus } from '../../shared/sqlSchema';
 import {
   type ResetCategoryId,
   normalizeResetCategorySelection,
 } from '../../shared/resetCategories';
+import {
+  extractStoreStateJson,
+  serializeStoreSqlBackup,
+} from '../utils/backupDestinations';
 import {
   buildInvoiceCreatedLog,
   buildInvoiceDeletedLog,
@@ -557,6 +562,7 @@ interface StoreContextValue {
   // Automatic Self-Hosted SQL Persistence & Offline Queue
   sqlSync: SqlSyncSnapshot;
   pushAllToSqlNow: () => Promise<{ ok: boolean; queued: number; flushed: number; error?: string }>;
+  pullAllFromSqlNow: () => Promise<{ ok: boolean; totalRecords: number; error?: string }>;
   flushSqlOutboxNow: () => Promise<{ flushed: number; remaining: number; error?: string }>;
 
   // Single-Tab Editor Lock
@@ -800,6 +806,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const sqlFlushTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const sqlFlushingRef = React.useRef<boolean>(false);
   const sqlLegacySessionRef = React.useRef<boolean>(false);
+  const sqlAnyConnectedRef = React.useRef<boolean>(false);
+  const sqlHydratedRef = React.useRef<boolean>(false);
+  const sqlHydratingRef = React.useRef<boolean>(false);
   const skipNextSqlDiffRef = React.useRef<boolean>(false);
 
   const getOperatorName = useCallback((): string => {
@@ -855,18 +864,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return unsub;
   }, [runFlushInternal]);
 
-  const runSqlFlushInternal = useCallback(async () => {
-    if (!sqlStatusRef.current.connected || !navigator.onLine || sqlFlushingRef.current) {
+  const runSqlFlushInternal = useCallback(async (options?: { keepalive?: boolean }) => {
+    if (!sqlAnyConnectedRef.current || !navigator.onLine || sqlFlushingRef.current) {
       return { flushed: 0, remaining: getSqlSyncMetaSnapshot().pendingCount };
     }
     sqlFlushingRef.current = true;
     setSqlIsSyncing(true);
     setSqlLastError(null);
     try {
-      const res = await flushSqlOutbox();
-      if (res.error) setSqlLastError(res.error);
+      const res = await flushSqlOutbox(options);
+      if (res.error && res.status !== 401) {
+        setSqlLastError(res.error);
+      }
       setSqlMetaTick((t) => t + 1);
-      return { flushed: res.flushed, remaining: res.remaining, error: res.error };
+      return { flushed: res.flushed, remaining: res.remaining, status: res.status, error: res.error };
     } finally {
       sqlFlushingRef.current = false;
       setSqlIsSyncing(false);
@@ -874,12 +885,95 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   }, []);
 
   const scheduleSqlFlush = useCallback(() => {
-    if (!sqlLegacySessionRef.current || !navigator.onLine) return;
+    if (!sqlAnyConnectedRef.current || !navigator.onLine) return;
     if (sqlFlushTimerRef.current) clearTimeout(sqlFlushTimerRef.current);
     sqlFlushTimerRef.current = setTimeout(() => {
       void runSqlFlushInternal();
-    }, 1200);
+    }, 350);
   }, [runSqlFlushInternal]);
+
+  const applySqlSnapshotToState = useCallback((data: Record<string, unknown>) => {
+    applyingRemoteRef.current = true;
+    setState((prev) => {
+      const next: StoreState = { ...prev };
+      const nextMap = next as unknown as Record<string, unknown>;
+      for (const def of SQL_COLLECTION_TABLES) {
+        const key = def.collectionKey;
+        if (!(key in data)) continue;
+        const incoming = data[key];
+        if (key === 'settings' && incoming && typeof incoming === 'object' && !Array.isArray(incoming)) {
+          next.settings = { ...prev.settings, ...(incoming as Partial<StoreSettings>) };
+        } else if (
+          key === 'documentCounters' &&
+          incoming &&
+          typeof incoming === 'object' &&
+          !Array.isArray(incoming)
+        ) {
+          next.documentCounters = {
+            ...(prev.documentCounters ?? {}),
+            ...(incoming as NonNullable<StoreState['documentCounters']>),
+          } as StoreState['documentCounters'];
+        } else if (Array.isArray(incoming)) {
+          nextMap[key] = incoming;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const hydrateFromSqlOnConnect = useCallback(
+    async (force = false) => {
+      if (!sqlAnyConnectedRef.current || !navigator.onLine || sqlHydratingRef.current) {
+        return { ok: false, totalRecords: 0 };
+      }
+      if (sqlHydratedRef.current && !force) {
+        return { ok: true, totalRecords: 0 };
+      }
+      sqlHydratingRef.current = true;
+      setSqlIsSyncing(true);
+      try {
+        // 1. Always push any unsent local changes first so offline edits made prior to restart are never lost
+        if (getSqlSyncMetaSnapshot().pendingCount > 0) {
+          const flushRes = await runSqlFlushInternal();
+          if (flushRes.status === 401) {
+            return { ok: false, totalRecords: 0 };
+          }
+        }
+
+        // 2. Pull the authoritative workspace snapshot from SQL Server
+        const pulled = await pullSqlSnapshot();
+        if (pulled.status === 401) {
+          // Wait until user authenticates; LoginView dispatches mizan:auth-changed
+          return { ok: false, totalRecords: 0 };
+        }
+        if (!pulled.ok) {
+          if (pulled.error) setSqlLastError(pulled.error);
+          return { ok: false, totalRecords: 0, error: pulled.error };
+        }
+
+        if (pulled.totalRecords > 0 && pulled.data) {
+          applySqlSnapshotToState(pulled.data);
+          setSqlLastError(null);
+          sqlHydratedRef.current = true;
+          setSqlMetaTick((t) => t + 1);
+          return { ok: true, totalRecords: pulled.totalRecords };
+        }
+
+        // 3. SQL database is connected & empty: seed it immediately with current local workspace
+        const queued = enqueueFullSqlWorkspace(stateRef.current, getOperatorName());
+        if (queued > 0) {
+          await runSqlFlushInternal();
+        }
+        sqlHydratedRef.current = true;
+        setSqlMetaTick((t) => t + 1);
+        return { ok: true, totalRecords: queued };
+      } finally {
+        sqlHydratingRef.current = false;
+        setSqlIsSyncing(false);
+      }
+    },
+    [applySqlSnapshotToState, getOperatorName, runSqlFlushInternal]
+  );
 
   // Probe active SQL server connection (both persistent /api/setup/status and session /api/sql/status)
   useEffect(() => {
@@ -926,19 +1020,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
 
         if (!active || !resolved) return;
+        const wasConnected = sqlAnyConnectedRef.current;
         sqlStatusRef.current = resolved;
+        sqlAnyConnectedRef.current = Boolean(resolved.connected);
         setSqlStatus(resolved);
 
-        // If connected via persistent /api/setup/status without a legacy /api/sql/status cookie session,
-        // clear any stale legacy outbox error so the healthy SQL status stays green.
-        if (resolved.connected && !legacyConnected) {
-          clearSqlSyncError();
-          setSqlLastError(null);
+        if (!resolved.connected) {
+          sqlHydratedRef.current = false;
         }
 
         setSqlMetaTick((t) => t + 1);
-        if (legacyConnected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
-          void runSqlFlushInternal();
+        if (resolved.connected && navigator.onLine) {
+          if (!sqlHydratedRef.current || !wasConnected) {
+            void hydrateFromSqlOnConnect();
+          } else if (getSqlSyncMetaSnapshot().pendingCount > 0) {
+            void runSqlFlushInternal();
+          }
         }
       } catch {
         // Offline or backend unavailable
@@ -954,17 +1051,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const detail = (ev as CustomEvent<SqlConnectionStatus>).detail;
       if (!detail) return;
       sqlStatusRef.current = detail;
+      sqlAnyConnectedRef.current = Boolean(detail.connected);
       setSqlStatus(detail);
       if (!detail.connected) {
         sqlLegacySessionRef.current = false;
+        sqlHydratedRef.current = false;
         setSqlLastError(null);
-      } else if (!sqlLegacySessionRef.current) {
+      } else {
         clearSqlSyncError();
         setSqlLastError(null);
       }
       setSqlMetaTick((t) => t + 1);
-      if (sqlLegacySessionRef.current && detail.connected && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
-        void runSqlFlushInternal();
+      if (detail.connected && navigator.onLine) {
+        if (!sqlHydratedRef.current) {
+          void hydrateFromSqlOnConnect();
+        } else if (getSqlSyncMetaSnapshot().pendingCount > 0) {
+          void runSqlFlushInternal();
+        }
+      }
+    };
+
+    const handleAuthChanged = () => {
+      if (sqlAnyConnectedRef.current && navigator.onLine) {
+        void hydrateFromSqlOnConnect(true);
       }
     };
 
@@ -975,16 +1084,18 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
 
     window.addEventListener(SQL_STATUS_CHANGED_EVENT, handleSqlStatusEvent);
+    window.addEventListener('mizan:auth-changed', handleAuthChanged);
     window.addEventListener('mizan:outboxes-cleared', handleOutboxesCleared);
     return () => {
       active = false;
       window.clearInterval(pollTimer);
       window.removeEventListener(SQL_STATUS_CHANGED_EVENT, handleSqlStatusEvent);
+      window.removeEventListener('mizan:auth-changed', handleAuthChanged);
       window.removeEventListener('mizan:outboxes-cleared', handleOutboxesCleared);
     };
-  }, [runSqlFlushInternal]);
+  }, [hydrateFromSqlOnConnect, runSqlFlushInternal]);
 
-  // Track network online/offline & auto-flush pending queues upon reconnect
+  // Track network online/offline & auto-flush pending queues upon reconnect or tab exit
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
@@ -993,8 +1104,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       if (auth.currentUser) {
         void runFlushInternal(auth.currentUser);
       }
-      if (sqlLegacySessionRef.current) {
-        void runSqlFlushInternal();
+      if (sqlAnyConnectedRef.current) {
+        if (!sqlHydratedRef.current) {
+          void hydrateFromSqlOnConnect();
+        } else {
+          void runSqlFlushInternal();
+        }
       }
     };
     const handleOffline = () => {
@@ -1002,15 +1117,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       setSyncMetaTick((t) => t + 1);
       setSqlMetaTick((t) => t + 1);
     };
+    const handleFlushOnLeave = () => {
+      if (sqlAnyConnectedRef.current && navigator.onLine && getSqlSyncMetaSnapshot().pendingCount > 0) {
+        void runSqlFlushInternal({ keepalive: true });
+      }
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        handleFlushOnLeave();
+      }
+    };
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('pagehide', handleFlushOnLeave);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('pagehide', handleFlushOnLeave);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (flushTimerRef.current) clearTimeout(flushTimerRef.current);
       if (sqlFlushTimerRef.current) clearTimeout(sqlFlushTimerRef.current);
     };
-  }, [runFlushInternal, runSqlFlushInternal]);
+  }, [hydrateFromSqlOnConnect, runFlushInternal, runSqlFlushInternal]);
 
   // Persist locally immediately AND enqueue diffs into durable offline outbox
   useEffect(() => {
@@ -1134,14 +1263,14 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       recordTableSavesBatch(logEntries);
     }
 
-    // Mirror changes into durable legacy SQL outbox only when a legacy /api/sql/status session is active
+    // Mirror changes into durable SQL outbox whenever SQL Server (persistent or session) is connected
     if (skipNextSqlDiffRef.current) {
       skipNextSqlDiffRef.current = false;
       prevFingerprintsRef.current = buildFingerprints(state);
       prevSqlFpRef.current = buildSqlFingerprints(state);
     } else if (!prevSqlFpRef.current) {
       prevSqlFpRef.current = nextBase;
-    } else if (sqlLegacySessionRef.current) {
+    } else if (sqlAnyConnectedRef.current) {
       const sqlDiff = diffStateIntoSqlOutbox(prevSqlFpRef.current, state, operatorName);
       prevSqlFpRef.current = sqlDiff.nextFp;
       if (sqlDiff.queuedChanges > 0) {
@@ -5705,36 +5834,40 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   );
 
   const exportBackup = useCallback(() => {
-    const blob = new Blob([JSON.stringify(state, null, 2)], {
-      type: 'application/json;charset=utf-8',
+    const engine = sqlStatusRef.current.engine ?? 'mssql';
+    const dbName = sqlStatusRef.current.databaseName;
+    const { filename, sql } = serializeStoreSqlBackup(stateRef.current, engine, dbName);
+    const blob = new Blob([sql], {
+      type: 'application/sql;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `mizan-backup-${todayISODate()}.json`;
+    link.download = filename;
+    document.body.appendChild(link);
     link.click();
+    link.remove();
     URL.revokeObjectURL(url);
-    notify('فایل پشتیبان اطلاعات فروشگاه با موفقیت دانلود شد.');
-  }, [state, notify]);
+    notify(`فایل پشتیبان SQL («${filename}») با موفقیت دانلود شد.`);
+  }, [notify]);
 
   const exportNamedBackup = useCallback(
     (filenamePrefix?: string): { filename: string; bytes: number } => {
-      const safePrefix = String(filenamePrefix || 'mizan-backup')
-        .trim()
-        .replace(/[^a-zA-Z0-9_-]+/g, '-')
-        .replace(/-+/g, '-')
-        .replace(/^-|-$/g, '') || 'mizan-backup';
-      const now = new Date();
-      const hhmm = `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
-      const filename = `${safePrefix}-${todayISODate()}-${hhmm}.json`;
-      const serialized = JSON.stringify(stateRef.current, null, 2);
+      const engine = sqlStatusRef.current.engine ?? 'mssql';
+      const dbName = sqlStatusRef.current.databaseName;
+      const { filename, sql, sizeBytes } = serializeStoreSqlBackup(
+        stateRef.current,
+        engine,
+        dbName,
+        filenamePrefix
+      );
       try {
-        localStorage.setItem('mizan_pre_update_backup_latest', serialized);
+        localStorage.setItem('mizan_pre_update_backup_latest', JSON.stringify(stateRef.current));
       } catch {
         // Best-effort snapshot; file download below still completes
       }
-      const blob = new Blob([serialized], {
-        type: 'application/json;charset=utf-8',
+      const blob = new Blob([sql], {
+        type: 'application/sql;charset=utf-8',
       });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -5744,15 +5877,16 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      notify(`نسخه پشتیبان «${filename}» با موفقیت تهیه و دانلود شد.`);
-      return { filename, bytes: blob.size };
+      notify(`نسخه پشتیبان SQL «${filename}» با موفقیت تهیه و دانلود شد.`);
+      return { filename, bytes: sizeBytes };
     },
     [notify]
   );
 
   const importBackup = useCallback(
-    (jsonText: string): boolean => {
+    (rawText: string): boolean => {
       try {
+        const jsonText = extractStoreStateJson(rawText);
         const parsed = JSON.parse(jsonText) as StoreState;
         if (
           !parsed ||
@@ -5761,20 +5895,29 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           !Array.isArray(parsed.invoices) ||
           !Array.isArray(parsed.transactions)
         ) {
-          notify('ساختار فایل پشتیبان نامعتبر است.', 'error');
+          notify('ساختار فایل پشتیبان (SQL یا JSON) نامعتبر است.', 'error');
           return false;
         }
         const nextState = hydrateParsedStoreState(parsed);
         setCorruptedData(null);
         setState(nextState);
-        notify('اطلاعات پشتیبان با موفقیت بازیابی شد.');
+        if (sqlAnyConnectedRef.current) {
+          enqueueFullSqlWorkspace(nextState, getOperatorName());
+          setSqlMetaTick((t) => t + 1);
+          if (navigator.onLine) {
+            void runSqlFlushInternal();
+          }
+          notify('اطلاعات پشتیبان بازیابی شد و در حال ذخیره در دیتابیس SQL است.');
+        } else {
+          notify('اطلاعات پشتیبان با موفقیت بازیابی شد.');
+        }
         return true;
       } catch {
-        notify('خطا در خواندن فایل پشتیبان.', 'error');
+        notify('خطا در خواندن فایل پشتیبان (SQL یا JSON).', 'error');
         return false;
       }
     },
-    [notify]
+    [getOperatorName, notify, runSqlFlushInternal]
   );
 
   const resetSampleData = useCallback(() => {
@@ -6232,19 +6375,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         sqlSync: (() => {
           void sqlMetaTick;
           const meta = getSqlSyncMetaSnapshot();
-          const useLegacyMeta = sqlLegacySessionRef.current;
           return {
             connected: sqlStatus.connected,
             engine: sqlStatus.engine,
             serverName: sqlStatus.serverName,
             databaseName: sqlStatus.databaseName,
-            pendingCount: useLegacyMeta ? meta.pendingCount : 0,
-            isSyncing: useLegacyMeta ? sqlIsSyncing : false,
+            pendingCount: sqlStatus.connected ? meta.pendingCount : 0,
+            isSyncing: sqlStatus.connected ? sqlIsSyncing : false,
             lastSyncAt: meta.lastSyncAt || sqlStatus.lastSyncAt || null,
-            lastError: useLegacyMeta ? sqlLastError || meta.lastError : null,
+            lastError: sqlStatus.connected ? sqlLastError || meta.lastError : null,
             recordsSyncedTotal: meta.recordsSyncedTotal,
           };
         })(),
+        pullAllFromSqlNow: async () => {
+          if (!sqlAnyConnectedRef.current) {
+            return { ok: false, totalRecords: 0, error: 'اتصال فعال به سرور SQL وجود ندارد.' };
+          }
+          const res = await hydrateFromSqlOnConnect(true);
+          if (res.ok) {
+            notify(`اطلاعات از دیتابیس SQL بارگذاری شد (${toPersianDigits(res.totalRecords)} رکورد).`);
+          } else if (res.error) {
+            notify(res.error, 'error');
+          }
+          return res;
+        },
         pushAllToSqlNow: async () => {
           if (!sqlStatusRef.current.connected) {
             return {

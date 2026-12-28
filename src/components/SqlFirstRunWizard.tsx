@@ -59,6 +59,7 @@ export const SqlFirstRunWizard: React.FC<SqlFirstRunWizardProps> = ({
         fullName: adminFullName.trim(),
         password: adminPassword,
       });
+      window.dispatchEvent(new CustomEvent('mizan:auth-changed'));
       setSuccessMsg(`حساب مدیر «${res.user.username}» با رمزنگاری scrypt ایجاد و فعال شد.`);
       setAdminPassword('');
       setAdminPasswordConfirm('');

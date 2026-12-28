@@ -5,6 +5,7 @@ import pg from 'pg';
 import {
   SQL_COLLECTION_TABLES,
   SQL_ENGINE_DEFAULTS,
+  SQL_SINGLETON_KEYS,
   type SqlBatchChange,
   type SqlConnectionStatus,
   type SqlDiagnosticError,
@@ -526,10 +527,10 @@ function extractSnapshotItems(
   for (const def of SQL_COLLECTION_TABLES) {
     const rawVal = snapshot[def.collectionKey];
     const items: Array<{ id: string; recordCode: string; payload: Record<string, unknown> }> = [];
-    if (def.collectionKey === 'settings' && rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
+    if (SQL_SINGLETON_KEYS.has(def.collectionKey) && rawVal && typeof rawVal === 'object' && !Array.isArray(rawVal)) {
       items.push({
         id: 'main',
-        recordCode: 'SETTINGS',
+        recordCode: def.collectionKey.toUpperCase(),
         payload: rawVal as Record<string, unknown>,
       });
     } else if (Array.isArray(rawVal)) {
@@ -1255,7 +1256,7 @@ export async function pullSnapshotFromSql(
       colKey: string,
       rows: Array<{ id: string; payload: unknown }>
     ) => {
-      if (colKey === 'settings') {
+      if (SQL_SINGLETON_KEYS.has(colKey)) {
         const main = rows.find((r) => r.id === 'main');
         if (main) {
           data[colKey] =

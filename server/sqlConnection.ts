@@ -1,5 +1,12 @@
 import sql from 'mssql';
-import { isPrivateOrLocalHost } from '../shared/sqlSchema.ts';
+import {
+  SQL_COLLECTION_TABLES,
+  SQL_SINGLETON_KEYS,
+  type SqlBatchChange,
+  type SqlDiagnosticError,
+  getTableDefByCollection,
+  isPrivateOrLocalHost,
+} from '../shared/sqlSchema.ts';
 import {
   type NormalizedSqlServerConfig,
   type PublicSqlServerConfig,
@@ -131,6 +138,288 @@ let activeBackupDrillService: BackupDrillService | null = null;
 let lastSchemaVersion = 0;
 let lastMigrations: AppliedMigrationRecord[] = [];
 let lastError: string | undefined;
+let lastActiveSqlSyncAt: string | null = null;
+const ensuredMirrorPools = new WeakSet<sql.ConnectionPool>();
+
+function extractMirrorRecordCode(payload: Record<string, unknown>): string {
+  const keys = [
+    'code',
+    'invoiceNumber',
+    'voucherNumber',
+    'transferNumber',
+    'checkNumber',
+    'serialNumber',
+    'shiftNumber',
+    'sku',
+    'title',
+  ];
+  for (const k of keys) {
+    if (typeof payload[k] === 'string' && payload[k]) {
+      return String(payload[k]).slice(0, 120);
+    }
+  }
+  return '';
+}
+
+export async function ensureMizanMirrorTables(pool: sql.ConnectionPool): Promise<void> {
+  if (ensuredMirrorPools.has(pool)) return;
+  await pool.request().query(`
+    IF OBJECT_ID(N'dbo.mizan_sync_meta', N'U') IS NULL
+    CREATE TABLE [dbo].[mizan_sync_meta] (
+      [meta_key] NVARCHAR(100) NOT NULL PRIMARY KEY,
+      [meta_value] NVARCHAR(MAX) NULL,
+      [updated_at] DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+    );
+  `);
+  for (const def of SQL_COLLECTION_TABLES) {
+    await pool.request().query(`
+      IF OBJECT_ID(N'dbo.${def.tableName}', N'U') IS NULL
+      CREATE TABLE [dbo].[${def.tableName}] (
+        [id] NVARCHAR(128) NOT NULL PRIMARY KEY,
+        [record_code] NVARCHAR(128) NULL,
+        [payload] NVARCHAR(MAX) NOT NULL,
+        [client_rev] BIGINT NOT NULL DEFAULT 1,
+        [updated_by] NVARCHAR(128) NULL,
+        [is_deleted] BIT NOT NULL DEFAULT 0,
+        [created_at] DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        [updated_at] DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+      );
+      IF NOT EXISTS (
+        SELECT 1 FROM sys.indexes
+        WHERE name = N'IX_${def.tableName}_updated'
+          AND object_id = OBJECT_ID(N'dbo.${def.tableName}')
+      )
+      CREATE INDEX [IX_${def.tableName}_updated] ON [dbo].[${def.tableName}] ([updated_at] DESC);
+    `);
+  }
+  ensuredMirrorPools.add(pool);
+}
+
+export async function syncChangesToActiveSqlPool(
+  changes: SqlBatchChange[]
+): Promise<{
+  ok: boolean;
+  applied: number;
+  lastSyncAt?: string;
+  database?: string;
+  server?: string;
+  error?: string;
+  diagnosis?: SqlDiagnosticError;
+}> {
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return {
+      ok: false,
+      applied: 0,
+      error: 'اتصال فعال به SQL Server برقرار نیست.',
+      diagnosis: {
+        code: 'NOT_CONNECTED',
+        title: 'اتصال فعال به سرور SQL وجود ندارد',
+        step: 'connect_server',
+        cause: 'ارتباط با SQL Server برقرار نیست.',
+        solutions: ['در بخش «اتصال به دیتابیس SQL» اتصال را بررسی و ذخیره کنید.'],
+      },
+    };
+  }
+
+  const safeChanges = changes
+    .filter((c) => c && getTableDefByCollection(c.collectionKey) && typeof c.recordId === 'string')
+    .slice(0, 500);
+
+  if (safeChanges.length === 0) {
+    return {
+      ok: true,
+      applied: 0,
+      lastSyncAt: lastActiveSqlSyncAt ?? undefined,
+      database: activeConfig.database,
+      server: activeConfig.server,
+    };
+  }
+
+  try {
+    await ensureMizanMirrorTables(activePool);
+    const tx = new sql.Transaction(activePool);
+    await tx.begin();
+    let applied = 0;
+    try {
+      for (const ch of safeChanges) {
+        const def = getTableDefByCollection(ch.collectionKey)!;
+        const id = ch.recordId.slice(0, 120);
+        const updatedBy = (ch.updatedBy || 'operator').slice(0, 120);
+        const req = new sql.Request(tx);
+        req.input('id', sql.NVarChar(128), id);
+        req.input('updated_by', sql.NVarChar(128), updatedBy);
+        if (ch.op === 'delete') {
+          await req.query(
+            `UPDATE [dbo].[${def.tableName}] SET is_deleted = 1, updated_by = @updated_by, updated_at = SYSUTCDATETIME() WHERE id = @id;`
+          );
+        } else if (ch.payload !== undefined) {
+          req.input('record_code', sql.NVarChar(128), extractMirrorRecordCode(ch.payload));
+          req.input('payload', sql.NVarChar(sql.MAX), JSON.stringify(ch.payload));
+          req.input('client_rev', sql.BigInt, Number(ch.clientRev) || 1);
+          await req.query(`
+            MERGE [dbo].[${def.tableName}] AS t
+            USING (SELECT @id AS id) AS s ON (t.id = s.id)
+            WHEN MATCHED THEN
+              UPDATE SET record_code = @record_code, payload = @payload, client_rev = @client_rev, is_deleted = 0, updated_by = @updated_by, updated_at = SYSUTCDATETIME()
+            WHEN NOT MATCHED THEN
+              INSERT (id, record_code, payload, client_rev, updated_by)
+              VALUES (@id, @record_code, @payload, @client_rev, @updated_by);
+          `);
+        }
+        applied += 1;
+      }
+
+      const nowIso = new Date().toISOString();
+      const metaReq = new sql.Request(tx);
+      metaReq.input('metaKey', sql.NVarChar(100), 'last_sync_at');
+      metaReq.input('metaValue', sql.NVarChar(sql.MAX), nowIso);
+      await metaReq.query(`
+        MERGE [dbo].[mizan_sync_meta] AS t
+        USING (SELECT @metaKey AS meta_key) AS s ON (t.meta_key = s.meta_key)
+        WHEN MATCHED THEN
+          UPDATE SET meta_value = @metaValue, updated_at = SYSUTCDATETIME()
+        WHEN NOT MATCHED THEN
+          INSERT (meta_key, meta_value) VALUES (@metaKey, @metaValue);
+      `);
+
+      await tx.commit();
+      lastActiveSqlSyncAt = nowIso;
+      return {
+        ok: true,
+        applied,
+        lastSyncAt: nowIso,
+        database: activeConfig.database,
+        server: activeConfig.server,
+      };
+    } catch (innerErr) {
+      await tx.rollback().catch(() => {});
+      throw innerErr;
+    }
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return {
+      ok: false,
+      applied: 0,
+      error: safe.message,
+      diagnosis: {
+        code: safe.code,
+        title: 'خطا در ذخیره اطلاعات در SQL Server',
+        step: 'verify_schema',
+        cause: safe.message,
+        solutions: [
+          'از برقراری اتصال SQL Server و مجوز نوشتن کاربر روی جداول dbo.mizan_* مطمئن شوید.',
+        ],
+        rawMessage: safe.message,
+      },
+    };
+  }
+}
+
+export async function pullSnapshotFromActiveSqlPool(): Promise<{
+  ok: boolean;
+  data?: Record<string, unknown>;
+  rowCounts?: Record<string, number>;
+  totalRecords?: number;
+  lastSyncAt?: string | null;
+  database?: string;
+  server?: string;
+  error?: string;
+  diagnosis?: SqlDiagnosticError;
+}> {
+  if (!activePool || !activePool.connected || !activeConfig) {
+    return {
+      ok: false,
+      error: 'اتصال فعال به SQL Server برقرار نیست.',
+      diagnosis: {
+        code: 'NOT_CONNECTED',
+        title: 'اتصال فعال به سرور SQL وجود ندارد',
+        step: 'connect_server',
+        cause: 'ارتباط با SQL Server برقرار نیست.',
+        solutions: ['در بخش «اتصال به دیتابیس SQL» اتصال را بررسی کنید.'],
+      },
+    };
+  }
+
+  try {
+    await ensureMizanMirrorTables(activePool);
+    const data: Record<string, unknown> = {};
+    const rowCounts: Record<string, number> = {};
+    let totalRecords = 0;
+
+    for (const def of SQL_COLLECTION_TABLES) {
+      const res = await activePool
+        .request()
+        .query(`SELECT id, payload FROM [dbo].[${def.tableName}] WHERE is_deleted = 0;`);
+      const rows = (res.recordset || []) as Array<{ id: string; payload: unknown }>;
+      if (SQL_SINGLETON_KEYS.has(def.collectionKey)) {
+        const main = rows.find((r) => r.id === 'main');
+        if (main) {
+          try {
+            data[def.collectionKey] =
+              typeof main.payload === 'string' ? JSON.parse(main.payload) : main.payload;
+            rowCounts[def.collectionKey] = 1;
+            totalRecords += 1;
+          } catch {
+            rowCounts[def.collectionKey] = 0;
+          }
+        } else {
+          rowCounts[def.collectionKey] = 0;
+        }
+      } else {
+        const parsed = rows
+          .map((r) => {
+            try {
+              return typeof r.payload === 'string' ? JSON.parse(r.payload) : r.payload;
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean);
+        data[def.collectionKey] = parsed;
+        rowCounts[def.collectionKey] = parsed.length;
+        totalRecords += parsed.length;
+      }
+    }
+
+    let lastSyncAt: string | null = lastActiveSqlSyncAt;
+    try {
+      const metaRes = await activePool
+        .request()
+        .query(`SELECT meta_value FROM [dbo].[mizan_sync_meta] WHERE meta_key = N'last_sync_at';`);
+      const val = metaRes.recordset[0]?.meta_value;
+      if (typeof val === 'string' && val.trim()) {
+        lastSyncAt = val.trim();
+        lastActiveSqlSyncAt = lastSyncAt;
+      }
+    } catch {
+      // ignore
+    }
+
+    return {
+      ok: true,
+      data,
+      rowCounts,
+      totalRecords,
+      lastSyncAt,
+      database: activeConfig.database,
+      server: activeConfig.server,
+    };
+  } catch (err) {
+    const safe = sanitizeSqlErrorMessage(err, activeConfig.password, activeConfig.host);
+    return {
+      ok: false,
+      error: safe.message,
+      diagnosis: {
+        code: safe.code,
+        title: 'خطا در بازیابی اطلاعات از SQL Server',
+        step: 'verify_schema',
+        cause: safe.message,
+        solutions: ['اتصال SQL Server و سلامت جداول dbo.mizan_* را بررسی کنید.'],
+        rawMessage: safe.message,
+      },
+    };
+  }
+}
 
 function buildMssqlConfig(
   cfg: NormalizedSqlServerConfig,
@@ -861,6 +1150,7 @@ export async function initializeSqlServerAndMigrate(
       new MssqlGovernanceStore(nextPool, sql)
     );
     await runMasterMigrations(nextPool, sql).catch(() => undefined);
+    await ensureMizanMirrorTables(nextPool).catch(() => undefined);
     activeCompanyProvisioningService = new CompanyProvisioningService({
       store: new MssqlCompanyRegistryStore(nextPool, sql),
       provisioner: new MssqlDatabaseProvisioner(sql),
@@ -922,6 +1212,7 @@ export async function bootSqlServerFromSavedConfig(): Promise<void> {
       new MssqlGovernanceStore(pool, sql)
     );
     await runMasterMigrations(pool, sql).catch(() => undefined);
+    await ensureMizanMirrorTables(pool).catch(() => undefined);
     activeCompanyProvisioningService = new CompanyProvisioningService({
       store: new MssqlCompanyRegistryStore(pool, sql),
       provisioner: new MssqlDatabaseProvisioner(sql),
@@ -1063,6 +1354,17 @@ const VERIFIED_TABLE_LIST: readonly string[] = [
   'audit_logs',
   'error_logs',
   'mizan_write_verify_test',
+  'mizan_invoices',
+  'mizan_journal_vouchers',
+  'mizan_transactions',
+  'mizan_checks',
+  'mizan_contacts',
+  'mizan_products',
+  'mizan_reminders',
+  'mizan_warehouses',
+  'mizan_stock_movements',
+  'mizan_settings',
+  'mizan_document_counters',
 ];
 
 export async function getSqlTableRowCounts(): Promise<{
@@ -1267,6 +1569,29 @@ const SQL_RESET_DELETE_ORDER: readonly string[] = [
   'document_counters',
 ];
 
+const SQL_MIRROR_TABLES_BY_RESET_CATEGORY: Partial<Record<ResetCategoryId, readonly string[]>> = {
+  invoices: ['mizan_invoices'],
+  journalVouchers: ['mizan_journal_vouchers'],
+  transactions: ['mizan_transactions'],
+  checks: ['mizan_checks'],
+  inventoryVouchers: ['mizan_inventory_vouchers'],
+  warehouseTransfers: ['mizan_warehouse_transfers'],
+  stockMovements: ['mizan_stock_movements'],
+  stocktakingSessions: ['mizan_stocktaking_sessions'],
+  cashierShifts: ['mizan_cashier_shifts'],
+  productionOrders: ['mizan_production_orders'],
+  productionBoms: ['mizan_production_boms'],
+  wordpressOrders: ['mizan_wordpress_orders'],
+  invoiceAuditLogs: ['mizan_invoice_audit_logs'],
+  networkEvents: ['mizan_network_events'],
+  contacts: ['mizan_contacts'],
+  products: ['mizan_products'],
+  financialAccounts: ['mizan_financial_accounts'],
+  warehouses: ['mizan_warehouses'],
+  accounts: ['mizan_accounts'],
+  documentCounters: ['mizan_document_counters'],
+};
+
 const IMMUTABLE_TRIGGERS_BY_TABLE: Record<string, readonly string[]> = {
   invoices: ['TR_invoices_no_delete', 'TR_invoices_immutable'],
   journal_vouchers: ['TR_journal_vouchers_no_delete', 'TR_journal_vouchers_immutable'],
@@ -1312,7 +1637,15 @@ export async function resetSelectedSqlData(
   }
 
   const orderedTables = SQL_RESET_DELETE_ORDER.filter((t) => tablesToClear.has(t));
-  if (orderedTables.length === 0) {
+  const mirrorTablesToClear = new Set<string>();
+  for (const id of categories) {
+    const mirrorList = SQL_MIRROR_TABLES_BY_RESET_CATEGORY[id];
+    if (mirrorList) {
+      for (const mt of mirrorList) mirrorTablesToClear.add(mt);
+    }
+  }
+  const orderedMirrorTables = Array.from(mirrorTablesToClear);
+  if (orderedTables.length === 0 && orderedMirrorTables.length === 0) {
     return { ok: true, categories, deletedByTable: {}, totalDeleted: 0 };
   }
 
@@ -1357,6 +1690,16 @@ export async function resetSelectedSqlData(
           ? delRes.rowsAffected.reduce((a, b) => a + b, 0)
           : 0;
         deletedByTable[table] = count;
+        totalDeleted += count;
+      }
+
+      for (const mirrorTable of orderedMirrorTables) {
+        if (!existingTables.has(mirrorTable)) continue;
+        const delRes = await new sql.Request(tx).query(`DELETE FROM dbo.[${mirrorTable}];`);
+        const count = Array.isArray(delRes.rowsAffected)
+          ? delRes.rowsAffected.reduce((a, b) => a + b, 0)
+          : 0;
+        deletedByTable[mirrorTable] = count;
         totalDeleted += count;
       }
 
