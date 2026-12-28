@@ -2283,6 +2283,7 @@ const StoreWorkspace: React.FC = () => {
                     key={`${settingsInitialTab}-${settingsJumpKey}`}
                     initialTab={settingsInitialTab}
                     onOpenBackupModal={() => setBackupModalOpen(true)}
+                    onNavigate={navigateToTab}
                   />
                 );
                 break;

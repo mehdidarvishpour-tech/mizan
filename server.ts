@@ -101,7 +101,11 @@ import type { DocumentCommitInput } from './server/documentCommitService.ts';
 import sql from 'mssql';
 import { ErrorLogService } from './server/errorLogService.ts';
 import { classifyAndBuildMizanError } from './shared/mizanErrors.ts';
-import { parseSmartInvoiceInput } from './server/aiSmartEntry.ts';
+import {
+  getAiServiceStatus,
+  parseSmartInvoiceInput,
+  testAiServiceConnection,
+} from './server/aiSmartEntry.ts';
 import { BotStore } from './server/botStore.ts';
 import { BotManager } from './server/botManager.ts';
 import { buildBotExcelTemplateBuffer } from './server/botExcel.ts';
@@ -1784,6 +1788,64 @@ app.post('/api/ai/parse-invoice-input', async (req: AuthedRequest, res) => {
     return;
   }
   res.json({ ok: true, data: result.data });
+});
+
+app.get('/api/ai/status', async (req: AuthedRequest, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sqlStatus = await getSqlServerStatus().catch(() => null);
+  const authService = getActiveAuthService();
+  if (sqlStatus?.configured && sqlStatus?.connected && sqlStatus?.hasAdmin && authService) {
+    const token = extractAuthTokenFromRequest(req);
+    const verified = await authService.verifyToken(token).catch(() => null);
+    if (!verified) {
+      res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        error: 'برای مشاهده وضعیت سرویس هوش مصنوعی ابتدا وارد سیستم شوید.',
+      });
+      return;
+    }
+    req.mizanUser = verified.user;
+  }
+  res.json({ ok: true, status: getAiServiceStatus() });
+});
+
+app.post('/api/ai/test', async (req: AuthedRequest, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  const sqlStatus = await getSqlServerStatus().catch(() => null);
+  const authService = getActiveAuthService();
+  if (sqlStatus?.configured && sqlStatus?.connected && sqlStatus?.hasAdmin && authService) {
+    const token = extractAuthTokenFromRequest(req);
+    const verified = await authService.verifyToken(token).catch(() => null);
+    if (!verified) {
+      res.status(401).json({
+        ok: false,
+        code: 'UNAUTHORIZED',
+        error: 'برای تست اتصال هوش مصنوعی ابتدا وارد سیستم شوید.',
+      });
+      return;
+    }
+    if (!verified.user.isAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: 'فقط مدیر سیستم مجاز به اجرای تست اتصال سرویس هوش مصنوعی است.',
+      });
+      return;
+    }
+    req.mizanUser = verified.user;
+  }
+  const result = await testAiServiceConnection();
+  if (!result.ok) {
+    res.status(result.status).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json({ ok: true, model: result.model, latencyMs: result.latencyMs });
 });
 
 // Protect all remaining /api/* endpoints with server-side authentication

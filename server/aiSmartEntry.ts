@@ -101,6 +101,66 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedAiClient;
 }
 
+export interface AiServiceStatus {
+  configured: boolean;
+  provider: string;
+  envVarName: 'GEMINI_API_KEY';
+  model: string;
+  maxFileMb: number;
+  supportedModes: Array<'voice' | 'photo' | 'pdf' | 'text'>;
+}
+
+export function getAiServiceStatus(): AiServiceStatus {
+  const apiKey = process.env['GEMINI_API_KEY']?.trim();
+  const configured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+  return {
+    configured,
+    provider: 'Google Gemini Interactions API',
+    envVarName: 'GEMINI_API_KEY',
+    model: 'gemini-helium',
+    maxFileMb: 10,
+    supportedModes: ['voice', 'photo', 'pdf', 'text'],
+  };
+}
+
+export async function testAiServiceConnection(): Promise<
+  { ok: true; model: string; latencyMs: number } | { ok: false; status: number; error: string }
+> {
+  const ai = getGeminiClient();
+  if (!ai) {
+    return {
+      ok: false,
+      status: 503,
+      error:
+        'کلید GEMINI_API_KEY روی سرور تنظیم نشده است. آن را در بخش Settings > Secrets یا فایل .env سرور اضافه کرده و سرور را مجدداً راه‌اندازی کنید.',
+    };
+  }
+  const startedAt = Date.now();
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      input: 'Reply with OK.',
+      generation_config: { thinking_level: 'low' },
+      store: false,
+    });
+    if (!interaction.output_text?.trim()) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'پاسخ خالی از سرویس هوش مصنوعی دریافت شد.',
+      };
+    }
+    return {
+      ok: true,
+      model: 'gemini-helium',
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    return { ok: false, status: mapped.status, error: mapped.message };
+  }
+}
+
 function normalizeMimeType(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   return raw.split(';')[0].trim().toLowerCase();

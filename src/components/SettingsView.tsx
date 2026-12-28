@@ -43,6 +43,7 @@ import { GithubUpdateSettingsPanel } from './AppUpdateManager';
 import { StoreLogoControl } from './StoreLogoControl';
 import { PrintLayoutsStudio } from './PrintLayoutsStudio';
 import { SystemQaBotPanel } from './SystemQaBotPanel';
+import { AiServicesGuidePanel } from './AiServicesGuidePanel';
 
 export type SettingsTab =
   | 'sales'
@@ -56,6 +57,7 @@ export type SettingsTab =
   | 'sms'
   | 'backup'
   | 'data_maintenance'
+  | 'ai_services'
   | 'qa_bot'
   | 'sql_database'
   | 'updates'
@@ -73,6 +75,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'sms', label: 'تنظیمات پیامک' },
   { id: 'backup', label: 'پشتیبان‌گیری و فضای ابری' },
   { id: 'data_maintenance', label: 'خام کردن و تست دیتابیس' },
+  { id: 'ai_services', label: 'هوش مصنوعی و راهنمای API' },
   { id: 'qa_bot', label: 'ربات تست خودکار سیستم' },
   { id: 'sql_database', label: 'دیتابیس SQL (نصب خودکار)' },
   { id: 'updates', label: 'آپدیت از گیت‌هاب' },
@@ -126,11 +129,13 @@ const ToggleRow: React.FC<ToggleRowProps> = ({ title, description, checked, onCh
 interface SettingsViewProps {
   initialTab?: SettingsTab;
   onOpenBackupModal?: () => void;
+  onNavigate?: (tab: 'purchases' | 'sales' | 'bot_integration') => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   initialTab = 'sales',
   onOpenBackupModal,
+  onNavigate,
 }) => {
   const { state, updateSettings, exportBackup, importBackup, resetSampleData, notify } = useStore();
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -2066,6 +2071,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         )}
 
+        {/* 9.5 هوش مصنوعی و راهنمای API */}
+        {activeTab === 'ai_services' && (
+          <div className="p-6">
+            <AiServicesGuidePanel onNavigate={onNavigate} />
+          </div>
+        )}
+
         {/* 9.6 ربات تست خودکار تمامی مراحل سیستم */}
         {activeTab === 'qa_bot' && (
           <div className="p-6">
@@ -2220,6 +2232,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* Shared Save Footer */}
         {activeTab !== 'sql_database' &&
           activeTab !== 'data_maintenance' &&
+          activeTab !== 'ai_services' &&
           activeTab !== 'qa_bot' &&
           activeTab !== 'updates' && (
           <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
