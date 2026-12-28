@@ -10,6 +10,8 @@ const ALLOWED_IMAGE_MIMES = new Set([
   'image/heif',
 ]);
 
+const ALLOWED_DOCUMENT_MIMES = new Set(['application/pdf']);
+
 const ALLOWED_AUDIO_MIMES = new Set([
   'audio/webm',
   'audio/mp4',
@@ -46,7 +48,7 @@ export interface AiCatalogContact {
 }
 
 export interface AiSmartEntryRequest {
-  mode: 'voice' | 'photo' | 'text';
+  mode: 'voice' | 'photo' | 'pdf' | 'text';
   invoiceType: 'sale' | 'purchase';
   mimeType?: string;
   dataBase64?: string;
@@ -61,6 +63,9 @@ export interface AiParsedInvoiceItem {
   quantity: number;
   unit: string | null;
   unitPrice: number | null;
+  lineDiscount: number | null;
+  barcode: string | null;
+  sku: string | null;
   confidence: 'high' | 'medium' | 'low';
   matchReason: string | null;
 }
@@ -69,7 +74,11 @@ export interface AiSmartEntryResult {
   transcriptOrSummary: string;
   contactId: string | null;
   contactNameHint: string | null;
+  supplierInvoiceNumber: string | null;
+  rawInvoiceDate: string | null;
   discountAmount: number | null;
+  taxAmount: number | null;
+  totalAmount: number | null;
   notes: string | null;
   items: AiParsedInvoiceItem[];
 }
@@ -109,7 +118,7 @@ const RESPONSE_SCHEMA = {
   properties: {
     transcriptOrSummary: {
       type: 'string',
-      description: 'متن پیاده‌سازی‌شده ویس یا خلاصه کوتاه تصویر/رسید/لیست به فارسی.',
+      description: 'متن پیاده‌سازی‌شده ویس یا خلاصه کوتاه تصویر/PDF فاکتور/رسید به فارسی.',
     },
     contactId: {
       type: ['string', 'null'],
@@ -117,11 +126,27 @@ const RESPONSE_SCHEMA = {
     },
     contactNameHint: {
       type: ['string', 'null'],
-      description: 'نام مشتری یا فروشنده شنیده‌شده/دیده‌شده اگر در فهرست نبود یا برای تأیید.',
+      description: 'نام مشتری یا فروشنده/تأمین‌کننده خوانده‌شده اگر در فهرست نبود یا برای تأیید.',
+    },
+    supplierInvoiceNumber: {
+      type: ['string', 'null'],
+      description: 'شماره یا سریال فاکتور تأمین‌کننده چاپ‌شده روی سند، وگرنه null.',
+    },
+    rawInvoiceDate: {
+      type: ['string', 'null'],
+      description: 'تاریخ چاپ‌شده روی فاکتور (مثلاً ۱۴۰۵/۱۰/۰۸ یا 2026-12-28)، وگرنه null.',
     },
     discountAmount: {
       type: ['number', 'null'],
-      description: 'مبلغ تخفیف کل به تومان در صورت ذکر در ویس یا تصویر، وگرنه null.',
+      description: 'مبلغ تخفیف کل فاکتور به تومان در صورت ذکر، وگرنه null.',
+    },
+    taxAmount: {
+      type: ['number', 'null'],
+      description: 'مبلغ مالیات و عوارض ارزش افزوده به تومان در صورت ذکر، وگرنه null.',
+    },
+    totalAmount: {
+      type: ['number', 'null'],
+      description: 'جمع کل قابل پرداخت چاپ‌شده روی فاکتور به تومان در صورت ذکر، وگرنه null.',
     },
     notes: {
       type: ['string', 'null'],
@@ -138,7 +163,7 @@ const RESPONSE_SCHEMA = {
           },
           rawName: {
             type: 'string',
-            description: 'نام کالا یا شرح قلم همان‌طور که در صدا/تصویر بوده است.',
+            description: 'نام کالا یا شرح قلم همان‌طور که در صدا/تصویر/PDF بوده است.',
           },
           quantity: {
             type: 'number',
@@ -150,7 +175,19 @@ const RESPONSE_SCHEMA = {
           },
           unitPrice: {
             type: ['number', 'null'],
-            description: 'قیمت واحد به تومان فقط اگر در صدا یا تصویر صریحاً ذکر شده باشد، وگرنه null.',
+            description: 'قیمت واحد به تومان فقط اگر در صدا/تصویر/PDF صریحاً ذکر شده باشد، وگرنه null.',
+          },
+          lineDiscount: {
+            type: ['number', 'null'],
+            description: 'مبلغ تخفیف همین ردیف به تومان در صورت درج، وگرنه null.',
+          },
+          barcode: {
+            type: ['string', 'null'],
+            description: 'بارکد قلم در صورت درج روی فاکتور، وگرنه null.',
+          },
+          sku: {
+            type: ['string', 'null'],
+            description: 'کد کالا در فاکتور تأمین‌کننده در صورت درج، وگرنه null.',
           },
           confidence: {
             type: 'string',
@@ -162,11 +199,33 @@ const RESPONSE_SCHEMA = {
             description: 'دلیل کوتاه تطابق مثلاً بارکد، نام دقیق یا شباهت نام.',
           },
         },
-        required: ['productId', 'rawName', 'quantity', 'unit', 'unitPrice', 'confidence', 'matchReason'],
+        required: [
+          'productId',
+          'rawName',
+          'quantity',
+          'unit',
+          'unitPrice',
+          'lineDiscount',
+          'barcode',
+          'sku',
+          'confidence',
+          'matchReason',
+        ],
       },
     },
   },
-  required: ['transcriptOrSummary', 'contactId', 'contactNameHint', 'discountAmount', 'notes', 'items'],
+  required: [
+    'transcriptOrSummary',
+    'contactId',
+    'contactNameHint',
+    'supplierInvoiceNumber',
+    'rawInvoiceDate',
+    'discountAmount',
+    'taxAmount',
+    'totalAmount',
+    'notes',
+    'items',
+  ],
 } as const;
 
 function sanitizeCatalog(raw: unknown): AiCatalogProduct[] {
@@ -218,15 +277,16 @@ function buildSystemInstruction(invoiceType: 'sale' | 'purchase'): string {
   const modeLabel = invoiceType === 'sale' ? 'فروش' : 'خرید';
   return [
     `شما دستیار دقیق استخراج اطلاعات فاکتور ${modeLabel} برای نرم‌افزار حسابداری فروشگاهی «میزان» هستید.`,
-    'ورودی ممکن است فایل صوتی فارسی (ویس صندوقدار یا مشتری)، تصویر (رسید/فاکتور کاغذی، لیست خرید دست‌نویس، برچسب قیمت، عکس خود کالا یا بارکد)، یا متن کوتاه باشد.',
+    'ورودی ممکن است فایل صوتی فارسی، تصویر (فاکتور/رسید کاغذی، لیست خرید دست‌نویس، برچسب قیمت، بارکد)، فایل PDF فاکتور تأمین‌کننده، یا متن کوتاه باشد.',
     'وظایف شما:',
-    '1. تمام اقلام کالا را با تعداد و واحد دقیق استخراج کنید. اعداد فارسی/عربی و گفتاری مثل «دو تا»، «یک و نیم کیلو»، «سه بسته»، «نیم کیلو» را به عدد اعشاری یا صحیح تبدیل کنید.',
-    '2. هر قلم را با فهرست کاتالوگ ارائه‌شده تطبیق دهید (بر اساس بارکد دقیق، کد کالا، کد PLU، نام دقیق یا نزدیک‌ترین نام واقعی). فقط در صورت تطابق منطقی productId را از کاتالوگ بردارید؛ اگر کالایی در کاتالوگ نیست، productId را null بگذارید تا کاربر انتخاب کند.',
-    '3. برای عکس بارکد، اعداد بارکد را بخوانید و با فیلد barcode / alternateBarcodes / sku کاتالوگ تطبیق دهید.',
-    '4. مبالغ و قیمت واحد را فقط در صورتی پر کنید که صریحاً در صدا یا تصویر آمده باشند. اگر مبلغ صریحاً به «ریال» ذکر/چاپ شده است، بر 10 تقسیم کنید تا به «تومان» تبدیل شود. اگر واحد ذکر نشده و با قیمت کاتالوگ یک‌دهم تفاوت ندارد، همان تومان را نگه دارید.',
-    '5. اگر نام مشتری/فروشنده در صدا یا تصویر ذکر شده، آن را با فهرست طرف‌حساب‌ها تطبیق دهید (contactId) و نام خوانده‌شده را در contactNameHint قرار دهید.',
-    '6. هیچ اطلاعات ساختگی یا خیالی اضافه نکنید. اگر صدا یا تصویر خالی یا ناخوانا است، آرایه items را خالی برگردانید و علت را در transcriptOrSummary بنویسید.',
-    '7. فقط JSON معتبر مطابق schema برگردانید.',
+    '1. تمام اقلام جدول فاکتور را با نام/شرح دقیق، تعداد، واحد، فی واحد، تخفیف ردیف (lineDiscount)، بارکد و کد کالا (در صورت درج) استخراج کنید. اعداد فارسی/عربی را به عدد استاندارد تبدیل کنید.',
+    '2. هر قلم را با فهرست کاتالوگ ارائه‌شده تطبیق دهید (بر اساس بارکد دقیق، کد کالا، کد PLU، نام دقیق یا نزدیک‌ترین نام واقعی). فقط در صورت تطابق منطقی productId را از کاتالوگ بردارید؛ اگر کالایی در کاتالوگ نیست، productId را null بگذارید تا کاربر انتخاب یا ایجاد کند.',
+    '3. اگر فاکتور خرید از تأمین‌کننده است، شماره فاکتور (supplierInvoiceNumber)، تاریخ فاکتور (rawInvoiceDate)، تخفیف کل (discountAmount)، مالیات و عوارض ارزش افزوده (taxAmount) و جمع کل قابل پرداخت (totalAmount) را نیز دقیق استخراج کنید.',
+    '4. برای عکس بارکد، اعداد بارکد را بخوانید و با فیلد barcode / alternateBarcodes / sku کاتالوگ تطبیق دهید.',
+    '5. اگر مبلغ صریحاً به «ریال» ذکر/چاپ شده است، تمام مبالغ (قیمت واحد، تخفیف ردیف، تخفیف کل، مالیات و جمع کل) را بر 10 تقسیم کنید تا به «تومان» تبدیل شوند. اگر واحد ذکر نشده و با قیمت کاتالوگ هم‌مقیاس است، همان تومان را نگه دارید.',
+    '6. نام مشتری/فروشنده/تأمین‌کننده را با فهرست طرف‌حساب‌ها تطبیق دهید (contactId) و نام خوانده‌شده را در contactNameHint قرار دهید.',
+    '7. هیچ اطلاعات ساختگی یا خیالی اضافه نکنید. اگر فایل خالی یا ناخوانا است، آرایه items را خالی برگردانید و علت را در transcriptOrSummary بنویسید.',
+    '8. فقط JSON معتبر مطابق schema برگردانید.',
   ].join('\n');
 }
 
@@ -275,9 +335,15 @@ export async function parseSmartInvoiceInput(
     };
   }
 
-  const mode = payload.mode === 'voice' || payload.mode === 'photo' || payload.mode === 'text' ? payload.mode : null;
+  const mode =
+    payload.mode === 'voice' ||
+    payload.mode === 'photo' ||
+    payload.mode === 'pdf' ||
+    payload.mode === 'text'
+      ? payload.mode
+      : null;
   if (!mode) {
-    return { ok: false, status: 400, error: 'نوع ورودی نامعتبر است (voice، photo یا text).' };
+    return { ok: false, status: 400, error: 'نوع ورودی نامعتبر است (voice، photo، pdf یا text).' };
   }
 
   const invoiceType: 'sale' | 'purchase' = payload.invoiceType === 'purchase' ? 'purchase' : 'sale';
@@ -301,6 +367,21 @@ export async function parseSmartInvoiceInput(
         ok: false,
         status: 413,
         error: 'حجم تصویر بیش از حد مجاز است (حداکثر ۱۰ مگابایت).',
+      };
+    }
+  } else if (mode === 'pdf') {
+    if (!dataBase64 || !ALLOWED_DOCUMENT_MIMES.has(mimeType)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'فایل PDF ارسال‌نشده یا فرمت آن معتبر نیست.',
+      };
+    }
+    if (dataBase64.length > MAX_MEDIA_BASE64_LENGTH) {
+      return {
+        ok: false,
+        status: 413,
+        error: 'حجم فایل PDF بیش از حد مجاز است (حداکثر ۱۰ مگابایت).',
       };
     }
   } else if (mode === 'voice') {
@@ -349,9 +430,11 @@ export async function parseSmartInvoiceInput(
       : 'فهرست طرف‌حساب‌ها: خالی',
     mode === 'voice'
       ? 'لطفاً فایل صوتی پیوست را پیاده‌سازی کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت بیان) و طرف‌حساب را استخراج کنید.'
-      : mode === 'photo'
-        ? 'لطفاً تصویر پیوست (لیست خرید، فاکتور/رسید، برچسب قیمت، بارکد یا عکس کالا) را تحلیل کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت درج) و طرف‌حساب را استخراج کنید.'
-        : 'لطفاً متن بالا را تحلیل کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت ذکر) و طرف‌حساب را استخراج کنید.',
+      : mode === 'pdf'
+        ? 'لطفاً فایل PDF فاکتور پیوست را با دقت بررسی کرده و تمام اقلام (نام، تعداد، واحد، قیمت واحد، تخفیف ردیف، بارکد/کد کالا)، تأمین‌کننده، شماره و تاریخ فاکتور، تخفیف کل، مالیات و جمع کل قابل پرداخت را استخراج کنید.'
+        : mode === 'photo'
+          ? 'لطفاً تصویر پیوست (فاکتور تأمین‌کننده، رسید، لیست خرید، برچسب قیمت، بارکد یا عکس کالا) را تحلیل کرده و تمام اقلام، قیمت‌ها، تخفیف‌ها، مالیات، شماره/تاریخ فاکتور، جمع کل و طرف‌حساب را استخراج کنید.'
+          : 'لطفاً متن بالا را تحلیل کرده و اقلام فاکتور، تعداد، واحد، قیمت (در صورت ذکر) و طرف‌حساب را استخراج کنید.',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -359,6 +442,7 @@ export async function parseSmartInvoiceInput(
   const inputBlocks: Array<
     | { type: 'text'; text: string }
     | { type: 'image'; mime_type: string; data: string }
+    | { type: 'document'; mime_type: string; data: string }
     | { type: 'audio'; mime_type: string; data: string }
   > = [];
 
@@ -366,6 +450,12 @@ export async function parseSmartInvoiceInput(
     inputBlocks.push({
       type: 'image',
       mime_type: mimeType === 'image/jpg' ? 'image/jpeg' : mimeType,
+      data: dataBase64,
+    });
+  } else if (mode === 'pdf') {
+    inputBlocks.push({
+      type: 'document',
+      mime_type: 'application/pdf',
       data: dataBase64,
     });
   } else if (mode === 'voice') {
@@ -432,12 +522,24 @@ export async function parseSmartInvoiceInput(
               : validProductId
                 ? 'medium'
                 : 'low';
+          const rawLineDisc =
+            o.lineDiscount === null || o.lineDiscount === undefined ? null : Number(o.lineDiscount);
+          const lineDiscount =
+            rawLineDisc !== null && Number.isFinite(rawLineDisc) && rawLineDisc > 0
+              ? Math.round(rawLineDisc)
+              : null;
           return {
             productId: validProductId,
             rawName,
             quantity,
             unit: typeof o.unit === 'string' && o.unit.trim() ? o.unit.trim() : null,
             unitPrice,
+            lineDiscount,
+            barcode:
+              typeof o.barcode === 'string' && o.barcode.trim()
+                ? o.barcode.trim().slice(0, 64)
+                : null,
+            sku: typeof o.sku === 'string' && o.sku.trim() ? o.sku.trim().slice(0, 64) : null,
             confidence: validProductId ? conf : 'low',
             matchReason:
               typeof o.matchReason === 'string' && o.matchReason.trim() ? o.matchReason.trim() : null,
@@ -448,12 +550,14 @@ export async function parseSmartInvoiceInput(
       const candidateContactId = typeof parsed.contactId === 'string' ? parsed.contactId.trim() : null;
       const validContactId =
         candidateContactId && contactIdSet.has(candidateContactId) ? candidateContactId : null;
-      const rawDiscount =
-        parsed.discountAmount === null || parsed.discountAmount === undefined
-          ? null
-          : Number(parsed.discountAmount);
-      const discountAmount =
-        rawDiscount !== null && Number.isFinite(rawDiscount) && rawDiscount > 0 ? Math.round(rawDiscount) : null;
+      const toOptPositiveInt = (val: unknown): number | null => {
+        if (val === null || val === undefined || val === '') return null;
+        const n = Number(val);
+        return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+      };
+      const discountAmount = toOptPositiveInt(parsed.discountAmount);
+      const taxAmount = toOptPositiveInt(parsed.taxAmount);
+      const totalAmount = toOptPositiveInt(parsed.totalAmount);
 
       return {
         ok: true,
@@ -465,7 +569,17 @@ export async function parseSmartInvoiceInput(
             typeof parsed.contactNameHint === 'string' && parsed.contactNameHint.trim()
               ? parsed.contactNameHint.trim()
               : null,
+          supplierInvoiceNumber:
+            typeof parsed.supplierInvoiceNumber === 'string' && parsed.supplierInvoiceNumber.trim()
+              ? parsed.supplierInvoiceNumber.trim().slice(0, 80)
+              : null,
+          rawInvoiceDate:
+            typeof parsed.rawInvoiceDate === 'string' && parsed.rawInvoiceDate.trim()
+              ? parsed.rawInvoiceDate.trim().slice(0, 40)
+              : null,
           discountAmount,
+          taxAmount,
+          totalAmount,
           notes: typeof parsed.notes === 'string' && parsed.notes.trim() ? parsed.notes.trim() : null,
           items,
         },

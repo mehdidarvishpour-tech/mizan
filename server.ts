@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
@@ -2737,14 +2738,100 @@ app.get('/api/bot/drafts/:id/attachment', (req: AuthedRequest, res) => {
     return;
   }
   const safeMime = att.mimeType || 'application/octet-stream';
-  const isImage = ['image/jpeg', 'image/png', 'image/webp'].includes(safeMime.toLowerCase());
+  const isInlineSafe = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(
+    safeMime.toLowerCase()
+  );
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Type', safeMime);
   res.setHeader(
     'Content-Disposition',
-    `${isImage ? 'inline' : 'attachment'}; filename="${att.fileName.replace(/["\r\n]/g, '_')}"`
+    `${isInlineSafe ? 'inline' : 'attachment'}; filename="${att.fileName.replace(/["\r\n]/g, '_')}"`
   );
   res.sendFile(att.path);
+});
+
+app.post('/api/bot/drafts/:id/parse-invoice', async (req: AuthedRequest, res) => {
+  try {
+    const user = req.mizanUser!;
+    const draft = botStore.getDraftById(req.params.id);
+    if (!draft) {
+      res.status(404).json({ ok: false, error: 'پیش‌نویس ربات یافت نشد.' });
+      return;
+    }
+    if (!canUserAccessDraftType(user, draft.type)) {
+      res.status(403).json({ ok: false, error: 'شما مجوز پردازش این پیش‌نویس را ندارید.' });
+      return;
+    }
+    const att = botStore.getDraftAttachmentInfo(draft.id);
+    if (!att) {
+      res.status(404).json({ ok: false, error: 'فایل پیوستی (عکس یا PDF) برای این پیش‌نویس یافت نشد.' });
+      return;
+    }
+    const lowerMime = (att.mimeType || '').split(';')[0].trim().toLowerCase();
+    const isPdf = lowerMime === 'application/pdf' || /\.pdf$/i.test(att.fileName);
+    const resolvedMime = isPdf
+      ? 'application/pdf'
+      : lowerMime === 'image/jpg'
+        ? 'image/jpeg'
+        : lowerMime;
+    const allowedMimes = new Set([
+      'image/jpeg',
+      'image/png',
+      'image/webp',
+      'image/gif',
+      'image/heic',
+      'image/heif',
+      'application/pdf',
+    ]);
+    if (!allowedMimes.has(resolvedMime)) {
+      res.status(400).json({
+        ok: false,
+        error: 'فرمت فایل پیوست ربات پشتیبانی نمی‌شود (فقط عکس JPG/PNG/WEBP یا PDF مجاز است).',
+      });
+      return;
+    }
+    const stat = fs.statSync(att.path);
+    const maxBytes = 10 * 1024 * 1024;
+    if (stat.size > maxBytes) {
+      res.status(413).json({
+        ok: false,
+        error: 'حجم فایل پیوست بیش از حد مجاز (۱۰ مگابایت) است.',
+      });
+      return;
+    }
+    const dataBase64 = fs.readFileSync(att.path).toString('base64');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const textInput =
+      typeof body.textInput === 'string' && body.textInput.trim()
+        ? body.textInput.trim()
+        : draft.payload?.caption || draft.payload?.notes || undefined;
+    const result = await parseSmartInvoiceInput({
+      mode: isPdf ? 'pdf' : 'photo',
+      invoiceType: 'purchase',
+      mimeType: resolvedMime,
+      dataBase64,
+      textInput,
+      catalog: Array.isArray(body.catalog) ? body.catalog : [],
+      contacts: Array.isArray(body.contacts) ? body.contacts : [],
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({
+      ok: true,
+      data: result.data,
+      draft,
+      attachmentMeta: {
+        fileName: att.fileName,
+        mimeType: resolvedMime,
+        sizeBytes: stat.size,
+      },
+    });
+  } catch (err) {
+    console.error('[Bot Parse Invoice Error]:', err);
+    res.status(500).json({ ok: false, error: 'خطای داخلی در پردازش فایل فاکتور ربات رخ داد.' });
+  }
 });
 
 app.patch('/api/bot/drafts/:id', (req: AuthedRequest, res) => {

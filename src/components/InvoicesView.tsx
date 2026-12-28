@@ -4,6 +4,7 @@ import {
   Check,
   Clock,
   Eye,
+  FileText,
   History,
   ImagePlus,
   Mic,
@@ -74,6 +75,10 @@ import {
 } from './SmartMediaEntryModal';
 import { ProductEditorModal } from './ProductEditorModal';
 import { UnknownBarcodeModal } from './UnknownBarcodeModal';
+import {
+  SupplierInvoiceImportModal,
+  type SupplierInvoiceApplyPayload,
+} from './SupplierInvoiceImportModal';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -170,6 +175,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [builderError, setBuilderError] = useState('');
   const [smartMediaOpen, setSmartMediaOpen] = useState(false);
   const [smartMediaMode, setSmartMediaMode] = useState<SmartMediaMode>('voice');
+  const [supplierImportOpen, setSupplierImportOpen] = useState(false);
   const [productEditorOpen, setProductEditorOpen] = useState(false);
   const [createInitialBarcode, setCreateInitialBarcode] = useState('');
   const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
@@ -962,14 +968,26 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               ))}
             </div>
 
-            <button
-              type="button"
-              onClick={() => openNewInvoiceBuilder(null)}
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{isSale ? 'صدور فاکتور فروش' : 'ثبت فاکتور خرید'}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!isSale && (
+                <button
+                  type="button"
+                  onClick={() => setSupplierImportOpen(true)}
+                  className="inline-flex items-center justify-center gap-2 px-3.5 py-2 text-sm font-medium text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-4 h-4" />
+                  <span>ثبت از عکس / PDF / بله</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => openNewInvoiceBuilder(null)}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium text-white bg-teal-700 hover:bg-teal-800 rounded-lg transition-colors whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-4 h-4" />
+                <span>{isSale ? 'صدور فاکتور فروش' : 'ثبت فاکتور خرید'}</span>
+              </button>
+            </div>
           </div>
 
           {/* Enhanced search & Jalali date range + method filters */}
@@ -1580,6 +1598,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   <ImagePlus className="w-3.5 h-3.5" />
                   <span>ورود با عکس</span>
                 </button>
+                {!isSale && (
+                  <button
+                    type="button"
+                    onClick={() => setSupplierImportOpen(true)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-teal-800 bg-teal-50 border border-teal-200 hover:bg-teal-100 rounded-md transition-colors"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>عکس / PDF / بله</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -2509,6 +2537,94 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           setCreateInitialBarcode('');
         }}
       />
+
+      {/* Supplier Purchase Invoice Import Modal (Image / PDF / Bale Bot) */}
+      {!isSale && (
+        <SupplierInvoiceImportModal
+          open={supplierImportOpen}
+          products={state.products}
+          contacts={eligibleContacts}
+          onClose={() => setSupplierImportOpen(false)}
+          onCreateProduct={(data) => addProduct(data)}
+          onCreateContact={(data) =>
+            addContact({
+              name: data.name,
+              phone: data.phone,
+              role: 'seller',
+              address: data.address || undefined,
+              nationalId: data.nationalId || undefined,
+              notes: data.notes || undefined,
+              openingBalance: 0,
+            })
+          }
+          onApply={(payload: SupplierInvoiceApplyPayload) => {
+            const wasClosed = !builderOpen;
+            if (wasClosed) {
+              setEditingInvoiceId(null);
+              setDate(todayISODate());
+              setActiveMode('simple');
+              setSettlementMode(state.settings.defaultPurchaseSettlement ?? 'full');
+              setPartialPaid('');
+              setPaymentMethod('bank_transfer');
+              setBuilderError('');
+              setSerialDrafts({});
+              setExpandedVariantUids({});
+              setQuickContactOpen(false);
+              setCustomerSearch('');
+              setCustomerDropdownOpen(false);
+              setProductQuery('');
+              setProductDropdownOpen(false);
+              setTaxPercent(
+                state.settings.taxEnabled !== false ? state.settings.defaultTaxPercent ?? 0 : 0
+              );
+              setDraftAttachments(payload.attachment ? [payload.attachment] : []);
+              setLines(
+                payload.items.map((item, idx) => ({
+                  uid: `ln-sup-${Date.now()}-${idx}`,
+                  productId: item.product.id,
+                  quantity: item.quantity,
+                  unitPrice: item.unitPrice,
+                  lineDiscount: item.lineDiscount,
+                }))
+              );
+              setContactId(payload.contactId || eligibleContacts[0]?.id || '');
+              setDiscount(String(payload.discountAmount || 0));
+              setNotes(payload.notes || '');
+              setBuilderOpen(true);
+            } else {
+              setLines((prev) => [
+                ...prev,
+                ...payload.items.map((item, idx) => ({
+                  uid: `ln-sup-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+                  productId: item.product.id,
+                  quantity: item.quantity,
+                  unitPrice: item.unitPrice,
+                  lineDiscount: item.lineDiscount,
+                })),
+              ]);
+              if (payload.contactId) setContactId(payload.contactId);
+              if (payload.discountAmount > 0) {
+                setDiscount(String(payload.discountAmount));
+              }
+              if (payload.notes) {
+                setNotes((prev) =>
+                  prev.trim() ? `${prev.trim()} · ${payload.notes}` : payload.notes
+                );
+              }
+              if (payload.attachment) {
+                setDraftAttachments((prev) => [...prev, payload.attachment!]);
+              }
+            }
+            if (payload.taxPercent !== null && payload.taxPercent > 0) {
+              setTaxPercent(payload.taxPercent);
+            }
+            setScanFeedback({
+              tone: 'success',
+              text: `${toPersianDigits(payload.items.length)} قلم از «${payload.sourceLabel}» پس از بررسی در فاکتور خرید درج شد. اکنون می‌توانید تسویه و ثبت نهایی را ادامه دهید.`,
+            });
+          }}
+        />
+      )}
     </div>
   );
 };

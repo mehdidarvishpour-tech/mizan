@@ -93,7 +93,7 @@ function buildMainMenuMarkup(user: BotLinkedUserRecord): BotReplyMarkup {
 
   const row3: BotInlineButton[] = [];
   if (canUserAccessDraftType(user, 'receipt_image')) {
-    row3.push({ text: '📷 ثبت تصویر رسید', callback_data: 'menu:receipt_image' });
+    row3.push({ text: '📷 تصویر/PDF فاکتور و رسید', callback_data: 'menu:receipt_image' });
   }
   if (canUserInquireStock(user)) {
     row3.push({ text: '📦 استعلام موجودی و قیمت', callback_data: 'menu:stock_inquiry' });
@@ -598,8 +598,15 @@ export class BotWorkflowEngine {
       return;
     }
 
-    // Handle receipt image upload (photo or image/pdf document)
-    if (msg.photo?.length || (msg.document && session.flow === 'receipt_img_wait')) {
+    // Handle receipt/supplier invoice upload (photo or image/pdf document directly or inside flow)
+    const isInvoiceOrReceiptDoc = Boolean(
+      msg.document &&
+        (session.flow === 'receipt_img_wait' ||
+          msg.document.mime_type === 'application/pdf' ||
+          (msg.document.mime_type || '').startsWith('image/') ||
+          /\.(pdf|jpe?g|png|webp)$/i.test(msg.document.file_name || ''))
+    );
+    if (msg.photo?.length || isInvoiceOrReceiptDoc) {
       await this.handleReceiptImageUpload(client, update, chatId, senderId, senderName, user, session);
       return;
     }
@@ -930,9 +937,19 @@ export class BotWorkflowEngine {
     const photoArr = msg.photo;
     const fileId = photoArr?.length ? photoArr[photoArr.length - 1].file_id : msg.document?.file_id;
     const origName = msg.document?.file_name || 'receipt.jpg';
-    const mimeType = msg.document?.mime_type || 'image/jpeg';
+    const rawMime = (msg.document?.mime_type || '').toLowerCase().trim();
+    const isPdfDoc = rawMime === 'application/pdf' || /\.pdf$/i.test(origName);
+    const mimeType = isPdfDoc
+      ? 'application/pdf'
+      : rawMime.startsWith('image/')
+        ? rawMime
+        : /\.png$/i.test(origName)
+          ? 'image/png'
+          : /\.webp$/i.test(origName)
+            ? 'image/webp'
+            : 'image/jpeg';
     if (!fileId) {
-      await client.sendMessage({ chatId, text: 'فایل تصویری معتبر یافت نشد.' });
+      await client.sendMessage({ chatId, text: 'فایل تصویری یا PDF معتبر یافت نشد.' });
       return;
     }
     const fileInfo = await client.getFile(fileId);
@@ -941,6 +958,14 @@ export class BotWorkflowEngine {
       return;
     }
     const content = await client.downloadFile(fileInfo.file_path);
+    const maxBytes = 10 * 1024 * 1024;
+    if (content.length > maxBytes) {
+      await client.sendMessage({
+        chatId,
+        text: '⛔ حجم فایل بیش از ۱۰ مگابایت است. لطفاً فایل کم‌حجم‌تر یا تصویر واضح‌تری ارسال کنید.',
+      });
+      return;
+    }
     const relPath = this.store.saveAttachmentBuffer(content, origName);
     session.pendingDraftAttachment = {
       relPath,
@@ -963,11 +988,12 @@ export class BotWorkflowEngine {
       );
       return;
     }
+    const label = isPdfDoc ? 'فایل PDF فاکتور' : 'تصویر فاکتور/رسید';
     await client.sendMessage({
       chatId,
-      text: '📎 تصویر رسید دریافت شد. مبلغ یا توضیح کوتاهی وارد کنید (یا دکمه «ثبت بدون توضیح» را بزنید):',
+      text: `📎 ${label} دریافت شد. نام تأمین‌کننده یا توضیح کوتاهی بنویسید (یا دکمه زیر را بزنید؛ سپس در نرم‌افزار از بخش «فاکتور خرید ← عکس / PDF / بله» قابل استخراج و ثبت است):`,
       replyMarkup: buildCancelKeyboard([
-        { text: '✅ ثبت تصویر رسید', callback_data: 'img:submit_empty' },
+        { text: '✅ ثبت پیش‌نویس فایل', callback_data: 'img:submit_empty' },
       ]),
     });
   }
