@@ -161,6 +161,311 @@ function extractMirrorRecordCode(payload: Record<string, unknown>): string {
   return '';
 }
 
+const NORMALIZED_MASTER_ORDER: Record<string, number> = {
+  branches: 1,
+  warehouses: 2,
+  contacts: 3,
+  products: 4,
+  financialAccounts: 5,
+};
+
+function safeText(val: unknown, maxLen: number): string {
+  return String(val ?? '').trim().slice(0, maxLen);
+}
+
+function safeNullableText(val: unknown, maxLen: number): string | null {
+  const s = safeText(val, maxLen);
+  return s ? s : null;
+}
+
+function safeNum(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function mapContactRoleToSql(role: unknown): 'customer' | 'supplier' | 'both' | 'staff' {
+  const r = String(role ?? '').trim().toLowerCase();
+  if (r === 'buyer' || r === 'customer') return 'customer';
+  if (r === 'seller' || r === 'supplier') return 'supplier';
+  if (r === 'staff') return 'staff';
+  return 'both';
+}
+
+function mapFinancialAccountTypeToSql(
+  t: unknown
+): 'cash' | 'pos_bank' | 'card_to_card_bank' {
+  const v = String(t ?? '').trim().toLowerCase();
+  if (v === 'pos_bank' || v === 'card_to_card_bank') return v;
+  return 'cash';
+}
+
+async function resolveSafeBranchIdForWarehouse(
+  pool: sql.ConnectionPool,
+  preferredBranchId?: string | null
+): Promise<string> {
+  if (preferredBranchId) {
+    const chk = pool.request();
+    chk.input('bid', sql.NVarChar(64), preferredBranchId);
+    const res = await chk.query('SELECT id FROM dbo.branches WHERE id = @bid;');
+    if (res.recordset.length > 0) return String(res.recordset[0].id);
+  }
+  const anyRes = await pool
+    .request()
+    .query('SELECT TOP 1 id FROM dbo.branches ORDER BY is_default DESC, is_active DESC, id ASC;');
+  if (anyRes.recordset.length > 0) return String(anyRes.recordset[0].id);
+
+  const fallbackId = 'br-main';
+  const ins = pool.request();
+  ins.input('id', sql.NVarChar(64), fallbackId);
+  ins.input('code', sql.NVarChar(32), 'BR-01');
+  ins.input('name', sql.NVarChar(160), 'شعبه مرکزی');
+  await ins.query(`
+    IF NOT EXISTS (SELECT 1 FROM dbo.branches WHERE id = @id)
+    BEGIN
+      DECLARE @finalCode NVARCHAR(32) = @code;
+      IF EXISTS (SELECT 1 FROM dbo.branches WHERE code = @finalCode)
+        SET @finalCode = N'BR-' + RIGHT(@id, 6);
+      INSERT INTO dbo.branches (id, code, name, is_default, is_active)
+      VALUES (@id, @finalCode, @name, 1, 1);
+    END
+  `);
+  return fallbackId;
+}
+
+async function upsertNormalizedMasterRow(
+  pool: sql.ConnectionPool,
+  collectionKey: string,
+  recordId: string,
+  payload: Record<string, unknown> | undefined,
+  op: SqlBatchChange['op']
+): Promise<void> {
+  const id = safeText(recordId, 64);
+  if (!id) return;
+
+  if (collectionKey === 'branches') {
+    if (op === 'delete') {
+      const req = pool.request();
+      req.input('id', sql.NVarChar(64), id);
+      await req.query('UPDATE dbo.branches SET is_active = 0, updated_at = SYSUTCDATETIME() WHERE id = @id;');
+      return;
+    }
+    if (!payload) return;
+    const rawCode = safeText(payload.code, 24) || `BR-${id.slice(-6)}`;
+    const req = pool.request();
+    req.input('id', sql.NVarChar(64), id);
+    req.input('code', sql.NVarChar(32), rawCode);
+    req.input('altCode', sql.NVarChar(32), `${rawCode.slice(0, 25)}-${id.slice(-4)}`);
+    req.input('name', sql.NVarChar(160), safeText(payload.name, 160) || 'شعبه');
+    req.input('address', sql.NVarChar(400), safeNullableText(payload.address, 400));
+    req.input('phone', sql.NVarChar(64), safeNullableText(payload.phone, 64));
+    req.input('isDefault', sql.Bit, payload.isMain || payload.isDefault ? 1 : 0);
+    req.input('isActive', sql.Bit, payload.isActive === false ? 0 : 1);
+    await req.query(`
+      IF EXISTS (SELECT 1 FROM dbo.branches WHERE id = @id)
+        UPDATE dbo.branches
+        SET name = @name, address = @address, phone = @phone, is_default = @isDefault, is_active = @isActive, updated_at = SYSUTCDATETIME()
+        WHERE id = @id;
+      ELSE
+      BEGIN
+        DECLARE @c NVARCHAR(32) = @code;
+        IF EXISTS (SELECT 1 FROM dbo.branches WHERE code = @c) SET @c = @altCode;
+        IF NOT EXISTS (SELECT 1 FROM dbo.branches WHERE code = @c)
+          INSERT INTO dbo.branches (id, code, name, address, phone, is_default, is_active)
+          VALUES (@id, @c, @name, @address, @phone, @isDefault, @isActive);
+      END
+    `);
+    return;
+  }
+
+  if (collectionKey === 'warehouses') {
+    if (op === 'delete') {
+      const req = pool.request();
+      req.input('id', sql.NVarChar(64), id);
+      await req.query('UPDATE dbo.warehouses SET is_active = 0, updated_at = SYSUTCDATETIME() WHERE id = @id;');
+      return;
+    }
+    if (!payload) return;
+    const branchId = await resolveSafeBranchIdForWarehouse(
+      pool,
+      safeNullableText(payload.branchId, 64)
+    );
+    const rawCode = safeText(payload.code, 24) || `WH-${id.slice(-6)}`;
+    const req = pool.request();
+    req.input('id', sql.NVarChar(64), id);
+    req.input('branchId', sql.NVarChar(64), branchId);
+    req.input('code', sql.NVarChar(32), rawCode);
+    req.input('altCode', sql.NVarChar(32), `${rawCode.slice(0, 25)}-${id.slice(-4)}`);
+    req.input('name', sql.NVarChar(160), safeText(payload.name, 160) || 'انبار');
+    req.input('warehouseType', sql.NVarChar(32), safeText(payload.type, 32) || 'main');
+    req.input('isDefault', sql.Bit, payload.isDefault ? 1 : 0);
+    req.input('isActive', sql.Bit, payload.isActive === false ? 0 : 1);
+    await req.query(`
+      IF EXISTS (SELECT 1 FROM dbo.warehouses WHERE id = @id)
+        UPDATE dbo.warehouses
+        SET branch_id = @branchId, name = @name, warehouse_type = @warehouseType, is_default = @isDefault, is_active = @isActive, updated_at = SYSUTCDATETIME()
+        WHERE id = @id;
+      ELSE
+      BEGIN
+        DECLARE @c NVARCHAR(32) = @code;
+        IF EXISTS (SELECT 1 FROM dbo.warehouses WHERE code = @c) SET @c = @altCode;
+        IF NOT EXISTS (SELECT 1 FROM dbo.warehouses WHERE code = @c)
+          INSERT INTO dbo.warehouses (id, branch_id, code, name, warehouse_type, is_default, is_active)
+          VALUES (@id, @branchId, @c, @name, @warehouseType, @isDefault, @isActive);
+      END
+    `);
+    return;
+  }
+
+  if (collectionKey === 'contacts') {
+    if (op === 'delete') {
+      const req = pool.request();
+      req.input('id', sql.NVarChar(64), id);
+      await req.query('UPDATE dbo.contacts SET is_active = 0, updated_at = SYSUTCDATETIME() WHERE id = @id;');
+      return;
+    }
+    if (!payload) return;
+    const rawCode = safeText(payload.code, 24) || `C-${id.slice(-6)}`;
+    const req = pool.request();
+    req.input('id', sql.NVarChar(64), id);
+    req.input('code', sql.NVarChar(32), rawCode);
+    req.input('altCode', sql.NVarChar(32), `${rawCode.slice(0, 25)}-${id.slice(-4)}`);
+    req.input('fullName', sql.NVarChar(200), safeText(payload.name ?? payload.fullName, 200) || 'طرف‌حساب');
+    req.input('contactType', sql.NVarChar(24), mapContactRoleToSql(payload.role ?? payload.contactType));
+    req.input('phone', sql.NVarChar(64), safeNullableText(payload.phone, 64));
+    req.input('mobile', sql.NVarChar(64), safeNullableText(payload.mobile ?? payload.phone, 64));
+    req.input('nationalId', sql.NVarChar(32), safeNullableText(payload.nationalId, 32));
+    req.input('address', sql.NVarChar(500), safeNullableText(payload.address, 500));
+    req.input('openingBalance', sql.Decimal(19, 0), Math.round(safeNum(payload.openingBalance, 0)));
+    await req.query(`
+      IF EXISTS (SELECT 1 FROM dbo.contacts WHERE id = @id)
+        UPDATE dbo.contacts
+        SET full_name = @fullName, contact_type = @contactType, phone = @phone, mobile = @mobile,
+            national_id = @nationalId, address = @address, opening_balance = @openingBalance,
+            is_active = 1, updated_at = SYSUTCDATETIME()
+        WHERE id = @id;
+      ELSE
+      BEGIN
+        DECLARE @c NVARCHAR(32) = @code;
+        IF EXISTS (SELECT 1 FROM dbo.contacts WHERE code = @c) SET @c = @altCode;
+        IF NOT EXISTS (SELECT 1 FROM dbo.contacts WHERE code = @c)
+          INSERT INTO dbo.contacts (id, code, full_name, contact_type, phone, mobile, national_id, address, opening_balance, is_active)
+          VALUES (@id, @c, @fullName, @contactType, @phone, @mobile, @nationalId, @address, @openingBalance, 1);
+      END
+    `);
+    return;
+  }
+
+  if (collectionKey === 'products') {
+    if (op === 'delete') {
+      const req = pool.request();
+      req.input('id', sql.NVarChar(64), id);
+      await req.query('UPDATE dbo.products SET is_active = 0, updated_at = SYSUTCDATETIME() WHERE id = @id;');
+      return;
+    }
+    if (!payload) return;
+    const rawSku = safeText(payload.sku, 54) || `P-${id.slice(-8)}`;
+    const req = pool.request();
+    req.input('id', sql.NVarChar(64), id);
+    req.input('sku', sql.NVarChar(64), rawSku);
+    req.input('altSku', sql.NVarChar(64), `${rawSku.slice(0, 56)}-${id.slice(-5)}`);
+    req.input('barcode', sql.NVarChar(64), safeNullableText(payload.barcode, 64));
+    req.input('name', sql.NVarChar(220), safeText(payload.name, 220) || 'کالا');
+    req.input('category', sql.NVarChar(120), safeText(payload.category, 120) || 'عمومی');
+    req.input('unit', sql.NVarChar(40), safeText(payload.unit, 40) || 'عدد');
+    req.input('purchasePrice', sql.Decimal(19, 0), Math.max(0, Math.round(safeNum(payload.purchasePrice, 0))));
+    req.input('salePrice', sql.Decimal(19, 0), Math.max(0, Math.round(safeNum(payload.salePrice, 0))));
+    req.input('stock', sql.Decimal(19, 4), safeNum(payload.stock, 0));
+    req.input('minStock', sql.Decimal(19, 4), Math.max(0, safeNum(payload.minStock, 0)));
+    req.input('isActive', sql.Bit, payload.isActive === false ? 0 : 1);
+    await req.query(`
+      IF EXISTS (SELECT 1 FROM dbo.products WHERE id = @id)
+        UPDATE dbo.products
+        SET barcode = @barcode, name = @name, category = @category, unit = @unit,
+            purchase_price = @purchasePrice, sale_price = @salePrice,
+            stock = @stock, min_stock = @minStock, is_active = @isActive, updated_at = SYSUTCDATETIME()
+        WHERE id = @id;
+      ELSE
+      BEGIN
+        DECLARE @s NVARCHAR(64) = @sku;
+        IF EXISTS (SELECT 1 FROM dbo.products WHERE sku = @s) SET @s = @altSku;
+        IF NOT EXISTS (SELECT 1 FROM dbo.products WHERE sku = @s)
+          INSERT INTO dbo.products (id, sku, barcode, name, category, unit, purchase_price, sale_price, stock, min_stock, is_active)
+          VALUES (@id, @s, @barcode, @name, @category, @unit, @purchasePrice, @salePrice, @stock, @minStock, @isActive);
+      END
+    `);
+    return;
+  }
+
+  if (collectionKey === 'financialAccounts') {
+    if (op === 'delete') {
+      const req = pool.request();
+      req.input('id', sql.NVarChar(64), id);
+      await req.query('UPDATE dbo.financial_accounts SET is_active = 0, updated_at = SYSUTCDATETIME() WHERE id = @id;');
+      return;
+    }
+    if (!payload) return;
+    const rawCode = safeText(payload.code, 24) || `FA-${id.slice(-6)}`;
+    const req = pool.request();
+    req.input('id', sql.NVarChar(64), id);
+    req.input('code', sql.NVarChar(32), rawCode);
+    req.input('altCode', sql.NVarChar(32), `${rawCode.slice(0, 25)}-${id.slice(-4)}`);
+    req.input('name', sql.NVarChar(160), safeText(payload.name, 160) || 'صندوق/بانک');
+    req.input('accountType', sql.NVarChar(32), mapFinancialAccountTypeToSql(payload.type));
+    req.input('bankName', sql.NVarChar(120), safeNullableText(payload.bankName, 120));
+    req.input('accountNumber', sql.NVarChar(80), safeNullableText(payload.accountNumber, 80));
+    req.input('isActive', sql.Bit, payload.isActive === false ? 0 : 1);
+    await req.query(`
+      IF EXISTS (SELECT 1 FROM dbo.financial_accounts WHERE id = @id)
+        UPDATE dbo.financial_accounts
+        SET name = @name, account_type = @accountType, bank_name = @bankName,
+            account_number = @accountNumber, is_active = @isActive, updated_at = SYSUTCDATETIME()
+        WHERE id = @id;
+      ELSE
+      BEGIN
+        DECLARE @c NVARCHAR(32) = @code;
+        IF EXISTS (SELECT 1 FROM dbo.financial_accounts WHERE code = @c) SET @c = @altCode;
+        IF NOT EXISTS (SELECT 1 FROM dbo.financial_accounts WHERE code = @c)
+          INSERT INTO dbo.financial_accounts (id, code, name, account_type, bank_name, account_number, is_active)
+          VALUES (@id, @c, @name, @accountType, @bankName, @accountNumber, @isActive);
+      END
+    `);
+  }
+}
+
+async function backfillNormalizedMasterTables(pool: sql.ConnectionPool): Promise<void> {
+  const specs: Array<{ collectionKey: string; tableName: string; targetTable: string }> = [
+    { collectionKey: 'branches', tableName: 'mizan_branches', targetTable: 'branches' },
+    { collectionKey: 'warehouses', tableName: 'mizan_warehouses', targetTable: 'warehouses' },
+    { collectionKey: 'contacts', tableName: 'mizan_contacts', targetTable: 'contacts' },
+    { collectionKey: 'products', tableName: 'mizan_products', targetTable: 'products' },
+    { collectionKey: 'financialAccounts', tableName: 'mizan_financial_accounts', targetTable: 'financial_accounts' },
+  ];
+  for (const spec of specs) {
+    try {
+      const res = await pool.request().query(`
+        IF OBJECT_ID(N'dbo.${spec.tableName}', N'U') IS NOT NULL
+          AND OBJECT_ID(N'dbo.${spec.targetTable}', N'U') IS NOT NULL
+          SELECT m.id, m.payload
+          FROM [dbo].[${spec.tableName}] m
+          LEFT JOIN [dbo].[${spec.targetTable}] t ON t.id = m.id
+          WHERE m.is_deleted = 0 AND t.id IS NULL;
+      `);
+      const rows = (res.recordset || []) as Array<{ id?: string; payload?: string }>;
+      for (const row of rows) {
+        if (!row.id || !row.payload) continue;
+        try {
+          const parsed = JSON.parse(String(row.payload)) as Record<string, unknown>;
+          await upsertNormalizedMasterRow(pool, spec.collectionKey, String(row.id), parsed, 'upsert');
+        } catch {
+          // Best-effort backfill per row
+        }
+      }
+    } catch {
+      // Best-effort backfill per table
+    }
+  }
+}
+
 export async function ensureMizanMirrorTables(pool: sql.ConnectionPool): Promise<void> {
   if (ensuredMirrorPools.has(pool)) return;
   await pool.request().query(`
@@ -192,6 +497,7 @@ export async function ensureMizanMirrorTables(pool: sql.ConnectionPool): Promise
       CREATE INDEX [IX_${def.tableName}_updated] ON [dbo].[${def.tableName}] ([updated_at] DESC);
     `);
   }
+  await backfillNormalizedMasterTables(pool).catch(() => undefined);
   ensuredMirrorPools.add(pool);
 }
 
@@ -283,6 +589,29 @@ export async function syncChangesToActiveSqlPool(
       `);
 
       await tx.commit();
+
+      // Mirror master collections into normalized relational dbo.* tables (parent-first, best-effort)
+      const masterChanges = safeChanges
+        .filter((c) => c.collectionKey in NORMALIZED_MASTER_ORDER)
+        .sort(
+          (a, b) =>
+            (NORMALIZED_MASTER_ORDER[a.collectionKey] ?? 99) -
+            (NORMALIZED_MASTER_ORDER[b.collectionKey] ?? 99)
+        );
+      for (const ch of masterChanges) {
+        try {
+          await upsertNormalizedMasterRow(
+            activePool,
+            ch.collectionKey,
+            ch.recordId,
+            ch.payload,
+            ch.op
+          );
+        } catch {
+          // Non-fatal: mirror row is safely persisted; DocumentCommitService also promotes lazily
+        }
+      }
+
       lastActiveSqlSyncAt = nowIso;
       return {
         ok: true,

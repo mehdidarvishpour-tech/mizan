@@ -12,6 +12,7 @@ import {
   Mic,
   Minimize2,
   Minus,
+  PackagePlus,
   PauseCircle,
   Plus,
   Printer,
@@ -42,6 +43,8 @@ import {
   type SmartMediaApplyPayload,
   type SmartMediaMode,
 } from './SmartMediaEntryModal';
+import { ProductEditorModal } from './ProductEditorModal';
+import { UnknownBarcodeModal } from './UnknownBarcodeModal';
 
 const QUICK_PIN_STORAGE_KEY = 'mizan_hyper_quick_products_v1';
 const PARKED_CARTS_STORAGE_KEY = 'mizan_hyper_parked_carts_v1';
@@ -150,7 +153,14 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
   onSuccess,
   onCancel,
 }) => {
-  const { state, createInvoice, addContact, notify } = useStore();
+  const {
+    state,
+    createInvoice,
+    addContact,
+    addProduct: createStoreProduct,
+    updateProduct,
+    notify,
+  } = useStore();
   const s = state.settings;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const barcodeInputRef = useRef<HTMLInputElement | null>(null);
@@ -179,6 +189,9 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
 
   // Main cart & catalog state
   const [scanText, setScanText] = useState('');
+  const [productEditorOpen, setProductEditorOpen] = useState(false);
+  const [createInitialBarcode, setCreateInitialBarcode] = useState('');
+  const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
   const [activeCategory, setActiveCategory] = useState<string>('quick');
   const [cart, setCart] = useState<HyperCartItem[]>([]);
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
@@ -337,7 +350,8 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
         return false;
       }
 
-      const unitPrice = typeof priceOverride === 'number' ? priceOverride : product.salePrice;
+      const unitPrice =
+        typeof priceOverride === 'number' ? priceOverride : Number(product.salePrice) || 0;
       if (playSound) playTone('ok');
 
       setCart((prev) => {
@@ -529,6 +543,8 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
     if (res.ok) {
       setScanText('');
       focusBarcode();
+    } else if (res.label === 'کالا با این بارکد یافت نشد' && res.code) {
+      setUnknownBarcode(res.code);
     }
   };
 
@@ -1085,6 +1101,19 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
               >
                 <ImagePlus className="w-4 h-4 text-amber-700" />
                 <span className="hidden md:inline">عکس</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateInitialBarcode('');
+                  setProductEditorOpen(true);
+                }}
+                title="ایجاد کالای جدید"
+                aria-label="ایجاد کالای جدید"
+                className="inline-flex items-center gap-1 px-2.5 sm:px-3 py-3 text-xs font-extrabold text-teal-900 bg-teal-50 border border-teal-200 hover:bg-teal-100 active:scale-[0.98] rounded-xl transition-transform whitespace-nowrap shrink-0"
+              >
+                <PackagePlus className="w-4 h-4 text-teal-700" />
+                <span className="hidden lg:inline">کالای جدید</span>
               </button>
             </form>
 
@@ -1778,6 +1807,55 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
             if (s.hyperBeepOnScan !== false) playTone('error');
             setError('موجودی اقلام انتخاب‌شده به اتمام رسیده است.');
           }
+        }}
+      />
+
+      {/* Unrecognized Barcode Modal */}
+      <UnknownBarcodeModal
+        open={Boolean(unknownBarcode)}
+        barcode={unknownBarcode ?? ''}
+        products={state.products}
+        onClose={() => {
+          setUnknownBarcode(null);
+          focusBarcode();
+        }}
+        onCreateNew={(bc) => {
+          setUnknownBarcode(null);
+          setCreateInitialBarcode(bc);
+          setProductEditorOpen(true);
+        }}
+        onAssignToProduct={(product, bc) => {
+          const existing = product.alternateBarcodes ?? [];
+          const nextAlts =
+            bc && bc !== product.barcode && !existing.includes(bc)
+              ? [...existing, bc]
+              : existing;
+          if (nextAlts !== existing) {
+            updateProduct(product.id, { alternateBarcodes: nextAlts });
+          }
+          setUnknownBarcode(null);
+          setScanText('');
+          addProduct(product, 1);
+          focusBarcode();
+        }}
+      />
+
+      {/* Quick Create Product Modal */}
+      <ProductEditorModal
+        open={productEditorOpen}
+        onClose={() => {
+          setProductEditorOpen(false);
+          setCreateInitialBarcode('');
+          focusBarcode();
+        }}
+        editingProduct={null}
+        suggestedSku={`P-${1001 + state.products.length}`}
+        initialBarcode={createInitialBarcode}
+        onSave={(data) => {
+          const created = createStoreProduct(data);
+          setCreateInitialBarcode('');
+          setScanText('');
+          addProduct(created, 1);
         }}
       />
     </div>

@@ -11,6 +11,7 @@ export type MizanErrorCode =
   | 'PERMISSION_DENIED'
   | 'CONCURRENCY_CONFLICT'
   | 'DISK_OR_DB_FULL'
+  | 'PRODUCT_NOT_FOUND'
   | 'UNKNOWN_ERROR';
 
 export interface MizanErrorCatalogEntry {
@@ -224,6 +225,20 @@ export const MIZAN_ERROR_CATALOG: Record<MizanErrorCode, MizanErrorCatalogEntry>
     retryable: true,
     editable: false,
   },
+  PRODUCT_NOT_FOUND: {
+    code: 'PRODUCT_NOT_FOUND',
+    displayCode: 'MZN-PRD-404',
+    title: 'کالای فاکتور در دیتابیس SQL یافت نشد',
+    defaultStage: 'ثبت فاکتور و اقلام',
+    cause: 'یکی از کالاهای انتخاب‌شده در فاکتور هنوز در جدول کالاهای SQL Server همگام‌سازی نشده یا حذف شده است.',
+    steps: [
+      'چند لحظه صبر کنید تا همگام‌سازی خودکار با SQL Server کامل شود و سپس «تلاش دوباره» را بزنید.',
+      'در صورت تکرار، کالا را از بخش «انبار و کالاها» باز کنید و یک‌بار ذخیره نمایید.',
+      'داده‌های فرم فاکتور شما محفوظ است؛ پس از همگام‌سازی دوباره ثبت کنید.',
+    ],
+    retryable: true,
+    editable: true,
+  },
   UNKNOWN_ERROR: {
     code: 'UNKNOWN_ERROR',
     displayCode: 'MZN-UNK-999',
@@ -302,6 +317,8 @@ export function detectErrorCode(
   if (hint === 'ETIMEDOUT' || hint === 'TIMEOUT') return 'REQUEST_TIMEOUT';
   if (hint === 'ENOSPC' || hint === '1105' || hint === '9002' || hint === '40544') return 'DISK_OR_DB_FULL';
 
+  if (hint === 'PRODUCT_NOT_FOUND') return 'PRODUCT_NOT_FOUND';
+
   const msg = (
     raw instanceof Error
       ? `${raw.name} ${raw.message}`
@@ -311,6 +328,12 @@ export function detectErrorCode(
   ).toLowerCase();
 
   // Specific business & SQL Server message classification
+  if (
+    msg.includes('product_not_found') ||
+    (msg.includes('کالا با شناسه') && msg.includes('یافت نشد'))
+  ) {
+    return 'PRODUCT_NOT_FOUND';
+  }
   if (
     msg.includes('insufficient_stock') ||
     msg.includes('موجودی') && (msg.includes('کافی نیست') || msg.includes('منفی') || msg.includes('کمبود'))

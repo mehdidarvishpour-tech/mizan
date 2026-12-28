@@ -666,6 +666,146 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
     };
   }
 
+  private async ensureContactFromMirror(tx: sql.Transaction, contactId: string): Promise<void> {
+    const chk = new this.sqlLib.Request(tx);
+    chk.input('cid', this.sqlLib.NVarChar(64), contactId);
+    const existsRes = await chk.query('SELECT id FROM dbo.contacts WHERE id = @cid;');
+    if (existsRes.recordset.length > 0) return;
+
+    const tblRes = await new this.sqlLib.Request(tx).query(
+      "SELECT OBJECT_ID(N'dbo.mizan_contacts', N'U') AS oid;"
+    );
+    if (!tblRes.recordset[0]?.oid) return;
+
+    const mReq = new this.sqlLib.Request(tx);
+    mReq.input('cid', this.sqlLib.NVarChar(128), contactId);
+    const mRes = await mReq.query(
+      'SELECT payload FROM dbo.mizan_contacts WHERE id = @cid AND is_deleted = 0;'
+    );
+    const rawPayload = mRes.recordset[0]?.payload;
+    if (!rawPayload) return;
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(String(rawPayload)) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const roleRaw = String(payload.role ?? payload.contactType ?? '').trim().toLowerCase();
+    const contactType =
+      roleRaw === 'buyer' || roleRaw === 'customer'
+        ? 'customer'
+        : roleRaw === 'seller' || roleRaw === 'supplier'
+          ? 'supplier'
+          : roleRaw === 'staff'
+            ? 'staff'
+            : 'both';
+    const rawCode = String(payload.code ?? '').trim().slice(0, 24) || `C-${contactId.slice(-6)}`;
+    const ins = new this.sqlLib.Request(tx);
+    ins.input('id', this.sqlLib.NVarChar(64), contactId.slice(0, 64));
+    ins.input('code', this.sqlLib.NVarChar(32), rawCode);
+    ins.input('altCode', this.sqlLib.NVarChar(32), `${rawCode.slice(0, 25)}-${contactId.slice(-4)}`);
+    ins.input('fullName', this.sqlLib.NVarChar(200), String(payload.name ?? payload.fullName ?? 'طرف‌حساب').trim().slice(0, 200) || 'طرف‌حساب');
+    ins.input('contactType', this.sqlLib.NVarChar(24), contactType);
+    ins.input('phone', this.sqlLib.NVarChar(64), payload.phone ? String(payload.phone).trim().slice(0, 64) : null);
+    ins.input('mobile', this.sqlLib.NVarChar(64), (payload.mobile ?? payload.phone) ? String(payload.mobile ?? payload.phone).trim().slice(0, 64) : null);
+    ins.input('nationalId', this.sqlLib.NVarChar(32), payload.nationalId ? String(payload.nationalId).trim().slice(0, 32) : null);
+    ins.input('address', this.sqlLib.NVarChar(500), payload.address ? String(payload.address).trim().slice(0, 500) : null);
+    ins.input('openingBalance', this.sqlLib.Decimal(19, 0), Math.round(Number(payload.openingBalance) || 0));
+    await ins.query(`
+      IF NOT EXISTS (SELECT 1 FROM dbo.contacts WHERE id = @id)
+      BEGIN
+        DECLARE @c NVARCHAR(32) = @code;
+        IF EXISTS (SELECT 1 FROM dbo.contacts WHERE code = @c) SET @c = @altCode;
+        INSERT INTO dbo.contacts (id, code, full_name, contact_type, phone, mobile, national_id, address, opening_balance, is_active)
+        VALUES (@id, @c, @fullName, @contactType, @phone, @mobile, @nationalId, @address, @openingBalance, 1);
+      END
+    `);
+  }
+
+  private async ensureProductFromMirror(tx: sql.Transaction, productId: string): Promise<void> {
+    const tblRes = await new this.sqlLib.Request(tx).query(
+      "SELECT OBJECT_ID(N'dbo.mizan_products', N'U') AS oid;"
+    );
+    if (!tblRes.recordset[0]?.oid) return;
+
+    const mReq = new this.sqlLib.Request(tx);
+    mReq.input('pid', this.sqlLib.NVarChar(128), productId);
+    const mRes = await mReq.query(
+      'SELECT payload FROM dbo.mizan_products WHERE id = @pid AND is_deleted = 0;'
+    );
+    const rawPayload = mRes.recordset[0]?.payload;
+    if (!rawPayload) return;
+
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(String(rawPayload)) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    const rawSku = String(payload.sku ?? '').trim().slice(0, 54) || `P-${productId.slice(-8)}`;
+    const ins = new this.sqlLib.Request(tx);
+    ins.input('id', this.sqlLib.NVarChar(64), productId.slice(0, 64));
+    ins.input('sku', this.sqlLib.NVarChar(64), rawSku);
+    ins.input('altSku', this.sqlLib.NVarChar(64), `${rawSku.slice(0, 56)}-${productId.slice(-5)}`);
+    ins.input('barcode', this.sqlLib.NVarChar(64), payload.barcode ? String(payload.barcode).trim().slice(0, 64) : null);
+    ins.input('name', this.sqlLib.NVarChar(220), String(payload.name ?? 'کالا').trim().slice(0, 220) || 'کالا');
+    ins.input('category', this.sqlLib.NVarChar(120), String(payload.category ?? 'عمومی').trim().slice(0, 120) || 'عمومی');
+    ins.input('unit', this.sqlLib.NVarChar(40), String(payload.unit ?? 'عدد').trim().slice(0, 40) || 'عدد');
+    ins.input('purchasePrice', this.sqlLib.Decimal(19, 0), Math.max(0, Math.round(Number(payload.purchasePrice) || 0)));
+    ins.input('salePrice', this.sqlLib.Decimal(19, 0), Math.max(0, Math.round(Number(payload.salePrice) || 0)));
+    ins.input('stock', this.sqlLib.Decimal(19, 4), Number.isFinite(Number(payload.stock)) ? Number(payload.stock) : 0);
+    ins.input('minStock', this.sqlLib.Decimal(19, 4), Math.max(0, Number(payload.minStock) || 0));
+    ins.input('isActive', this.sqlLib.Bit, payload.isActive === false ? 0 : 1);
+    await ins.query(`
+      IF NOT EXISTS (SELECT 1 FROM dbo.products WHERE id = @id)
+      BEGIN
+        DECLARE @s NVARCHAR(64) = @sku;
+        IF EXISTS (SELECT 1 FROM dbo.products WHERE sku = @s) SET @s = @altSku;
+        INSERT INTO dbo.products (id, sku, barcode, name, category, unit, purchase_price, sale_price, stock, min_stock, is_active)
+        VALUES (@id, @s, @barcode, @name, @category, @unit, @purchasePrice, @salePrice, @stock, @minStock, @isActive);
+      END
+    `);
+  }
+
+  private async ensureDefaultWarehouseInTx(tx: sql.Transaction, preferredId?: string): Promise<string | undefined> {
+    if (preferredId) {
+      const chk = new this.sqlLib.Request(tx);
+      chk.input('wid', this.sqlLib.NVarChar(64), preferredId);
+      const r = await chk.query('SELECT id FROM dbo.warehouses WHERE id = @wid;');
+      if (r.recordset.length > 0) return String(r.recordset[0].id);
+    }
+    const whRes = await new this.sqlLib.Request(tx).query(
+      'SELECT TOP 1 id FROM dbo.warehouses WHERE is_active = 1 ORDER BY is_default DESC, id ASC'
+    );
+    if (whRes.recordset[0]?.id) return String(whRes.recordset[0].id);
+
+    // Ensure at least one branch & warehouse exist when committing against a fresh DB
+    const brRes = await new this.sqlLib.Request(tx).query(
+      'SELECT TOP 1 id FROM dbo.branches ORDER BY is_default DESC, is_active DESC, id ASC;'
+    );
+    let branchId = brRes.recordset[0]?.id ? String(brRes.recordset[0].id) : 'br-main';
+    if (!brRes.recordset[0]?.id) {
+      const bIns = new this.sqlLib.Request(tx);
+      bIns.input('id', this.sqlLib.NVarChar(64), branchId);
+      await bIns.query(`
+        IF NOT EXISTS (SELECT 1 FROM dbo.branches WHERE id = @id)
+          INSERT INTO dbo.branches (id, code, name, is_default, is_active)
+          VALUES (@id, N'BR-MAIN', N'شعبه مرکزی', 1, 1);
+      `);
+    }
+    const wId = preferredId && preferredId.length <= 64 ? preferredId : 'wh-main';
+    const wIns = new this.sqlLib.Request(tx);
+    wIns.input('id', this.sqlLib.NVarChar(64), wId);
+    wIns.input('bid', this.sqlLib.NVarChar(64), branchId);
+    await wIns.query(`
+      IF NOT EXISTS (SELECT 1 FROM dbo.warehouses WHERE id = @id)
+        INSERT INTO dbo.warehouses (id, branch_id, code, name, warehouse_type, is_default, is_active)
+        VALUES (@id, @bid, N'WH-MAIN', N'انبار مرکزی', N'main', 1, 1);
+    `);
+    return wId;
+  }
+
   async executeAtomicCommit(
     actor: PublicUserDto,
     input: DocumentCommitInput,
@@ -723,14 +863,8 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
       let totalAmountExact = '0';
       let paidAmountExact = '0';
 
-      // Resolve default warehouse
-      let warehouseId = input.warehouseId;
-      if (!warehouseId) {
-        const whRes = await new this.sqlLib.Request(tx).query(
-          'SELECT TOP 1 id FROM dbo.warehouses WHERE is_active = 1 ORDER BY is_default DESC, id ASC'
-        );
-        warehouseId = whRes.recordset[0]?.id ? String(whRes.recordset[0].id) : undefined;
-      }
+      // Resolve default warehouse (and ensure one exists if mirror DB was used first)
+      const warehouseId = await this.ensureDefaultWarehouseInTx(tx, input.warehouseId);
 
       // ===== Case A: Sale / Purchase Invoice =====
       if (input.docType === 'sale_invoice' || input.docType === 'purchase_invoice') {
@@ -760,6 +894,9 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
 
         // Step 4: Validate stock/prices & write invoice + items
         currentStep = 'write_invoice';
+        if (input.contactId) {
+          await this.ensureContactFromMirror(tx, input.contactId);
+        }
         const allowNegRes = await new this.sqlLib.Request(tx).query(
           "SELECT setting_value FROM dbo.app_settings WHERE setting_key = N'allowNegativeStock'"
         );
@@ -780,9 +917,17 @@ export class MssqlDocumentCommitStore implements DocumentCommitStore {
         for (const it of input.items ?? []) {
           const prodReq = new this.sqlLib.Request(tx);
           prodReq.input('pid', this.sqlLib.NVarChar(64), it.productId);
-          const prodRes = await prodReq.query(
+          let prodRes = await prodReq.query(
             'SELECT id, name, stock, purchase_price, sale_price FROM dbo.products WITH (UPDLOCK, ROWLOCK) WHERE id = @pid'
           );
+          if (prodRes.recordset.length === 0) {
+            await this.ensureProductFromMirror(tx, it.productId);
+            const retryReq = new this.sqlLib.Request(tx);
+            retryReq.input('pid', this.sqlLib.NVarChar(64), it.productId);
+            prodRes = await retryReq.query(
+              'SELECT id, name, stock, purchase_price, sale_price FROM dbo.products WITH (UPDLOCK, ROWLOCK) WHERE id = @pid'
+            );
+          }
           if (prodRes.recordset.length === 0) {
             throw Object.assign(new Error(`کالا با شناسه «${it.productId}» یافت نشد.`), {
               step: 'write_invoice' as CommitStepId,

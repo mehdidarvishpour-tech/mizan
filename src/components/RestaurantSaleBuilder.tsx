@@ -11,6 +11,7 @@ import {
   Clock,
   LayoutGrid,
   Minus,
+  PackagePlus,
   PauseCircle,
   PhoneIncoming,
   Plus,
@@ -66,6 +67,8 @@ import {
   PickupCalloutModal,
   ReservationsModal,
 } from './RestaurantOpsModals';
+import { ProductEditorModal } from './ProductEditorModal';
+import { UnknownBarcodeModal } from './UnknownBarcodeModal';
 
 const OPEN_ORDERS_STORAGE_KEY = 'mizan_restaurant_open_orders_v1';
 
@@ -135,7 +138,14 @@ export const RestaurantSaleBuilder: React.FC<RestaurantSaleBuilderProps> = ({
   onSuccess,
   onCancel,
 }) => {
-  const { state, createInvoice, addContact, updateProduct, notify } = useStore();
+  const {
+    state,
+    createInvoice,
+    addContact,
+    addProduct: createStoreProduct,
+    updateProduct,
+    notify,
+  } = useStore();
   const s = state.settings;
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const customerBoxRef = useRef<HTMLDivElement | null>(null);
@@ -229,6 +239,9 @@ export const RestaurantSaleBuilder: React.FC<RestaurantSaleBuilderProps> = ({
   // Menu state
   const [selectedCategory, setSelectedCategory] = useState<string>('همه');
   const [search, setSearch] = useState('');
+  const [productEditorOpen, setProductEditorOpen] = useState(false);
+  const [createInitialBarcode, setCreateInitialBarcode] = useState('');
+  const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
   const [expandedNoteUid, setExpandedNoteUid] = useState<string | null>(null);
 
   // Fees & Discounts
@@ -1681,25 +1694,69 @@ export const RestaurantSaleBuilder: React.FC<RestaurantSaleBuilderProps> = ({
         {/* Menu Picker */}
         <div className="lg:col-span-7 space-y-3">
           <div className="space-y-2">
-            <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                ref={searchInputRef}
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="جستجوی سریع منو با نام، کد کالا یا بارکد... (F2)"
-                className="w-full pr-9 pl-9 py-2.5 text-xs font-medium bg-white border border-slate-300 rounded-xl focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/10"
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch('')}
-                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 min-w-0">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key !== 'Enter') return;
+                    const raw = search.trim();
+                    if (!raw) return;
+                    e.preventDefault();
+                    const code = normalizeDigits(raw);
+                    const exact = state.products.find(
+                      (p) =>
+                        p.isActive !== false &&
+                        (normalizeDigits(p.barcode) === code ||
+                          normalizeDigits(p.sku) === code ||
+                          (p.alternateBarcodes ?? []).some(
+                            (alt) => normalizeDigits(alt) === code
+                          ))
+                    );
+                    if (exact) {
+                      addProduct(exact);
+                      setSearch('');
+                      return;
+                    }
+                    if (filteredProducts.length === 1) {
+                      addProduct(filteredProducts[0]);
+                      setSearch('');
+                      return;
+                    }
+                    if (filteredProducts.length === 0) {
+                      setUnknownBarcode(raw);
+                    }
+                  }}
+                  placeholder="جستجوی سریع منو با نام، کد کالا یا بارکد... (F2)"
+                  className="w-full pr-9 pl-9 py-2.5 text-xs font-medium bg-white border border-slate-300 rounded-xl focus:outline-none focus:border-teal-700 focus:ring-2 focus:ring-teal-700/10"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreateInitialBarcode('');
+                  setProductEditorOpen(true);
+                }}
+                title="ایجاد کالا / آیتم جدید منو"
+                aria-label="ایجاد کالا"
+                className="inline-flex items-center gap-1.5 px-3 py-2.5 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-xl transition-colors whitespace-nowrap shrink-0"
+              >
+                <PackagePlus className="w-4 h-4" />
+                <span className="hidden sm:inline">ایجاد کالا</span>
+              </button>
             </div>
 
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -2460,6 +2517,50 @@ export const RestaurantSaleBuilder: React.FC<RestaurantSaleBuilderProps> = ({
         }}
         onConfirm={handleConfirmSettlementAndSave}
         error={settlementError}
+      />
+
+      {/* Unrecognized Barcode Modal */}
+      <UnknownBarcodeModal
+        open={Boolean(unknownBarcode)}
+        barcode={unknownBarcode ?? ''}
+        products={state.products}
+        onClose={() => setUnknownBarcode(null)}
+        onCreateNew={(bc) => {
+          setUnknownBarcode(null);
+          setCreateInitialBarcode(bc);
+          setProductEditorOpen(true);
+        }}
+        onAssignToProduct={(product, bc) => {
+          const existing = product.alternateBarcodes ?? [];
+          const nextAlts =
+            bc && bc !== product.barcode && !existing.includes(bc)
+              ? [...existing, bc]
+              : existing;
+          if (nextAlts !== existing) {
+            updateProduct(product.id, { alternateBarcodes: nextAlts });
+          }
+          setUnknownBarcode(null);
+          setSearch('');
+          addProduct(product);
+        }}
+      />
+
+      {/* Quick Create Product Modal */}
+      <ProductEditorModal
+        open={productEditorOpen}
+        onClose={() => {
+          setProductEditorOpen(false);
+          setCreateInitialBarcode('');
+        }}
+        editingProduct={null}
+        suggestedSku={`P-${1001 + state.products.length}`}
+        initialBarcode={createInitialBarcode}
+        onSave={(data) => {
+          const created = createStoreProduct(data);
+          setCreateInitialBarcode('');
+          setSearch('');
+          addProduct(created);
+        }}
       />
     </div>
   );

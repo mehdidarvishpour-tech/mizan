@@ -7,6 +7,7 @@ import {
   History,
   ImagePlus,
   Mic,
+  PackagePlus,
   Paperclip,
   PencilLine,
   Plus,
@@ -71,6 +72,8 @@ import {
   type SmartMediaApplyPayload,
   type SmartMediaMode,
 } from './SmartMediaEntryModal';
+import { ProductEditorModal } from './ProductEditorModal';
+import { UnknownBarcodeModal } from './UnknownBarcodeModal';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -115,7 +118,15 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   onQuickTransaction,
   offlineCoordinator,
 }) => {
-  const { state, createInvoice, updateInvoice, deleteInvoice, addContact } = useStore();
+  const {
+    state,
+    createInvoice,
+    updateInvoice,
+    deleteInvoice,
+    addContact,
+    addProduct,
+    updateProduct,
+  } = useStore();
   const isSale = invoiceType === 'sale';
 
   const [search, setSearch] = useState('');
@@ -159,6 +170,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [builderError, setBuilderError] = useState('');
   const [smartMediaOpen, setSmartMediaOpen] = useState(false);
   const [smartMediaMode, setSmartMediaMode] = useState<SmartMediaMode>('voice');
+  const [productEditorOpen, setProductEditorOpen] = useState(false);
+  const [createInitialBarcode, setCreateInitialBarcode] = useState('');
+  const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
   const [serialDrafts, setSerialDrafts] = useState<Record<string, string>>({});
   const [expandedVariantUids, setExpandedVariantUids] = useState<Record<string, boolean>>({});
 
@@ -296,7 +310,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
               uid: `ln-${Date.now()}`,
               productId: targetProduct.id,
               quantity: isSale ? 1 : Math.max(1, targetProduct.minStock),
-              unitPrice: isSale ? targetProduct.salePrice : targetProduct.purchasePrice,
+              unitPrice: isSale
+                ? Number(targetProduct.salePrice) || 0
+                : Number(targetProduct.purchasePrice) || 0,
               lineDiscount: 0,
             },
           ]
@@ -490,7 +506,9 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
         productId: fallbackProduct.id,
         quantity: 1,
-        unitPrice: isSale ? fallbackProduct.salePrice : fallbackProduct.purchasePrice,
+        unitPrice: isSale
+          ? Number(fallbackProduct.salePrice) || 0
+          : Number(fallbackProduct.purchasePrice) || 0,
         lineDiscount: 0,
       },
     ]);
@@ -504,7 +522,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           ? {
               ...l,
               productId: newProductId,
-              unitPrice: prod ? (isSale ? prod.salePrice : prod.purchasePrice) : l.unitPrice,
+              unitPrice: prod
+                ? isSale
+                  ? Number(prod.salePrice) || 0
+                  : Number(prod.purchasePrice) || 0
+                : l.unitPrice,
               size: undefined,
               color: undefined,
               serialNumbers: undefined,
@@ -529,7 +551,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
           productId: prod.id,
           quantity: 1,
-          unitPrice: isSale ? prod.salePrice : prod.purchasePrice,
+          unitPrice: isSale ? Number(prod.salePrice) || 0 : Number(prod.purchasePrice) || 0,
           lineDiscount: 0,
         },
       ]);
@@ -705,6 +727,8 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         tone: 'error',
         text: 'کالایی با این بارکد یا مشخصات یافت نشد.',
       });
+      setProductDropdownOpen(false);
+      setUnknownBarcode(raw);
       return;
     }
 
@@ -1558,6 +1582,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                 </button>
                 <button
                   type="button"
+                  onClick={() => {
+                    setCreateInitialBarcode('');
+                    setProductEditorOpen(true);
+                  }}
+                  title="ایجاد کالای جدید و افزودن به فاکتور"
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-md transition-colors"
+                >
+                  <PackagePlus className="w-3.5 h-3.5" />
+                  <span>ایجاد کالا</span>
+                </button>
+                <button
+                  type="button"
                   onClick={handleAddLine}
                   disabled={state.products.length === 0}
                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 hover:bg-teal-100 rounded-md transition-colors disabled:opacity-50"
@@ -2054,6 +2090,29 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             }
                             className="w-full px-2 py-1.5 text-xs border border-slate-300 rounded-md tabular-nums"
                           />
+                          {isSale &&
+                            selectedProd &&
+                            (Number(selectedProd.salePrice) || 0) > 0 &&
+                            line.unitPrice !== (Number(selectedProd.salePrice) || 0) && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setLines((prev) =>
+                                    prev.map((item) =>
+                                      item.uid === line.uid
+                                        ? {
+                                            ...item,
+                                            unitPrice: Number(selectedProd.salePrice) || 0,
+                                          }
+                                        : item
+                                    )
+                                  )
+                                }
+                                className="mt-1 text-[10px] text-teal-700 hover:underline tabular-nums block text-right"
+                              >
+                                درج قیمت پایه ({formatToman(selectedProd.salePrice)})
+                              </button>
+                            )}
                         </td>
                         <td className="py-2 px-2">
                           <input
@@ -2406,6 +2465,48 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
             tone: 'success',
             text: `${toPersianDigits(payload.items.length)} قلم از ورودی هوشمند به فاکتور اضافه شد.`,
           });
+        }}
+      />
+
+      {/* Unrecognized Barcode Modal */}
+      <UnknownBarcodeModal
+        open={Boolean(unknownBarcode)}
+        barcode={unknownBarcode ?? ''}
+        products={state.products}
+        onClose={() => setUnknownBarcode(null)}
+        onCreateNew={(bc) => {
+          setUnknownBarcode(null);
+          setCreateInitialBarcode(bc);
+          setProductEditorOpen(true);
+        }}
+        onAssignToProduct={(product, bc) => {
+          const existing = product.alternateBarcodes ?? [];
+          const nextAlts =
+            bc && bc !== product.barcode && !existing.includes(bc)
+              ? [...existing, bc]
+              : existing;
+          if (nextAlts !== existing) {
+            updateProduct(product.id, { alternateBarcodes: nextAlts });
+          }
+          setUnknownBarcode(null);
+          addOrIncrementProduct(product);
+        }}
+      />
+
+      {/* Quick Create Product Modal inside Invoice Builder */}
+      <ProductEditorModal
+        open={productEditorOpen}
+        onClose={() => {
+          setProductEditorOpen(false);
+          setCreateInitialBarcode('');
+        }}
+        editingProduct={null}
+        suggestedSku={`P-${1001 + state.products.length}`}
+        initialBarcode={createInitialBarcode}
+        onSave={(data) => {
+          const created = addProduct(data);
+          addOrIncrementProduct(created);
+          setCreateInitialBarcode('');
         }}
       />
     </div>

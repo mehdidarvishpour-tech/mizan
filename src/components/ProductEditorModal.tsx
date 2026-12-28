@@ -56,6 +56,7 @@ interface ProductEditorModalProps {
   onClose: () => void;
   editingProduct: Product | null;
   suggestedSku: string;
+  initialBarcode?: string;
   onSave: (data: Omit<Product, 'id' | 'createdAt'>, existingId: string | null) => void;
 }
 
@@ -93,6 +94,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
   onClose,
   editingProduct,
   suggestedSku,
+  initialBarcode,
   onSave,
 }) => {
   const { state } = useStore();
@@ -208,7 +210,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
       setTaxProductId(editingProduct.taxProductId ?? '');
     } else {
       setSku(suggestedSku);
-      setBarcode('');
+      setBarcode((initialBarcode ?? '').trim());
       setName('');
       setCategory('عمومی');
       setSubCategory('');
@@ -247,7 +249,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
       setTaxRate(10);
       setTaxProductId('');
     }
-  }, [open, editingProduct, suggestedSku, state.warehouses]);
+  }, [open, editingProduct, suggestedSku, initialBarcode, state.warehouses]);
 
   const addAlternateBarcode = () => {
     const cleaned = newBarcodeInput.trim();
@@ -380,7 +382,12 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
       setError('کد کالا (SKU) را وارد کنید.');
       return;
     }
-    const saleNum = Math.round(Number(salePrice) || 0);
+    const normalizeNumStr = (raw: string) =>
+      raw
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+        .replace(/[,\s٬،]/g, '');
+    const saleNum = Math.round(Number(normalizeNumStr(salePrice)) || 0);
     if (saleNum <= 0) {
       setTab('pricing');
       setError('قیمت فروش پایه باید بزرگتر از صفر باشد.');
@@ -397,14 +404,14 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
         subCategory: subCategory.trim() || undefined,
         unit,
         majorUnit,
-        unitConversionRatio: Math.max(1, Number(unitConversionRatio) || 1),
+        unitConversionRatio: Math.max(1, Number(normalizeNumStr(unitConversionRatio)) || 1),
         isActive,
         isWeighted,
         pluCode: isWeighted ? pluCode.trim() || undefined : undefined,
-        purchasePrice: Math.max(0, Math.round(Number(purchasePrice) || 0)),
+        purchasePrice: Math.max(0, Math.round(Number(normalizeNumStr(purchasePrice)) || 0)),
         salePrice: saleNum,
-        stock: Math.max(0, Math.floor(Number(stock) || 0)),
-        minStock: Math.max(0, Math.floor(Number(minStock) || 0)),
+        stock: Math.max(0, Math.floor(Number(normalizeNumStr(stock)) || 0)),
+        minStock: Math.max(0, Math.floor(Number(normalizeNumStr(minStock)) || 0)),
         isTaxable,
         taxRate: isTaxable ? taxRate : 0,
         taxProductId: taxProductId.trim() || undefined,
