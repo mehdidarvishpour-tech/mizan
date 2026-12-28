@@ -42,6 +42,7 @@ import { DataResetAndVerifyPanel } from './DataResetAndVerifyPanel';
 import { GithubUpdateSettingsPanel } from './AppUpdateManager';
 import { StoreLogoControl } from './StoreLogoControl';
 import { PrintLayoutsStudio } from './PrintLayoutsStudio';
+import { SystemQaBotPanel } from './SystemQaBotPanel';
 
 export type SettingsTab =
   | 'sales'
@@ -55,6 +56,7 @@ export type SettingsTab =
   | 'sms'
   | 'backup'
   | 'data_maintenance'
+  | 'qa_bot'
   | 'sql_database'
   | 'updates'
   | 'general';
@@ -71,6 +73,7 @@ const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'sms', label: 'تنظیمات پیامک' },
   { id: 'backup', label: 'پشتیبان‌گیری و فضای ابری' },
   { id: 'data_maintenance', label: 'خام کردن و تست دیتابیس' },
+  { id: 'qa_bot', label: 'ربات تست خودکار سیستم' },
   { id: 'sql_database', label: 'دیتابیس SQL (نصب خودکار)' },
   { id: 'updates', label: 'آپدیت از گیت‌هاب' },
   { id: 'general', label: 'تنظیمات کلی' },
@@ -2056,7 +2059,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         {/* 9.5 خام کردن انتخابی برنامه، پشتیبان بومی و تست ذخیره در SQL */}
         {activeTab === 'data_maintenance' && (
           <div className="p-6">
-            <DataResetAndVerifyPanel onOpenBackupModal={onOpenBackupModal} />
+            <DataResetAndVerifyPanel
+              onOpenBackupModal={onOpenBackupModal}
+              onOpenQaBot={() => setActiveTab('qa_bot')}
+            />
+          </div>
+        )}
+
+        {/* 9.6 ربات تست خودکار تمامی مراحل سیستم */}
+        {activeTab === 'qa_bot' && (
+          <div className="p-6">
+            <SystemQaBotPanel />
           </div>
         )}
 
@@ -2205,7 +2218,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
 
         {/* Shared Save Footer */}
-        {activeTab !== 'sql_database' && activeTab !== 'data_maintenance' && activeTab !== 'updates' && (
+        {activeTab !== 'sql_database' &&
+          activeTab !== 'data_maintenance' &&
+          activeTab !== 'qa_bot' &&
+          activeTab !== 'updates' && (
           <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-4">
             <span className="text-xs text-slate-500">
               تغییرات بلافاصله در دیتابیس SQL (در صورت اتصال) و حافظه نرم‌افزار ثبت می‌شوند.

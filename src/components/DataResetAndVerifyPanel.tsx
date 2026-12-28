@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   Check,
   CheckCircle2,
   Copy,
@@ -46,12 +47,14 @@ import { Modal } from './Modal';
 
 interface DataResetAndVerifyPanelProps {
   onOpenBackupModal?: () => void;
+  onOpenQaBot?: () => void;
 }
 
 const GROUPS: ResetCategoryGroup[] = ['documents', 'operations', 'master', 'logs'];
 
 export const DataResetAndVerifyPanel: React.FC<DataResetAndVerifyPanelProps> = ({
   onOpenBackupModal,
+  onOpenQaBot,
 }) => {
   const { state, importBackup, resetSelectedData, sqlSync, notify } = useStore();
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
@@ -794,6 +797,27 @@ export const DataResetAndVerifyPanel: React.FC<DataResetAndVerifyPanelProps> = (
           </div>
         </div>
       </Modal>
+
+      {onOpenQaBot && (
+        <div className="p-4 rounded-xl bg-teal-50/70 border border-teal-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Bot className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-xs font-bold text-teal-950">ربات تست خودکار تمامی مراحل برنامه</div>
+              <div className="text-[11px] text-teal-800 mt-0.5">
+                خرید، فروش در تمام مدل‌ها، بارکد مشابه، انبار، خزانه‌داری، چک، اسناد، یادآوری و SQL Server را خودکار تست و در پایان پاکسازی کنید.
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenQaBot}
+            className="px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg whitespace-nowrap shrink-0"
+          >
+            اجرای ربات تست
+          </button>
+        </div>
+      )}
     </div>
   );
 };
