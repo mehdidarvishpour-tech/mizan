@@ -35,7 +35,30 @@ export const VALUATION_METHOD_META: Record<
     shortLabel: 'شناسایی ویژه',
     description: 'قیمت‌گذاری دقیق هر واحد کالا بر اساس شماره سریال یا بهای خرید ثبت‌شده برای آن',
   },
+  last_purchase: {
+    label: 'آخرین قیمت خرید (Last Purchase Price)',
+    shortLabel: 'آخرین خرید',
+    description: 'ارزش‌گذاری تمام موجودی انبار بر مبنای آخرین فاکتور خرید ثبت‌شده برای کالا',
+  },
+  standard: {
+    label: 'قیمت استاندارد / ثابت (Standard Cost)',
+    shortLabel: 'قیمت استاندارد',
+    description: 'محاسبه بر مبنای بهای تمام‌شده استاندارد تعریف‌شده در کارت کالا',
+  },
 };
+
+export function resolveWarehouseValuationMethod(
+  inventoryConfig: {
+    valuationMethod?: InventoryValuationMethod;
+    warehouseValuationMethods?: Record<string, InventoryValuationMethod>;
+  } | undefined,
+  warehouseId?: string
+): InventoryValuationMethod {
+  if (warehouseId && inventoryConfig?.warehouseValuationMethods?.[warehouseId]) {
+    return inventoryConfig.warehouseValuationMethods[warehouseId];
+  }
+  return inventoryConfig?.valuationMethod ?? 'weighted_avg';
+}
 
 export const INVENTORY_VOUCHER_KIND_META: Record<
   InventoryVoucherKind,
@@ -117,7 +140,15 @@ export function computeProductUnitCostByMethod(
     return fallback;
   }
 
+  if (method === 'standard') {
+    return fallback;
+  }
+
   if (lots.length === 0) return fallback;
+
+  if (method === 'last_purchase') {
+    return Math.round(lots[lots.length - 1]?.unitCost ?? fallback);
+  }
 
   if (method === 'weighted_avg') {
     const totalQty = lots.reduce((s, l) => s + l.qty, 0);
@@ -201,6 +232,8 @@ export function buildInventoryValuationReport(
     'fifo',
     'lifo',
     'specific_id',
+    'last_purchase',
+    'standard',
   ];
   const totals: Record<InventoryValuationMethod, number> = {
     weighted_avg: 0,
@@ -208,6 +241,8 @@ export function buildInventoryValuationReport(
     fifo: 0,
     lifo: 0,
     specific_id: 0,
+    last_purchase: 0,
+    standard: 0,
   };
 
   const rows: ProductValuationComparison[] = products.map((p) => {

@@ -124,6 +124,7 @@ export interface BuildInvoiceJournalParams {
   contactName: string;
   subtotal: number;
   discount: number;
+  taxPercent?: number;
   taxAmount: number;
   serviceFee?: number;
   hourlyFee?: number;
@@ -148,6 +149,7 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
     contactName,
     subtotal,
     discount,
+    taxPercent = 0,
     taxAmount,
     serviceFee = 0,
     hourlyFee = 0,
@@ -240,11 +242,13 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
       0,
       safeSubtotal + extras
     );
+    // ردیف زیرین مالیات بر ارزش افزوده بر اساس نرخ تعریف‌شده
     if (safeTax > 0) {
+      const rateText = taxPercent > 0 ? ` (${taxPercent}٪)` : '';
       pushLine(
-        '۲۱۲',
-        'مالیات بر ارزش افزوده پرداختنی',
-        `مالیات ارزش افزوده فاکتور فروش ${invoiceNumber}`,
+        '۲۱۲۰۱',
+        `مالیات بر ارزش افزوده فروش (پرداختنی)${rateText}`,
+        `مالیات بر ارزش افزوده${rateText} فاکتور فروش ${invoiceNumber}`,
         0,
         safeTax
       );
@@ -257,15 +261,6 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
       safeSubtotal - safeDiscount + extras,
       0
     );
-    if (safeTax > 0) {
-      pushLine(
-        '۲۱۲',
-        'مالیات بر ارزش افزوده خرید (اعتبار)',
-        `مالیات ارزش افزوده فاکتور خرید ${invoiceNumber}`,
-        safeTax,
-        0
-      );
-    }
 
     let remainingCap = totalAmount;
     for (const st of validSettlements) {
@@ -295,6 +290,175 @@ export function buildInvoiceJournalLines(params: BuildInvoiceJournalParams): {
         `مانده نسیه فاکتور خرید ${invoiceNumber}`,
         0,
         remainingCredit
+      );
+    }
+
+    // ردیف زیرین مالیات بر ارزش افزوده خرید (اعتبار مالیاتی) بر اساس نرخ تعریف‌شده
+    if (safeTax > 0) {
+      const rateText = taxPercent > 0 ? ` (${taxPercent}٪)` : '';
+      pushLine(
+        '۲۱۲۰۲',
+        `مالیات بر ارزش افزوده خرید (اعتبار دریافتنی)${rateText}`,
+        `مالیات بر ارزش افزوده${rateText} فاکتور خرید ${invoiceNumber}`,
+        safeTax,
+        0
+      );
+    }
+  }
+
+  const totalDebit = lines.reduce((sum, l) => sum + l.debit, 0);
+  const totalCredit = lines.reduce((sum, l) => sum + l.credit, 0);
+
+  return {
+    lines,
+    totalDebit,
+    totalCredit,
+    isBalanced: totalDebit === totalCredit && totalDebit > 0,
+  };
+}
+
+export interface BuildReturnJournalParams {
+  returnType: 'sale_return' | 'purchase_return';
+  returnNumber: string;
+  sourceInvoiceNumber: string;
+  contactName: string;
+  subtotal: number;
+  discount: number;
+  taxPercent?: number;
+  taxAmount: number;
+  settlementMode: 'credit_account' | 'immediate_refund';
+  refundMethod?: PaymentMethod;
+  financialAccountId?: string;
+  financialAccounts: FinancialAccount[];
+}
+
+/**
+ * Generates guaranteed-balanced double-entry journal lines for a Sales Return or Purchase Return,
+ * including explicit VAT reversal rows at the bottom matching the source invoice tax rate.
+ */
+export function buildInvoiceReturnJournalLines(params: BuildReturnJournalParams): {
+  lines: JournalEntryLine[];
+  totalDebit: number;
+  totalCredit: number;
+  isBalanced: boolean;
+} {
+  const safeSubtotal = Math.max(0, Math.round(params.subtotal));
+  const safeDiscount = Math.min(Math.max(0, Math.round(params.discount)), safeSubtotal);
+  const safeTax = Math.max(0, Math.round(params.taxAmount));
+  const netBase = safeSubtotal - safeDiscount;
+  const totalAmount = netBase + safeTax;
+  const rateText = params.taxPercent && params.taxPercent > 0 ? ` (${params.taxPercent}٪)` : '';
+
+  const lines: JournalEntryLine[] = [];
+  let seq = 1;
+  const push = (
+    accountCode: string,
+    accountName: string,
+    description: string,
+    debit: number,
+    credit: number
+  ) => {
+    const d = Math.round(debit);
+    const c = Math.round(credit);
+    if (d === 0 && c === 0) return;
+    lines.push({
+      id: `jel-ret-${seq++}`,
+      accountCode,
+      accountName,
+      description,
+      debit: d,
+      credit: c,
+    });
+  };
+
+  if (params.returnType === 'sale_return') {
+    push(
+      '۴۱۲',
+      'برگشت از فروش و تخفیفات',
+      `برگشت از فروش ${params.returnNumber} (بابت فاکتور ${params.sourceInvoiceNumber}) — ${params.contactName}`,
+      netBase,
+      0
+    );
+    if (params.settlementMode === 'immediate_refund' && params.refundMethod) {
+      const acct = resolveSettlementAccountCodeName(
+        {
+          id: 'ret',
+          method: params.refundMethod,
+          amount: totalAmount,
+          financialAccountId: params.financialAccountId,
+        },
+        'purchase',
+        params.contactName,
+        params.financialAccounts
+      );
+      push(
+        acct.accountCode,
+        acct.accountName,
+        `استرداد وجه برگشت از فروش ${params.returnNumber} (فاکتور ${params.sourceInvoiceNumber})`,
+        0,
+        totalAmount
+      );
+    } else {
+      push(
+        '۱۱۲۱۰۱',
+        `بدهکاران تجاری — ${params.contactName}`,
+        `کسر از بدهی مشتری بابت برگشت از فروش ${params.returnNumber} (فاکتور ${params.sourceInvoiceNumber})`,
+        0,
+        totalAmount
+      );
+    }
+    if (safeTax > 0) {
+      push(
+        '۲۱۲۰۱',
+        `مالیات بر ارزش افزوده فروش (پرداختنی)${rateText}`,
+        `اصلاح/برگشت مالیات بر ارزش افزوده${rateText} بابت برگشت ${params.returnNumber} (فاکتور ${params.sourceInvoiceNumber})`,
+        safeTax,
+        0
+      );
+    }
+  } else {
+    if (params.settlementMode === 'immediate_refund' && params.refundMethod) {
+      const acct = resolveSettlementAccountCodeName(
+        {
+          id: 'ret',
+          method: params.refundMethod,
+          amount: totalAmount,
+          financialAccountId: params.financialAccountId,
+        },
+        'sale',
+        params.contactName,
+        params.financialAccounts
+      );
+      push(
+        acct.accountCode,
+        acct.accountName,
+        `دریافت وجه برگشت از خرید ${params.returnNumber} (فاکتور ${params.sourceInvoiceNumber})`,
+        totalAmount,
+        0
+      );
+    } else {
+      push(
+        '۲۱۱۲۰۱',
+        `بستانکاران تجاری — ${params.contactName}`,
+        `کسر از بدهی به تأمین‌کننده بابت برگشت از خرید ${params.returnNumber} (فاکتور ${params.sourceInvoiceNumber})`,
+        totalAmount,
+        0
+      );
+    }
+    push(
+      '۱۱۳۱۰۱',
+      'موجودی کالا / برگشت از خرید',
+      `برگشت از خرید ${params.returnNumber} (بابت فاکتور ${params.sourceInvoiceNumber}) — ${params.contactName}`,
+      0,
+      netBase
+    );
+    if (safeTax > 0) {
+      push(
+        '۲۱۲۰۲',
+        `مالیات بر ارزش افزوده خرید (اعتبار دریافتنی)${rateText}`,
+        `اصلاح/برگشت اعتبار مالیات بر ارزش افزوده${rateText} بابت برگشت ${params.returnNumber} (فاکتور ${params.sourceInvoiceNumber})`,
+        0,
+        safeTax
       );
     }
   }
@@ -711,6 +875,7 @@ export function buildVouchersForExistingInvoices(
       contactName: inv.contactName,
       subtotal: inv.subtotal,
       discount: inv.discount,
+      taxPercent: inv.taxPercent,
       taxAmount: inv.taxAmount,
       serviceFee: inv.serviceFee,
       hourlyFee: inv.hourlyFee,

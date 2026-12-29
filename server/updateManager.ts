@@ -21,6 +21,9 @@ export interface AppliedUpdateResult {
   version?: string;
   releaseName?: string;
   backupFilename?: string;
+  backupChecksum?: string;
+  backupSizeBytes?: number;
+  preUpdateTotalRecords?: number;
   appliedAt?: string;
   changelog?: string[];
   htmlUrl?: string;
@@ -346,6 +349,9 @@ export async function checkGithubUpdate(params: {
 export function confirmAndRecordUpdate(payload: {
   backupConfirmed?: boolean;
   backupFilename?: string;
+  backupChecksum?: string;
+  backupSizeBytes?: number;
+  preUpdateTotalRecords?: number;
   version?: string;
   releaseName?: string;
   changelog?: string[];
@@ -355,6 +361,15 @@ export function confirmAndRecordUpdate(payload: {
     return {
       ok: false,
       error: 'برای ایمنی اطلاعات، ابتدا باید نسخه پشتیبان کامل تهیه و تأیید شود.',
+    };
+  }
+  const checksum = String(payload.backupChecksum || '').trim();
+  const sizeBytes = Number(payload.backupSizeBytes || 0);
+  if (!checksum || checksum.length < 8 || !Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+    return {
+      ok: false,
+      error:
+        'سلامت نسخه پشتیبان (کد کنترلی Checksum و حجم فایل) تأیید نشده است؛ به‌روزرسانی متوقف شد.',
     };
   }
   const version = String(payload.version || '').trim();
@@ -367,11 +382,20 @@ export function confirmAndRecordUpdate(payload: {
   const safeChangelog = Array.isArray(payload.changelog)
     ? payload.changelog.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 30)
     : [];
+  const totalRecords =
+    typeof payload.preUpdateTotalRecords === 'number' &&
+    Number.isFinite(payload.preUpdateTotalRecords) &&
+    payload.preUpdateTotalRecords >= 0
+      ? Math.round(payload.preUpdateTotalRecords)
+      : undefined;
   return {
     ok: true,
     version,
     releaseName: String(payload.releaseName || version).trim(),
     backupFilename: payload.backupFilename.trim(),
+    backupChecksum: checksum,
+    backupSizeBytes: Math.round(sizeBytes),
+    preUpdateTotalRecords: totalRecords,
     appliedAt: new Date().toISOString(),
     changelog: safeChangelog,
     htmlUrl: typeof payload.htmlUrl === 'string' && payload.htmlUrl.startsWith('https://github.com/')

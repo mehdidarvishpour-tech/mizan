@@ -101,6 +101,22 @@ function getGeminiClient(): GoogleGenAI | null {
   return cachedAiClient;
 }
 
+export type AiProviderId = 'gemini' | 'openai' | 'anthropic' | 'openrouter' | 'custom';
+
+export interface AiProviderStatus {
+  id: AiProviderId;
+  label: string;
+  envVarName: string;
+  secondaryEnvVar?: string;
+  configured: boolean;
+  /** Strictly masked placeholder when configured — never contains any real key characters. */
+  maskedPreview: string;
+  model: string;
+  supportsMultimodalInvoices: boolean;
+  baseUrlHost?: string;
+  notes: string;
+}
+
 export interface AiServiceStatus {
   configured: boolean;
   provider: string;
@@ -108,56 +124,522 @@ export interface AiServiceStatus {
   model: string;
   maxFileMb: number;
   supportedModes: Array<'voice' | 'photo' | 'pdf' | 'text'>;
+  providers: AiProviderStatus[];
+}
+
+export interface AiConnectionTestSuccess {
+  ok: true;
+  provider: AiProviderId;
+  providerLabel: string;
+  model: string;
+  httpStatus: number;
+  latencyMs: number;
+  message: string;
+}
+
+export interface AiConnectionTestFailure {
+  ok: false;
+  provider: AiProviderId;
+  providerLabel: string;
+  status: number;
+  httpStatus?: number;
+  latencyMs: number;
+  error: string;
+  cause: string;
+  solution: string;
+}
+
+export type AiConnectionTestResult = AiConnectionTestSuccess | AiConnectionTestFailure;
+
+const MASKED_KEY_VALUE = '••••••••••••';
+
+function isEnvKeyConfigured(envName: string, placeholder?: string): boolean {
+  const value = process.env[envName]?.trim();
+  if (!value) return false;
+  if (placeholder && value === placeholder) return false;
+  return true;
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!lower) return true;
+  if (
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower === '::' ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal')
+  ) {
+    return true;
+  }
+  // IPv4 private, loopback, link-local, metadata ranges
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(lower);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  // IPv6 ULA / link-local
+  if (lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) {
+    return true;
+  }
+  return false;
+}
+
+function parseSafeCustomBaseUrl(): { ok: true; url: URL } | { ok: false; cause: string; solution: string } {
+  const raw = process.env['CUSTOM_AI_BASE_URL']?.trim();
+  if (!raw) {
+    return {
+      ok: false,
+      cause: 'متغیر CUSTOM_AI_BASE_URL روی سرور تنظیم نشده است.',
+      solution: 'آدرس پایه API سازگار با OpenAI (مثلاً https://api.example.com/v1) را در Secrets سرور قرار دهید.',
+    };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return {
+      ok: false,
+      cause: 'قالب آدرس CUSTOM_AI_BASE_URL نامعتبر است.',
+      solution: 'آدرس باید با https:// آغاز شود و قالب URL معتبر داشته باشد.',
+    };
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    return {
+      ok: false,
+      cause: `پروتکل ${parsed.protocol} مجاز نیست.`,
+      solution: 'فقط پروتکل‌های https:// (توصیه‌شده) یا http:// پشتیبانی می‌شوند.',
+    };
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    return {
+      ok: false,
+      cause: 'آدرس‌های داخلی یا محلی (localhost / IP خصوصی) به دلیل حفاظت امنیتی SSRF مسدود هستند.',
+      solution: 'یک دامنه عمومی معتبر ارائه‌دهنده هوش مصنوعی با گواهی HTTPS تنظیم کنید.',
+    };
+  }
+  return { ok: true, url: parsed };
+}
+
+export function getAiProvidersStatus(): AiProviderStatus[] {
+  const geminiOk = isEnvKeyConfigured('GEMINI_API_KEY', 'MY_GEMINI_API_KEY');
+  const openaiOk = isEnvKeyConfigured('OPENAI_API_KEY');
+  const anthropicOk = isEnvKeyConfigured('ANTHROPIC_API_KEY');
+  const openrouterOk = isEnvKeyConfigured('OPENROUTER_API_KEY');
+  const customKeyOk = isEnvKeyConfigured('CUSTOM_AI_API_KEY');
+  const customUrlCheck = parseSafeCustomBaseUrl();
+  const customConfigured = customKeyOk && customUrlCheck.ok;
+
+  return [
+    {
+      id: 'gemini',
+      label: 'Google Gemini (اصلی برنامه)',
+      envVarName: 'GEMINI_API_KEY',
+      configured: geminiOk,
+      maskedPreview: geminiOk ? MASKED_KEY_VALUE : '',
+      model: 'gemini-helium',
+      supportsMultimodalInvoices: true,
+      notes: 'موتور فعال استخراج عکس، PDF، ویس فاکتورها و پردازش پیام‌های ربات بله.',
+    },
+    {
+      id: 'openai',
+      label: 'OpenAI (GPT)',
+      envVarName: 'OPENAI_API_KEY',
+      configured: openaiOk,
+      maskedPreview: openaiOk ? MASKED_KEY_VALUE : '',
+      model: 'gpt-4o-mini',
+      supportsMultimodalInvoices: true,
+      notes: 'سرویس پشتیبان / جایگزین برای تحلیل متن و بررسی اتصال سازمانی.',
+    },
+    {
+      id: 'anthropic',
+      label: 'Anthropic (Claude)',
+      envVarName: 'ANTHROPIC_API_KEY',
+      configured: anthropicOk,
+      maskedPreview: anthropicOk ? MASKED_KEY_VALUE : '',
+      model: 'claude-3-5-sonnet-latest',
+      supportsMultimodalInvoices: true,
+      notes: 'اتصال مستقیم سمت سرور جهت پایش کلید و آمادگی سناریوهای تحلیلی.',
+    },
+    {
+      id: 'openrouter',
+      label: 'OpenRouter (چندمدلی)',
+      envVarName: 'OPENROUTER_API_KEY',
+      configured: openrouterOk,
+      maskedPreview: openrouterOk ? MASKED_KEY_VALUE : '',
+      model: 'auto',
+      supportsMultimodalInvoices: true,
+      notes: 'درگاه یکپارچه برای دسترسی به چندین مدل زبانی و تصویری با یک کلید.',
+    },
+    {
+      id: 'custom',
+      label: 'سرویس‌دهنده سفارشی (OpenAI-Compatible)',
+      envVarName: 'CUSTOM_AI_API_KEY',
+      secondaryEnvVar: 'CUSTOM_AI_BASE_URL',
+      configured: customConfigured,
+      maskedPreview: customConfigured ? MASKED_KEY_VALUE : '',
+      model: process.env['CUSTOM_AI_MODEL']?.trim() || 'custom-model',
+      supportsMultimodalInvoices: false,
+      baseUrlHost: customUrlCheck.ok ? customUrlCheck.url.host : undefined,
+      notes: 'مناسب درگاه‌های ایرانی یا سرورهای اختصاصی سازگار با مسیر /models.',
+    },
+  ];
 }
 
 export function getAiServiceStatus(): AiServiceStatus {
-  const apiKey = process.env['GEMINI_API_KEY']?.trim();
-  const configured = Boolean(apiKey && apiKey !== 'MY_GEMINI_API_KEY');
+  const providers = getAiProvidersStatus();
+  const gemini = providers.find((p) => p.id === 'gemini');
   return {
-    configured,
+    configured: Boolean(gemini?.configured),
     provider: 'Google Gemini Interactions API',
     envVarName: 'GEMINI_API_KEY',
     model: 'gemini-helium',
     maxFileMb: 10,
     supportedModes: ['voice', 'photo', 'pdf', 'text'],
+    providers,
   };
 }
 
-export async function testAiServiceConnection(): Promise<
-  { ok: true; model: string; latencyMs: number } | { ok: false; status: number; error: string }
-> {
-  const ai = getGeminiClient();
-  if (!ai) {
+function classifyHttpStatusFailure(
+  provider: AiProviderId,
+  providerLabel: string,
+  envVarName: string,
+  httpStatus: number,
+  latencyMs: number
+): AiConnectionTestFailure {
+  if (httpStatus === 401 || httpStatus === 403) {
     return {
       ok: false,
-      status: 503,
-      error:
-        'کلید GEMINI_API_KEY روی سرور تنظیم نشده است. آن را در بخش Settings > Secrets یا فایل .env سرور اضافه کرده و سرور را مجدداً راه‌اندازی کنید.',
+      provider,
+      providerLabel,
+      status: httpStatus,
+      httpStatus,
+      latencyMs,
+      error: `کلید ${envVarName} نامعتبر است یا مجوز دسترسی ندارد (HTTP ${httpStatus}).`,
+      cause: 'سرویس‌دهنده کلید ارسال‌شده را رد کرد یا دسترسی حساب محدود است.',
+      solution: `کلید معتبر جدیدی از پنل ${providerLabel} دریافت کرده و در متغیر ${envVarName} بخش Secrets سرور جایگزین کنید.`,
     };
   }
+  if (httpStatus === 429) {
+    return {
+      ok: false,
+      provider,
+      providerLabel,
+      status: 429,
+      httpStatus,
+      latencyMs,
+      error: `سهمیه یا نرخ درخواست سرویس ${providerLabel} موقتاً تکمیل شده است (HTTP 429).`,
+      cause: 'محدودیت تعداد درخواست در دقیقه یا اتمام اعتبار پنل سرویس‌دهنده.',
+      solution: 'چند لحظه صبر کنید یا اعتبار و محدودیت نرخ کلید را در پنل ارائه‌دهنده بررسی نمایید.',
+    };
+  }
+  if (httpStatus === 404) {
+    return {
+      ok: false,
+      provider,
+      providerLabel,
+      status: 404,
+      httpStatus,
+      latencyMs,
+      error: `مسیر بررسی اتصال در سرویس ${providerLabel} یافت نشد (HTTP 404).`,
+      cause: 'آدرس پایه API یا مسیر /models روی سرویس‌دهنده در دسترس نیست.',
+      solution: 'آدرس CUSTOM_AI_BASE_URL یا سازگاری سرویس با استاندارد OpenAI را بررسی کنید.',
+    };
+  }
+  return {
+    ok: false,
+    provider,
+    providerLabel,
+    status: 502,
+    httpStatus,
+    latencyMs,
+    error: `پاسخ ناموفق از سرور ${providerLabel} دریافت شد (HTTP ${httpStatus}).`,
+    cause: 'اختلال موقت در سرور مقصد یا ناسازگاری پاسخ با استاندارد مورد انتظار.',
+    solution: 'وضعیت سرویس ارائه‌دهنده را بررسی کرده و چند لحظه بعد دوباره تست بگیرید.',
+  };
+}
+
+function classifyNetworkFailure(
+  provider: AiProviderId,
+  providerLabel: string,
+  latencyMs: number,
+  err: unknown
+): AiConnectionTestFailure {
+  const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+  return {
+    ok: false,
+    provider,
+    providerLabel,
+    status: isTimeout ? 504 : 502,
+    latencyMs,
+    error: isTimeout
+      ? `مهلت زمانی اتصال به ${providerLabel} به پایان رسید.`
+      : `برقراری ارتباط شبکه‌ای با ${providerLabel} ناموفق بود.`,
+    cause: isTimeout
+      ? 'سرور مقصد ظرف ۱۰ ثانیه پاسخی ارسال نکرد.'
+      : 'مسدود بودن شبکه خروجی سرور، خطای DNS یا در دسترس نبودن سرویس مقصد.',
+    solution: 'دسترسی اینترنت سرور، فایروال یا صحت آدرس دامنه ارائه‌دهنده را بررسی نمایید.',
+  };
+}
+
+export async function testAiServiceConnection(
+  rawProvider?: unknown
+): Promise<AiConnectionTestResult> {
+  const provider: AiProviderId =
+    rawProvider === 'openai' ||
+    rawProvider === 'anthropic' ||
+    rawProvider === 'openrouter' ||
+    rawProvider === 'custom'
+      ? rawProvider
+      : 'gemini';
+
   const startedAt = Date.now();
-  try {
-    const interaction = await ai.interactions.create({
-      model: 'gemini-helium',
-      input: 'Reply with OK.',
-      generation_config: { thinking_level: 'low' },
-      store: false,
-    });
-    if (!interaction.output_text?.trim()) {
+
+  if (provider === 'gemini') {
+    const providerLabel = 'Google Gemini';
+    const ai = getGeminiClient();
+    if (!ai) {
       return {
         ok: false,
-        status: 502,
-        error: 'پاسخ خالی از سرویس هوش مصنوعی دریافت شد.',
+        provider,
+        providerLabel,
+        status: 503,
+        latencyMs: 0,
+        error: 'کلید GEMINI_API_KEY روی سرور تنظیم نشده است.',
+        cause: 'متغیر محیطی GEMINI_API_KEY در سرور وجود ندارد یا هنوز مقدار نمونه را دارد.',
+        solution:
+          'کلید دریافتی را در بخش Settings > Secrets یا فایل .env سرور اضافه کرده و سرور را مجدداً راه‌اندازی کنید.',
       };
+    }
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-helium',
+        input: 'Reply with OK.',
+        generation_config: { thinking_level: 'low' },
+        store: false,
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!interaction.output_text?.trim()) {
+        return {
+          ok: false,
+          provider,
+          providerLabel,
+          status: 502,
+          latencyMs,
+          error: 'پاسخ خالی از سرویس هوش مصنوعی دریافت شد.',
+          cause: 'سرویس Gemini پاسخی بدون متن برگرداند.',
+          solution: 'چند لحظه بعد مجدداً تست اتصال بگیرید.',
+        };
+      }
+      return {
+        ok: true,
+        provider,
+        providerLabel,
+        model: 'gemini-helium',
+        httpStatus: 200,
+        latencyMs,
+        message: 'اتصال واقعی با Gemini برقرار شد و پاسخ مدل با موفقیت دریافت گردید.',
+      };
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      return {
+        ok: false,
+        provider,
+        providerLabel,
+        status: mapped.status,
+        httpStatus: mapped.status,
+        latencyMs: Date.now() - startedAt,
+        error: mapped.message,
+        cause:
+          mapped.status === 403
+            ? 'کلید نامعتبر است یا دسترسی به مدل مجاز نیست.'
+            : mapped.status === 429
+              ? 'سهمیه موقت یا محدودیت نرخ درخواست تکمیل شده است.'
+              : 'پاسخ ناموفق یا اختلال ارتباطی در اتصال به Gemini.',
+        solution: 'کلید GEMINI_API_KEY را در Settings > Secrets بررسی و سهمیه حساب را کنترل کنید.',
+      };
+    }
+  }
+
+  if (provider === 'openai') {
+    const providerLabel = 'OpenAI';
+    const apiKey = process.env['OPENAI_API_KEY']?.trim();
+    if (!apiKey) {
+      return {
+        ok: false,
+        provider,
+        providerLabel,
+        status: 503,
+        latencyMs: 0,
+        error: 'کلید OPENAI_API_KEY روی سرور تنظیم نشده است.',
+        cause: 'متغیر محیطی OPENAI_API_KEY خالی است.',
+        solution: 'کلید را در Settings > Secrets یا فایل .env سرور اضافه و سرور را ری‌استارت کنید.',
+      };
+    }
+    try {
+      const resp = await fetch('https://api.openai.com/v1/models', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!resp.ok) {
+        return classifyHttpStatusFailure(provider, providerLabel, 'OPENAI_API_KEY', resp.status, latencyMs);
+      }
+      return {
+        ok: true,
+        provider,
+        providerLabel,
+        model: 'gpt-4o-mini',
+        httpStatus: resp.status,
+        latencyMs,
+        message: 'کلید OpenAI تأیید شد و دسترسی به فهرست مدل‌ها با موفقیت برقرار است.',
+      };
+    } catch (err) {
+      return classifyNetworkFailure(provider, providerLabel, Date.now() - startedAt, err);
+    }
+  }
+
+  if (provider === 'anthropic') {
+    const providerLabel = 'Anthropic (Claude)';
+    const apiKey = process.env['ANTHROPIC_API_KEY']?.trim();
+    if (!apiKey) {
+      return {
+        ok: false,
+        provider,
+        providerLabel,
+        status: 503,
+        latencyMs: 0,
+        error: 'کلید ANTHROPIC_API_KEY روی سرور تنظیم نشده است.',
+        cause: 'متغیر محیطی ANTHROPIC_API_KEY خالی است.',
+        solution: 'کلید را در Settings > Secrets یا فایل .env سرور اضافه و سرور را ری‌استارت کنید.',
+      };
+    }
+    try {
+      const resp = await fetch('https://api.anthropic.com/v1/models', {
+        method: 'GET',
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        signal: AbortSignal.timeout(10000),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!resp.ok) {
+        return classifyHttpStatusFailure(provider, providerLabel, 'ANTHROPIC_API_KEY', resp.status, latencyMs);
+      }
+      return {
+        ok: true,
+        provider,
+        providerLabel,
+        model: 'claude-3-5-sonnet-latest',
+        httpStatus: resp.status,
+        latencyMs,
+        message: 'کلید Anthropic تأیید شد و ارتباط با سرور Claude برقرار است.',
+      };
+    } catch (err) {
+      return classifyNetworkFailure(provider, providerLabel, Date.now() - startedAt, err);
+    }
+  }
+
+  if (provider === 'openrouter') {
+    const providerLabel = 'OpenRouter';
+    const apiKey = process.env['OPENROUTER_API_KEY']?.trim();
+    if (!apiKey) {
+      return {
+        ok: false,
+        provider,
+        providerLabel,
+        status: 503,
+        latencyMs: 0,
+        error: 'کلید OPENROUTER_API_KEY روی سرور تنظیم نشده است.',
+        cause: 'متغیر محیطی OPENROUTER_API_KEY خالی است.',
+        solution: 'کلید را در Settings > Secrets یا فایل .env سرور اضافه و سرور را ری‌استارت کنید.',
+      };
+    }
+    try {
+      const resp = await fetch('https://openrouter.ai/api/v1/auth/key', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${apiKey}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      const latencyMs = Date.now() - startedAt;
+      if (!resp.ok) {
+        return classifyHttpStatusFailure(provider, providerLabel, 'OPENROUTER_API_KEY', resp.status, latencyMs);
+      }
+      return {
+        ok: true,
+        provider,
+        providerLabel,
+        model: 'auto',
+        httpStatus: resp.status,
+        latencyMs,
+        message: 'کلید OpenRouter معتبر است و احراز هویت با موفقیت انجام شد.',
+      };
+    } catch (err) {
+      return classifyNetworkFailure(provider, providerLabel, Date.now() - startedAt, err);
+    }
+  }
+
+  // Custom OpenAI-compatible provider (strict SSRF protection)
+  const providerLabel = 'سرویس سفارشی';
+  const apiKey = process.env['CUSTOM_AI_API_KEY']?.trim();
+  const baseCheck = parseSafeCustomBaseUrl();
+  if (!baseCheck.ok) {
+    return {
+      ok: false,
+      provider,
+      providerLabel,
+      status: 400,
+      latencyMs: 0,
+      error: baseCheck.cause,
+      cause: baseCheck.cause,
+      solution: baseCheck.solution,
+    };
+  }
+  if (!apiKey) {
+    return {
+      ok: false,
+      provider,
+      providerLabel,
+      status: 503,
+      latencyMs: 0,
+      error: 'کلید CUSTOM_AI_API_KEY روی سرور تنظیم نشده است.',
+      cause: 'متغیر محیطی CUSTOM_AI_API_KEY خالی است.',
+      solution: 'کلید را در Settings > Secrets یا فایل .env سرور اضافه و سرور را ری‌استارت کنید.',
+    };
+  }
+  const normalizedBase = baseCheck.url.toString().replace(/\/+$/, '');
+  const testUrl = normalizedBase.endsWith('/models') ? normalizedBase : `${normalizedBase}/models`;
+  try {
+    const resp = await fetch(testUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${apiKey}` },
+      redirect: 'error',
+      signal: AbortSignal.timeout(10000),
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      return classifyHttpStatusFailure(provider, providerLabel, 'CUSTOM_AI_API_KEY', resp.status, latencyMs);
     }
     return {
       ok: true,
-      model: 'gemini-helium',
-      latencyMs: Date.now() - startedAt,
+      provider,
+      providerLabel,
+      model: process.env['CUSTOM_AI_MODEL']?.trim() || 'custom-model',
+      httpStatus: resp.status,
+      latencyMs,
+      message: `اتصال به سرویس سفارشی (${baseCheck.url.host}) با موفقیت برقرار شد.`,
     };
   } catch (err) {
-    const mapped = mapGeminiError(err);
-    return { ok: false, status: mapped.status, error: mapped.message };
+    return classifyNetworkFailure(provider, providerLabel, Date.now() - startedAt, err);
   }
 }
 

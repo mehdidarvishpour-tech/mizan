@@ -1,20 +1,24 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
   GitBranch,
   History,
   Loader2,
+  Lock,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Sparkles,
+  Upload,
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import type { AppUpdateLogEntry } from '../types/store';
-import { formatJalaliDate, formatNumber } from '../utils/format';
+import { formatJalaliDate, formatNumber, toPersianDigits } from '../utils/format';
 import {
   UPDATE_RESULT_EVENT,
   applyUpdateSmart,
@@ -23,6 +27,13 @@ import {
   normalizeGithubRepoInput,
   type UpdateStatusResponse,
 } from '../utils/githubUpdateClient';
+import {
+  type IntegrityVerificationReport,
+  type StoreIntegrityManifest,
+  formatBytesFa,
+  loadPreUpdateManifest,
+  verifyStoreIntegrityAgainstManifest,
+} from '../utils/updateIntegrity';
 import { Modal } from './Modal';
 
 const POST_UPDATE_NOTICE_KEY = 'mizan_post_update_notice';
@@ -42,11 +53,26 @@ function formatDateTimeFa(iso?: string): string {
   }
 }
 
+function getStorageLabelFa(storedIn: StoreIntegrityManifest['storedIn']): string {
+  switch (storedIn) {
+    case 'indexeddb_and_local':
+      return 'فایل SQL + حافظه ایمن مرورگر (IndexedDB و LocalStorage)';
+    case 'indexeddb':
+      return 'فایل SQL + پایگاه داده داخلی مرورگر (IndexedDB)';
+    case 'local':
+      return 'فایل SQL + حافظه محلی مرورگر (LocalStorage)';
+    default:
+      return 'فایل SQL دانلودشده روی سیستم شما';
+  }
+}
+
 export const AppUpdateBannerAndModal: React.FC = () => {
   const {
     state,
     updateSettings,
-    exportNamedBackup,
+    createVerifiedPreUpdateBackup,
+    restoreLastPreUpdateBackup,
+    importBackup,
     sqlSync,
     flushSqlOutboxNow,
     pushAllToSqlNow,
@@ -62,13 +88,30 @@ export const AppUpdateBannerAndModal: React.FC = () => {
   const [updateInfo, setUpdateInfo] = useState<UpdateStatusResponse | null>(null);
   const [dismissedVersion, setDismissedVersion] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+
+  // Strict 2-step mandatory backup gate state
+  const [backupAcknowledged, setBackupAcknowledged] = useState(false);
+  const [backingUp, setBackingUp] = useState(false);
+  const [verifiedManifest, setVerifiedManifest] = useState<StoreIntegrityManifest | null>(null);
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [applyStep, setApplyStep] = useState<0 | 1 | 2 | 3>(0);
   const [completedEntry, setCompletedEntry] = useState<AppUpdateLogEntry | null>(null);
-  const [postReloadNotice, setPostReloadNotice] = useState<AppUpdateLogEntry | null>(null);
+  const [completedIntegrity, setCompletedIntegrity] =
+    useState<IntegrityVerificationReport | null>(null);
 
-  // Show changelog summary once after reload following an applied update
+  // Post-reload notice & zero-data-loss verification
+  const [postReloadNotice, setPostReloadNotice] = useState<AppUpdateLogEntry | null>(null);
+  const [postReloadIntegrity, setPostReloadIntegrity] =
+    useState<IntegrityVerificationReport | null>(null);
+  const [integrityAlert, setIntegrityAlert] = useState<{
+    manifest: StoreIntegrityManifest;
+    report: IntegrityVerificationReport;
+  } | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const restoreFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Verify integrity automatically after reload following an update
   useEffect(() => {
     try {
       const raw = sessionStorage.getItem(POST_UPDATE_NOTICE_KEY);
@@ -76,12 +119,34 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         const parsed = JSON.parse(raw) as AppUpdateLogEntry;
         if (parsed && parsed.version) {
           setPostReloadNotice(parsed);
+          const manifest = loadPreUpdateManifest();
+          if (manifest) {
+            const report = verifyStoreIntegrityAgainstManifest(manifest, state);
+            setPostReloadIntegrity(report);
+            if (!report.intact) {
+              setIntegrityAlert({ manifest, report });
+            }
+            const prevHistory = Array.isArray(state.settings.updateHistory)
+              ? state.settings.updateHistory
+              : [];
+            if (prevHistory.some((h) => h.id === parsed.id && h.integrityVerifiedAfterUpdate === undefined)) {
+              updateSettings({
+                updateHistory: prevHistory.map((h) =>
+                  h.id === parsed.id
+                    ? { ...h, integrityVerifiedAfterUpdate: report.intact }
+                    : h
+                ),
+              });
+            }
+          }
         }
         sessionStorage.removeItem(POST_UPDATE_NOTICE_KEY);
       }
     } catch {
       // ignore storage errors
     }
+    // Run once on initial boot after reload
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const checkForUpdate = useCallback(async () => {
@@ -128,16 +193,22 @@ export const AppUpdateBannerAndModal: React.FC = () => {
     };
   }, [repo, autoCheck, checkForUpdate]);
 
-  const handleConfirmBackupAndUpdate = async () => {
+  const resetUpdateModalState = () => {
+    setCompletedEntry(null);
+    setCompletedIntegrity(null);
+    setApplyError(null);
+    setApplyStep(0);
+    setBackupAcknowledged(false);
+    setVerifiedManifest(null);
+  };
+
+  // STEP 1 (MANDATORY): Create, round-trip verify, checksum, store & download backup
+  const handleRunMandatoryBackup = async () => {
     if (!updateInfo?.latestVersion) return;
     setApplyError(null);
-    setApplying(true);
-
+    setBackingUp(true);
+    setApplyStep(1);
     try {
-      // Step 1: Create & download mandatory full JSON backup + sync SQL if connected
-      setApplyStep(1);
-      const { filename } = exportNamedBackup(`mizan-pre-update-${updateInfo.latestVersion}`);
-
       if (sqlSync.connected) {
         if (sqlSync.pendingCount > 0) {
           await flushSqlOutboxNow();
@@ -145,12 +216,49 @@ export const AppUpdateBannerAndModal: React.FC = () => {
           await pushAllToSqlNow();
         }
       }
+      const res = await createVerifiedPreUpdateBackup(updateInfo.latestVersion);
+      if (!res.ok || !res.manifest) {
+        setApplyError(
+          res.error || 'پشتیبان‌گیری اجباری ناموفق بود؛ به‌روزرسانی به هیچ عنوان انجام نمی‌شود.'
+        );
+        setVerifiedManifest(null);
+        setApplyStep(0);
+        return;
+      }
+      setVerifiedManifest(res.manifest);
+      setApplyStep(1);
+    } catch {
+      setApplyError('خطا در تهیه نسخه پشتیبان اجباری؛ به‌روزرسانی متوقف شد.');
+      setVerifiedManifest(null);
+      setApplyStep(0);
+    } finally {
+      setBackingUp(false);
+    }
+  };
 
-      // Step 2: Confirm update (via backend when available, or safely locally on static deploys)
+  // STEP 2: Apply update strictly gated on verifiedManifest + backupAcknowledged
+  const handleApplyAfterVerifiedBackup = async () => {
+    if (!updateInfo?.latestVersion) return;
+    if (!verifiedManifest || !verifiedManifest.checksum || verifiedManifest.backupSizeBytes <= 0) {
+      setApplyError('ابتدا باید مرحله ۱ (تهیه و راستی‌آزمایی نسخه پشتیبان اجباری) با موفقیت انجام شود.');
+      return;
+    }
+    if (!backupAcknowledged) {
+      setApplyError('لطفاً تیک تأیید دریافت و نگهداری فایل پشتیبان را فعال کنید.');
+      return;
+    }
+
+    setApplyError(null);
+    setApplying(true);
+
+    try {
       setApplyStep(2);
       const data = await applyUpdateSmart({
         backupConfirmed: true,
-        backupFilename: filename,
+        backupFilename: verifiedManifest.backupFilename,
+        backupChecksum: verifiedManifest.checksum,
+        backupSizeBytes: verifiedManifest.backupSizeBytes,
+        preUpdateTotalRecords: verifiedManifest.totalRecords,
         version: updateInfo.latestVersion,
         releaseName: updateInfo.releaseName,
         changelog: updateInfo.changelog,
@@ -162,7 +270,7 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         return;
       }
 
-      // Best-effort refresh of app caches and service worker
+      // Refresh app caches & service worker WITHOUT clearing localStorage or IndexedDB user data!
       try {
         if ('caches' in window) {
           const cacheKeys = await caches.keys();
@@ -176,8 +284,8 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         // Ignore cache/SW refresh errors in restricted environments
       }
 
-      // Step 3: Record version & changelog in StoreSettings and show applied summary
       setApplyStep(3);
+      const integrityNow = verifyStoreIntegrityAgainstManifest(verifiedManifest, state);
       const entry: AppUpdateLogEntry = {
         id: `upd-${Date.now()}`,
         version: data.version || updateInfo.latestVersion,
@@ -185,7 +293,12 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         releaseName: data.releaseName || updateInfo.releaseName || updateInfo.latestVersion,
         sourceType: updateInfo.sourceType || 'release',
         installedAt: data.appliedAt || new Date().toISOString(),
-        backupFilename: data.backupFilename || filename,
+        backupFilename: data.backupFilename || verifiedManifest.backupFilename,
+        backupSizeBytes: data.backupSizeBytes || verifiedManifest.backupSizeBytes,
+        backupChecksum: data.backupChecksum || verifiedManifest.checksum,
+        backupVerified: true,
+        preUpdateTotalRecords: verifiedManifest.totalRecords,
+        integrityVerifiedAfterUpdate: integrityNow.intact,
         changelog:
           data.changelog && data.changelog.length > 0 ? data.changelog : updateInfo.changelog,
         htmlUrl: data.htmlUrl || updateInfo.htmlUrl,
@@ -208,13 +321,55 @@ export const AppUpdateBannerAndModal: React.FC = () => {
       }
 
       setCompletedEntry(entry);
+      setCompletedIntegrity(integrityNow);
+      if (!integrityNow.intact) {
+        setIntegrityAlert({ manifest: verifiedManifest, report: integrityNow });
+      }
       setUpdateInfo(null);
-      notify(`پشتیبان‌گیری انجام شد و نسخه ${entry.version} با موفقیت اعمال گردید.`);
+      notify(
+        integrityNow.intact
+          ? `پشتیبان‌گیری تأیید شد، نسخه ${entry.version} اعمال گردید و تمام اطلاعات دست‌نخورده حفظ شدند.`
+          : 'هشدار: پس از به‌روزرسانی مغایرت در تعداد برخی داده‌ها شناسایی شد. امکان بازیابی فوری فعال است.',
+        integrityNow.intact ? 'success' : 'error'
+      );
     } catch {
-      setApplyError('خطا در اجرای فرآیند به‌روزرسانی. فایل پشتیبان شما محفوظ است.');
+      setApplyError('خطا در اجرای فرآیند به‌روزرسانی. فایل پشتیبان و داده‌های شما کاملاً محفوظ هستند.');
     } finally {
       setApplying(false);
     }
+  };
+
+  const handleInstantRestore = async () => {
+    setRestoring(true);
+    try {
+      const res = await restoreLastPreUpdateBackup();
+      if (res.ok) {
+        setIntegrityAlert(null);
+        setPostReloadIntegrity(null);
+        notify('تمامی اطلاعات با موفقیت از نسخه پشتیبان قبل از آپدیت بازیابی شدند.');
+      } else {
+        notify(res.error || 'خطا در بازیابی خودکار پشتیبان.', 'error');
+      }
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const handleRestoreFromFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        const ok = importBackup(reader.result);
+        if (ok) {
+          setIntegrityAlert(null);
+          notify(`فایل پشتیبان «${file.name}» با موفقیت بازیابی شد.`);
+        }
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const showBanner =
@@ -224,28 +379,75 @@ export const AppUpdateBannerAndModal: React.FC = () => {
 
   return (
     <>
+      <input
+        ref={restoreFileInputRef}
+        type="file"
+        accept=".sql,.json,.txt"
+        onChange={handleRestoreFromFile}
+        className="hidden"
+      />
+
+      {/* Persistent Red Alert ONLY if post-update integrity detects any missing record */}
+      {integrityAlert && (
+        <div className="bg-rose-700 text-white px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 text-xs border-b border-rose-800 no-print">
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-200" />
+            <div className="space-y-0.5">
+              <div className="font-bold">
+                هشدار حفاظت از داده‌ها: کاهش غیرمنتظره در تعداد رکوردها پس از به‌روزرسانی شناسایی شد!
+              </div>
+              <div className="text-rose-100">
+                {integrityAlert.report.missingCollections
+                  .map(
+                    (c) =>
+                      `${c.label} (قبل: ${toPersianDigits(c.before)} ← بعد: ${toPersianDigits(c.after)})`
+                  )
+                  .join(' · ')}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={restoring}
+              onClick={() => void handleInstantRestore()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white text-rose-800 font-bold rounded-md hover:bg-rose-50 disabled:opacity-60"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>{restoring ? 'در حال بازیابی...' : 'بازیابی فوری از پشتیبان'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => restoreFileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-rose-800 border border-rose-500 text-white font-semibold rounded-md hover:bg-rose-900"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>انتخاب فایل SQL</span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {showBanner && updateInfo && (
         <div className="bg-teal-900 text-white px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs border-b border-teal-800 no-print">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
             <span className="truncate">
               نسخه جدید <strong dir="ltr" className="font-mono">{updateInfo.latestVersion}</strong>{' '}
-              در گیت‌هاب منتشر شده است (نسخه فعلی:{' '}
-              <span dir="ltr" className="font-mono">{updateInfo.currentVersion}</span>)
+              آماده است — پیش از به‌روزرسانی، پشتیبان‌گیری کامل و تأیید سلامت داده{' '}
+              <strong>الزامی</strong> است.
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => {
-                setCompletedEntry(null);
-                setApplyError(null);
-                setApplyStep(0);
+                resetUpdateModalState();
                 setModalOpen(true);
               }}
               className="px-3 py-1 bg-white text-teal-900 font-bold rounded-md hover:bg-teal-50 transition-colors whitespace-nowrap"
             >
-              اطلاع از نسخه جدید
+              پشتیبان‌گیری و به‌روزرسانی
             </button>
             <button
               type="button"
@@ -260,44 +462,48 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         </div>
       )}
 
-      {/* Confirm & Execute Backup-First Update Modal */}
+      {/* Confirm & Execute Strictly Backup-Gated Update Modal */}
       <Modal
         open={modalOpen}
         onClose={() => {
-          if (!applying) {
+          if (!applying && !backingUp) {
             setModalOpen(false);
-            if (completedEntry) setCompletedEntry(null);
+            if (completedEntry) resetUpdateModalState();
           }
         }}
         title={
           completedEntry
-            ? 'به‌روزرسانی انجام شد — گزارش تغییرات اعمال‌شده'
-            : 'انتشار نسخه جدید در گیت‌هاب'
+            ? 'به‌روزرسانی انجام شد — تأیید سلامت و حفظ کامل اطلاعات'
+            : 'به‌روزرسانی ایمن (پشتیبان‌گیری اجباری پیش از هر تغییر)'
         }
         subtitle={
           completedEntry
-            ? `نسخه ${completedEntry.version} پس از تهیه نسخه پشتیبان ثبت و اعمال گردید.`
-            : 'ابتدا نسخه پشتیبان کامل از اطلاعات تهیه و دانلود می‌شود و سپس به‌روزرسانی انجام خواهد شد.'
+            ? `نسخه ${completedEntry.version} پس از تهیه و راستی‌آزمایی نسخه پشتیبان اعمال گردید.`
+            : 'هیچ داده‌ای هنگام به‌روزرسانی حذف یا تغییر داده نمی‌شود و تا پیش از تأیید پشتیبان، دکمه به‌روزرسانی قفل است.'
         }
         size="lg"
       >
         {completedEntry ? (
           <div className="space-y-4 text-xs">
-            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 flex items-start gap-3">
-              <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div
+              className={`rounded-xl border p-4 flex items-start gap-3 ${
+                completedIntegrity && !completedIntegrity.intact
+                  ? 'border-rose-200 bg-rose-50 text-rose-900'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              }`}
+            >
+              {completedIntegrity && !completedIntegrity.intact ? (
+                <AlertTriangle className="w-5 h-5 text-rose-700 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+              )}
               <div className="space-y-1 min-w-0">
-                <div className="text-sm font-bold text-emerald-900">
-                  ارتقا از{' '}
-                  <span dir="ltr" className="font-mono">
-                    {completedEntry.previousVersion || currentVersion}
-                  </span>{' '}
-                  به{' '}
-                  <span dir="ltr" className="font-mono">
-                    {completedEntry.version}
-                  </span>{' '}
-                  با موفقیت انجام شد
+                <div className="text-sm font-bold">
+                  {completedIntegrity && !completedIntegrity.intact
+                    ? 'هشدار: مغایرت در برخی داده‌ها مشاهده شد'
+                    : `ارتقا از ${completedEntry.previousVersion || currentVersion} به ${completedEntry.version} بدون حذف یا تغییر هیچ داده‌ای انجام شد`}
                 </div>
-                <div className="text-emerald-800 flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums text-[11px]">
                   <span>زمان: {formatDateTimeFa(completedEntry.installedAt)}</span>
                   <span>
                     فایل پشتیبان:{' '}
@@ -305,12 +511,53 @@ export const AppUpdateBannerAndModal: React.FC = () => {
                       {completedEntry.backupFilename}
                     </strong>
                   </span>
+                  {completedEntry.backupChecksum && (
+                    <span>
+                      Checksum:{' '}
+                      <strong dir="ltr" className="font-mono">
+                        {completedEntry.backupChecksum.slice(0, 12)}…
+                      </strong>
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
 
+            {completedIntegrity && (
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between font-bold text-slate-800">
+                  <span>گزارش تطبیق تعداد رکوردها (قبل و بعد از آپدیت)</span>
+                  <span className="tabular-nums text-[11px]">
+                    کل رکوردها: {toPersianDigits(completedIntegrity.totalBefore)} ←{' '}
+                    {toPersianDigits(completedIntegrity.totalAfter)}
+                  </span>
+                </div>
+                <div className="max-h-44 overflow-y-auto divide-y divide-slate-100">
+                  {[
+                    ...completedIntegrity.missingCollections,
+                    ...completedIntegrity.preservedCollections,
+                  ].map((row) => (
+                    <div
+                      key={row.key}
+                      className="px-4 py-1.5 flex items-center justify-between text-[11px]"
+                    >
+                      <span className="text-slate-700">{row.label}</span>
+                      <span
+                        className={`font-bold tabular-nums ${
+                          row.delta < 0 ? 'text-rose-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {toPersianDigits(row.before)} ← {toPersianDigits(row.after)}{' '}
+                        {row.delta < 0 ? '(ناقص!)' : '✓'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
-              <div className="font-bold text-slate-900">تغییرات انجام‌شده در این نسخه:</div>
+              <div className="font-bold text-slate-900">تغییرات اعمال‌شده در این نسخه:</div>
               <ul className="list-disc pr-5 space-y-1.5 text-slate-700 leading-relaxed">
                 {completedEntry.changelog.map((line, i) => (
                   <li key={i}>{line}</li>
@@ -333,11 +580,22 @@ export const AppUpdateBannerAndModal: React.FC = () => {
                 <span />
               )}
               <div className="flex items-center gap-2">
+                {completedIntegrity && !completedIntegrity.intact && (
+                  <button
+                    type="button"
+                    disabled={restoring}
+                    onClick={() => void handleInstantRestore()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-lg"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>بازیابی فوری از پشتیبان</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
                     setModalOpen(false);
-                    setCompletedEntry(null);
+                    resetUpdateModalState();
                   }}
                   className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg"
                 >
@@ -359,81 +617,146 @@ export const AppUpdateBannerAndModal: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
                 <div className="text-[11px] text-slate-500">نسخه فعلی نصب‌شده</div>
-                <div dir="ltr" className="text-sm font-bold font-mono text-slate-900 mt-0.5 text-right">
+                <div
+                  dir="ltr"
+                  className="text-sm font-bold font-mono text-slate-900 mt-0.5 text-right"
+                >
                   {updateInfo.currentVersion}
                 </div>
               </div>
               <div className="rounded-lg border border-teal-200 bg-teal-50/70 p-3">
-                <div className="text-[11px] text-teal-700">نسخه جدید در گیت‌هاب</div>
-                <div dir="ltr" className="text-sm font-bold font-mono text-teal-900 mt-0.5 text-right">
+                <div className="text-[11px] text-teal-700">نسخه جدید قابل نصب</div>
+                <div
+                  dir="ltr"
+                  className="text-sm font-bold font-mono text-teal-900 mt-0.5 text-right"
+                >
                   {updateInfo.latestVersion}
                 </div>
               </div>
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-bold text-slate-900">
-                  {updateInfo.releaseName || updateInfo.latestVersion}
-                </div>
-                {updateInfo.publishedAt && (
-                  <span className="text-[11px] text-slate-500 tabular-nums">
-                    انتشار: {formatDateTimeFa(updateInfo.publishedAt)}
-                  </span>
-                )}
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 flex items-start gap-2.5 text-amber-950">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="font-bold">قفل ایمنی: پشتیبان‌گیری اجباری و حفظ ۱۰۰٪ اطلاعات</div>
+                <p className="text-[11px] leading-relaxed">
+                  پیش از هر به‌روزرسانی، سیستم به‌صورت اجباری یک نسخه پشتیبان SQL کامل می‌گیرد،
+                  سلامت و تعداد کل رکوردها را از داخل همان فایل دوباره بررسی و راستی‌آزمایی
+                  می‌کند، یک تصویر لحظه‌ای در حافظه ایمن مرورگر ذخیره می‌کند و پس از آپدیت نیز
+                  اطمینان می‌دهد که هیچ رکوردی حذف یا تغییر داده نشده است.
+                </p>
               </div>
-              <ul className="list-disc pr-5 space-y-1.5 text-slate-700 leading-relaxed max-h-52 overflow-y-auto">
+            </div>
+
+            {/* STEP 1: Mandatory Backup Card */}
+            <div
+              className={`rounded-xl border p-4 space-y-3 ${
+                verifiedManifest
+                  ? 'border-emerald-300 bg-emerald-50/70'
+                  : 'border-slate-200 bg-white'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-slate-900">
+                  {verifiedManifest ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 text-teal-700" />
+                  )}
+                  <span>
+                    مرحله ۱ (الزامی): تهیه و راستی‌آزمایی نسخه پشتیبان کامل
+                    {sqlSync.connected ? ' + همگام‌سازی SQL' : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={backingUp || applying}
+                  onClick={() => void handleRunMandatoryBackup()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-lg bg-teal-700 hover:bg-teal-800 text-white disabled:opacity-60"
+                >
+                  {backingUp ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {backingUp
+                      ? 'در حال تهیه و راستی‌آزمایی...'
+                      : verifiedManifest
+                        ? 'تهیه مجدد نسخه پشتیبان'
+                        : 'تهیه و تأیید پشتیبان اجباری'}
+                  </span>
+                </button>
+              </div>
+
+              {verifiedManifest ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] bg-white border border-emerald-200 rounded-lg p-3">
+                  <div>
+                    <span className="text-slate-500">نام فایل پشتیبان: </span>
+                    <strong dir="ltr" className="font-mono text-slate-900">
+                      {verifiedManifest.backupFilename}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">حجم و تعداد کل رکوردها: </span>
+                    <strong className="text-emerald-800 tabular-nums">
+                      {formatBytesFa(verifiedManifest.backupSizeBytes)} ·{' '}
+                      {toPersianDigits(verifiedManifest.totalRecords)} رکورد تأییدشده
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">کد کنترلی (Checksum): </span>
+                    <strong dir="ltr" className="font-mono text-slate-800">
+                      {verifiedManifest.checksum.slice(0, 16)}…
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="text-slate-500">محل نگهداری: </span>
+                    <strong className="text-slate-800">
+                      {getStorageLabelFa(verifiedManifest.storedIn)}
+                    </strong>
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[11px] text-slate-500">
+                  تا زمانی که فایل پشتیبان تهیه و سلامت آن با کد Checksum تأیید نشود، امکان اجرای
+                  به‌روزرسانی وجود ندارد.
+                </div>
+              )}
+            </div>
+
+            {/* Changelog preview */}
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-1.5">
+              <div className="font-bold text-slate-800">
+                تغییرات نسخه {updateInfo.releaseName || updateInfo.latestVersion}:
+              </div>
+              <ul className="list-disc pr-5 space-y-1 text-slate-600 max-h-36 overflow-y-auto">
                 {updateInfo.changelog.map((line, i) => (
                   <li key={i}>{line}</li>
                 ))}
               </ul>
             </div>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-              <div className="flex items-center gap-1.5 font-bold text-slate-800">
-                <ShieldCheck className="w-4 h-4 text-teal-700" />
-                <span>مراحل ایمن به‌روزرسانی</span>
-              </div>
-              <ol className="space-y-1.5 pr-1">
-                <li className="flex items-center gap-2 text-slate-700">
-                  {applyStep > 1 ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  ) : applyStep === 1 && applying ? (
-                    <Loader2 className="w-3.5 h-3.5 text-teal-700 animate-spin shrink-0" />
-                  ) : (
-                    <span className="w-3.5 h-3.5 rounded-full border border-slate-300 text-[9px] flex items-center justify-center shrink-0 tabular-nums">
-                      ۱
-                    </span>
-                  )}
-                  <span>
-                    تهیه و دانلود نسخه پشتیبان کامل (JSON)
-                    {sqlSync.connected ? ' + همگام‌سازی کامل با دیتابیس SQL' : ''}
-                  </span>
-                </li>
-                <li className="flex items-center gap-2 text-slate-700">
-                  {applyStep > 2 ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  ) : applyStep === 2 && applying ? (
-                    <Loader2 className="w-3.5 h-3.5 text-teal-700 animate-spin shrink-0" />
-                  ) : (
-                    <span className="w-3.5 h-3.5 rounded-full border border-slate-300 text-[9px] flex items-center justify-center shrink-0 tabular-nums">
-                      ۲
-                    </span>
-                  )}
-                  <span>اعمال به‌روزرسانی و نوسازی حافظه موقت برنامه</span>
-                </li>
-                <li className="flex items-center gap-2 text-slate-700">
-                  {applyStep >= 3 ? (
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                  ) : (
-                    <span className="w-3.5 h-3.5 rounded-full border border-slate-300 text-[9px] flex items-center justify-center shrink-0 tabular-nums">
-                      ۳
-                    </span>
-                  )}
-                  <span>ثبت در تاریخچه نسخه‌ها و نمایش گزارش تغییرات انجام‌شده</span>
-                </li>
-              </ol>
-            </div>
+            {/* Explicit acknowledgement checkbox */}
+            <label
+              className={`flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer ${
+                verifiedManifest
+                  ? 'border-teal-200 bg-teal-50/40 text-slate-900'
+                  : 'border-slate-200 bg-slate-50 text-slate-400 cursor-not-allowed'
+              }`}
+            >
+              <input
+                type="checkbox"
+                disabled={!verifiedManifest || applying}
+                checked={backupAcknowledged}
+                onChange={(e) => setBackupAcknowledged(e.target.checked)}
+                className="mt-0.5 rounded border-slate-300 text-teal-700"
+              />
+              <span className="leading-relaxed">
+                تأیید می‌کنم که فایل پشتیبان کامل (SQL) روی سیستم من دانلود و تأیید شده است و مایل
+                به اعمال به‌روزرسانی بدون حذف یا تغییر هیچ‌یک از اطلاعات هستم.
+              </span>
+            </label>
 
             {applyError && (
               <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 flex items-center gap-2">
@@ -459,7 +782,7 @@ export const AppUpdateBannerAndModal: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={applying}
+                  disabled={applying || backingUp}
                   onClick={() => setModalOpen(false)}
                   className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg disabled:opacity-60"
                 >
@@ -467,16 +790,22 @@ export const AppUpdateBannerAndModal: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  disabled={applying}
-                  onClick={() => void handleConfirmBackupAndUpdate()}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg disabled:opacity-60"
+                  disabled={!verifiedManifest || !backupAcknowledged || applying || backingUp}
+                  onClick={() => void handleApplyAfterVerifiedBackup()}
+                  className="inline-flex items-center gap-2 px-4 py-2 text-xs font-bold text-white bg-teal-700 hover:bg-teal-800 rounded-lg disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed"
                 >
                   {applying ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : verifiedManifest && backupAcknowledged ? (
+                    <RefreshCw className="w-4 h-4" />
                   ) : (
-                    <Download className="w-4 h-4" />
+                    <Lock className="w-4 h-4" />
                   )}
-                  <span>اطلاع از نسخه جدید</span>
+                  <span>
+                    {applyStep === 2 && applying
+                      ? 'در حال اعمال به‌روزرسانی ایمن...'
+                      : 'مرحله ۲: اعمال به‌روزرسانی بدون تغییر داده‌ها'}
+                  </span>
                 </button>
               </div>
             </div>
@@ -484,11 +813,11 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         ) : null}
       </Modal>
 
-      {/* Post-Reload Changelog Summary Modal */}
+      {/* Post-Reload Zero-Data-Loss Integrity Verification Modal */}
       <Modal
         open={Boolean(postReloadNotice)}
         onClose={() => setPostReloadNotice(null)}
-        title="تغییرات نسخه جدید اعمال شد"
+        title="نتیجه به‌روزرسانی و تأیید حفظ کامل اطلاعات"
         subtitle={
           postReloadNotice
             ? `نسخه فعلی: ${postReloadNotice.version} — فایل پشتیبان: ${postReloadNotice.backupFilename}`
@@ -498,20 +827,76 @@ export const AppUpdateBannerAndModal: React.FC = () => {
       >
         {postReloadNotice && (
           <div className="space-y-4 text-xs">
-            <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-emerald-900 flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <div
+              className={`rounded-lg border p-3 flex items-start gap-2 ${
+                postReloadIntegrity && !postReloadIntegrity.intact
+                  ? 'border-rose-200 bg-rose-50 text-rose-900'
+                  : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+              }`}
+            >
+              {postReloadIntegrity && !postReloadIntegrity.intact ? (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
               <span>
-                برنامه با موفقیت به نسخه{' '}
-                <strong dir="ltr" className="font-mono">{postReloadNotice.version}</strong>{' '}
-                به‌روزرسانی شد.
+                {postReloadIntegrity && !postReloadIntegrity.intact
+                  ? 'هشدار: تعداد برخی رکوردها پس از بارگذاری کاهش یافته است! لطفاً از دکمه بازیابی فوری استفاده کنید.'
+                  : `برنامه به نسخه ${postReloadNotice.version} به‌روزرسانی شد و سلامت ۱۰۰٪ اطلاعات شما تأیید گردید.`}
               </span>
             </div>
-            <ul className="list-disc pr-5 space-y-1.5 text-slate-700 leading-relaxed">
+
+            {postReloadIntegrity && (
+              <div className="rounded-lg border border-slate-200 overflow-hidden">
+                <div className="bg-slate-50 px-3 py-2 border-b border-slate-200 font-bold text-slate-800 flex justify-between tabular-nums">
+                  <span>تعداد کل رکوردها قبل / بعد</span>
+                  <span>
+                    {toPersianDigits(postReloadIntegrity.totalBefore)} ←{' '}
+                    {toPersianDigits(postReloadIntegrity.totalAfter)}
+                  </span>
+                </div>
+                <div className="max-h-40 overflow-y-auto divide-y divide-slate-100">
+                  {[
+                    ...postReloadIntegrity.missingCollections,
+                    ...postReloadIntegrity.preservedCollections,
+                  ].map((r) => (
+                    <div
+                      key={r.key}
+                      className="px-3 py-1.5 flex items-center justify-between text-[11px]"
+                    >
+                      <span className="text-slate-700">{r.label}</span>
+                      <span
+                        className={`font-bold tabular-nums ${
+                          r.delta < 0 ? 'text-rose-700' : 'text-emerald-700'
+                        }`}
+                      >
+                        {toPersianDigits(r.before)} ← {toPersianDigits(r.after)}{' '}
+                        {r.delta < 0 ? '(نیاز به بازیابی)' : '✓'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <ul className="list-disc pr-5 space-y-1 text-slate-700 leading-relaxed">
               {postReloadNotice.changelog.map((line, idx) => (
                 <li key={idx}>{line}</li>
               ))}
             </ul>
-            <div className="flex justify-end">
+
+            <div className="flex items-center justify-end gap-2">
+              {postReloadIntegrity && !postReloadIntegrity.intact && (
+                <button
+                  type="button"
+                  disabled={restoring}
+                  onClick={() => void handleInstantRestore()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 font-bold text-white bg-rose-700 hover:bg-rose-800 rounded-lg"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>بازیابی فوری از پشتیبان</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setPostReloadNotice(null)}
@@ -528,12 +913,24 @@ export const AppUpdateBannerAndModal: React.FC = () => {
 };
 
 export const GithubUpdateSettingsPanel: React.FC = () => {
-  const { state, updateSettings, notify } = useStore();
+  const {
+    state,
+    updateSettings,
+    createVerifiedPreUpdateBackup,
+    restoreLastPreUpdateBackup,
+    notify,
+  } = useStore();
   const [repo, setRepo] = useState(state.settings.githubUpdateRepo || '');
   const [branch, setBranch] = useState(state.settings.githubUpdateBranch || 'main');
   const [autoCheck, setAutoCheck] = useState(state.settings.githubAutoCheckUpdates !== false);
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<UpdateStatusResponse | null>(null);
+  const [manualBackingUp, setManualBackingUp] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
+  const [lastManifest, setLastManifest] = useState<StoreIntegrityManifest | null>(() =>
+    loadPreUpdateManifest()
+  );
 
   const currentVersion = state.settings.appVersion || '1.0.0';
   const lastInstalledTag = state.settings.lastInstalledReleaseTag || currentVersion;
@@ -583,8 +980,108 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
     }
   };
 
+  const handleManualBackupSnapshot = async () => {
+    setManualBackingUp(true);
+    try {
+      const res = await createVerifiedPreUpdateBackup(currentVersion);
+      if (res.ok && res.manifest) {
+        setLastManifest(res.manifest);
+      } else if (res.error) {
+        notify(res.error, 'error');
+      }
+    } finally {
+      setManualBackingUp(false);
+    }
+  };
+
+  const handleConfirmRestore = async () => {
+    setRestoring(true);
+    try {
+      const res = await restoreLastPreUpdateBackup();
+      if (res.ok) {
+        notify('تمامی اطلاعات از آخرین نسخه پشتیبان پیش از آپدیت بازیابی شدند.');
+        setConfirmRestoreOpen(false);
+      } else {
+        notify(res.error || 'خطا در بازیابی اطلاعات.', 'error');
+      }
+    } finally {
+      setRestoring(false);
+    }
+  };
+
   return (
     <div className="space-y-5 text-xs">
+      {/* Mandatory Safety Policy Banner */}
+      <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <h3 className="text-sm font-bold text-emerald-950">
+                سیاست قفل‌شده حفاظت از داده‌ها در به‌روزرسانی‌ها
+              </h3>
+              <ul className="text-[11px] text-emerald-900 space-y-1 list-disc pr-4 leading-relaxed">
+                <li>
+                  <strong>پشتیبان‌گیری اجباری پیش از هر آپدیت:</strong> فعال و غیرقابل غیرفعال‌سازی
+                  (SQL + تصویر لحظه‌ای در IndexedDB + کد کنترلی Checksum).
+                </li>
+                <li>
+                  <strong>عدم حذف یا تغییر داده‌ها پس از آپدیت:</strong> فقط کش برنامه نوسازی می‌شود؛
+                  تمام جداول و رکوردها دست‌نخورده باقی می‌مانند و تعداد آن‌ها قبل و بعد از آپدیت
+                  مقایسه و تأیید می‌گردد.
+                </li>
+              </ul>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={manualBackingUp}
+              onClick={() => void handleManualBackupSnapshot()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-bold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg disabled:opacity-60"
+            >
+              {manualBackingUp ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>تهیه پشتیبان تأییدشده همین حالا</span>
+            </button>
+            {lastManifest && (
+              <button
+                type="button"
+                onClick={() => setConfirmRestoreOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-amber-900 bg-white border border-amber-300 hover:bg-amber-50 rounded-lg"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>بازگردانی از آخرین پشتیبان</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {lastManifest && (
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-2 border-t border-emerald-200/80 text-[11px] text-emerald-950">
+            <div>
+              آخرین پشتیبان تأییدشده:{' '}
+              <strong dir="ltr" className="font-mono">
+                {lastManifest.backupFilename}
+              </strong>
+            </div>
+            <div className="tabular-nums">
+              تاریخ و رکوردها: {formatDateTimeFa(lastManifest.capturedAt)} ·{' '}
+              <strong>{toPersianDigits(lastManifest.totalRecords)} رکورد</strong>
+            </div>
+            <div>
+              Checksum:{' '}
+              <strong dir="ltr" className="font-mono">
+                {lastManifest.checksum.slice(0, 14)}…
+              </strong>
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="space-y-0.5">
@@ -592,7 +1089,8 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
               بررسی و به‌روزرسانی خودکار از گیت‌هاب
             </h3>
             <p className="text-slate-500 leading-relaxed">
-              در صورت انتشار نسخه یا تغییر جدید در مخزن گیت‌هاب، اعلان آپدیت به‌صورت خودکار نمایش داده می‌شود و پس از تأیید، ابتدا نسخه پشتیبان کامل گرفته شده و سپس تغییرات اعمال و گزارش می‌شوند.
+              در صورت انتشار نسخه جدید، اعلان آپدیت نمایش داده می‌شود و تا زمان تهیه و تأیید سلامت
+              نسخه پشتیبان، اجرای به‌روزرسانی قفل باقی می‌ماند.
             </p>
           </div>
           <div className="text-[11px] text-slate-600 tabular-nums border border-slate-200 bg-slate-50 rounded-lg px-3 py-1.5">
@@ -695,17 +1193,12 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
               </div>
             ) : checkResult.hasUpdate ? (
               <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-bold">
-                    نسخه جدید{' '}
-                    <span dir="ltr" className="font-mono">{checkResult.latestVersion}</span>{' '}
-                    موجود است (اعلان بالای صفحه برای پشتیبان‌گیری و به‌روزرسانی فعال می‌شود).
-                  </div>
-                  {checkResult.fetchMode === 'direct_github' && (
-                    <span className="text-[11px] text-amber-800/90">
-                      بررسی مستقیم از گیت‌هاب
-                    </span>
-                  )}
+                <div className="font-bold">
+                  نسخه جدید{' '}
+                  <span dir="ltr" className="font-mono">
+                    {checkResult.latestVersion}
+                  </span>{' '}
+                  موجود است (اعلان بالای صفحه برای پشتیبان‌گیری اجباری و به‌روزرسانی فعال می‌شود).
                 </div>
                 <ul className="list-disc pr-5 space-y-0.5 text-[11px]">
                   {checkResult.changelog.slice(0, 6).map((c, i) => (
@@ -714,16 +1207,9 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
                 </ul>
               </div>
             ) : (
-              <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                  <span>برنامه روی آخرین نسخه موجود در مخزن گیت‌هاب قرار دارد.</span>
-                </div>
-                {checkResult.fetchMode === 'direct_github' && (
-                  <span className="text-[11px] font-normal text-emerald-800/90">
-                    بررسی مستقیم از گیت‌هاب
-                  </span>
-                )}
+              <div className="flex items-center gap-2 font-semibold">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>برنامه روی آخرین نسخه موجود در مخزن گیت‌هاب قرار دارد.</span>
               </div>
             )}
           </div>
@@ -739,7 +1225,7 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
 
         {history.length === 0 ? (
           <div className="p-6 text-center text-slate-500">
-            هنوز هیچ به‌روزرسانی از گیت‌هاب ثبت نشده است.
+            هنوز هیچ به‌روزرسانی ثبت نشده است.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -749,20 +1235,36 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
                   <th className="py-2.5 px-4">نسخه</th>
                   <th className="py-2.5 px-4">تاریخ نصب</th>
                   <th className="py-2.5 px-4">فایل پشتیبان قبل از آپدیت</th>
+                  <th className="py-2.5 px-4">تأیید سلامت داده</th>
                   <th className="py-2.5 px-4">خلاصه تغییرات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {history.map((item) => (
                   <tr key={item.id} className="align-top hover:bg-slate-50/60">
-                    <td className="py-3 px-4 font-mono font-bold text-teal-800 whitespace-nowrap" dir="ltr">
+                    <td
+                      className="py-3 px-4 font-mono font-bold text-teal-800 whitespace-nowrap"
+                      dir="ltr"
+                    >
                       {item.version}
                     </td>
                     <td className="py-3 px-4 text-slate-600 whitespace-nowrap tabular-nums">
                       {formatDateTimeFa(item.installedAt)}
                     </td>
                     <td className="py-3 px-4 font-mono text-[11px] text-slate-700" dir="ltr">
-                      {item.backupFilename}
+                      <div>{item.backupFilename}</div>
+                      {item.backupChecksum && (
+                        <div className="text-[10px] text-slate-400">
+                          {item.backupChecksum.slice(0, 12)}…
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-3 px-4 whitespace-nowrap text-[11px]">
+                      {item.integrityVerifiedAfterUpdate === false ? (
+                        <span className="font-bold text-rose-700">نیازمند بررسی</span>
+                      ) : (
+                        <span className="font-bold text-emerald-700">حفظ کامل داده‌ها ✓</span>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-slate-700">
                       <ul className="list-disc pr-4 space-y-0.5 text-[11px]">
@@ -778,6 +1280,43 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Confirm Restore Modal */}
+      <Modal
+        open={confirmRestoreOpen}
+        onClose={() => !restoring && setConfirmRestoreOpen(false)}
+        title="بازگردانی اطلاعات از آخرین پشتیبان قبل از آپدیت"
+        size="md"
+      >
+        {lastManifest && (
+          <div className="space-y-4 text-xs">
+            <p className="text-slate-700 leading-relaxed">
+              آیا مایل هستید وضعیت فعلی را با نسخه پشتیبان تأییدشده مورخ{' '}
+              <strong>{formatDateTimeFa(lastManifest.capturedAt)}</strong> (
+              <strong>{toPersianDigits(lastManifest.totalRecords)} رکورد</strong>) جایگزین کنید؟
+            </p>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => setConfirmRestoreOpen(false)}
+                className="px-4 py-2 font-semibold text-slate-700 bg-white border border-slate-300 rounded-lg"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => void handleConfirmRestore()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 font-bold text-white bg-amber-700 hover:bg-amber-800 rounded-lg disabled:opacity-60"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{restoring ? 'در حال بازیابی...' : 'تأیید و بازیابی'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };

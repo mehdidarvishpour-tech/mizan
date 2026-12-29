@@ -40,6 +40,7 @@ import {
   todayISODate,
   toPersianDigits,
 } from '../utils/format';
+import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
 import {
   findProductBySerialOrVariantBarcode,
   getAvailableSerialsForProduct,
@@ -79,6 +80,7 @@ import {
   SupplierInvoiceImportModal,
   type SupplierInvoiceApplyPayload,
 } from './SupplierInvoiceImportModal';
+import { InvoiceReturnModal } from './InvoiceReturnModal';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -128,9 +130,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     createInvoice,
     updateInvoice,
     deleteInvoice,
+    createInvoiceReturn,
     addContact,
     addProduct,
     updateProduct,
+    pendingDeletions,
   } = useStore();
   const isSale = invoiceType === 'sale';
 
@@ -176,6 +180,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [smartMediaOpen, setSmartMediaOpen] = useState(false);
   const [smartMediaMode, setSmartMediaMode] = useState<SmartMediaMode>('voice');
   const [supplierImportOpen, setSupplierImportOpen] = useState(false);
+  const [returnTargetInvoice, setReturnTargetInvoice] = useState<Invoice | null>(null);
   const [productEditorOpen, setProductEditorOpen] = useState(false);
   const [createInitialBarcode, setCreateInitialBarcode] = useState('');
   const [unknownBarcode, setUnknownBarcode] = useState<string | null>(null);
@@ -405,9 +410,17 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [externalOpenCreate, preselectedProductId]);
 
+  const pendingDeleteInvoiceIds = useMemo(
+    () => getPendingDeleteIdSet(pendingDeletions, 'invoice'),
+    [pendingDeletions]
+  );
+
   const typedInvoices = useMemo(
-    () => state.invoices.filter((inv) => inv.type === invoiceType),
-    [state.invoices, invoiceType]
+    () =>
+      state.invoices.filter(
+        (inv) => inv.type === invoiceType && !pendingDeleteInvoiceIds.has(inv.id)
+      ),
+    [state.invoices, invoiceType, pendingDeleteInvoiceIds]
   );
 
   const summary = useMemo(() => {
@@ -544,10 +557,13 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   };
 
   const addOrIncrementProduct = (prod: Product) => {
-    const existing = lines.find((l) => l.productId === prod.id);
+    const duplicatePolicy = isSale
+      ? state.settings.saleDuplicateItemPolicy ?? 'merge'
+      : state.settings.purchaseDuplicateItemPolicy ?? 'merge';
+    const existing = duplicatePolicy === 'merge' ? lines.find((l) => l.productId === prod.id) : undefined;
     if (existing) {
       setLines((prev) =>
-        prev.map((l) => (l.productId === prod.id ? { ...l, quantity: l.quantity + 1 } : l))
+        prev.map((l) => (l.uid === existing.uid ? { ...l, quantity: l.quantity + 1 } : l))
       );
       setScanFeedback({ tone: 'success', text: `تعداد «${prod.name}» افزایش یافت.` });
     } else {
@@ -1207,6 +1223,14 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                               <BookOpen className="w-4 h-4" />
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => setReturnTargetInvoice(inv)}
+                            className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-md transition-colors"
+                            title={isSale ? 'ثبت برگشت از فروش (فاکتور یا کالا)' : 'ثبت برگشت از خرید (فاکتور یا کالا)'}
+                          >
+                            <RotateCcw className="w-4 h-4" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => deleteInvoice(inv.id)}
@@ -2625,6 +2649,71 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           }}
         />
       )}
+      {/* Sales / Purchase Return Modal */}
+      <InvoiceReturnModal
+        open={Boolean(returnTargetInvoice)}
+        invoice={returnTargetInvoice}
+        priorReturns={state.invoiceReturns ?? []}
+        financialAccounts={state.financialAccounts}
+        onClose={() => setReturnTargetInvoice(null)}
+        onSubmit={(input) => createInvoiceReturn(input)}
+      />
+
+      {/* Issued Returns History Strip */}
+      {(() => {
+        const retType = isSale ? 'sale_return' : 'purchase_return';
+        const myReturns = (state.invoiceReturns ?? []).filter((r) => r.type === retType);
+        if (myReturns.length === 0) return null;
+        return (
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 bg-amber-50/70 border-b border-amber-200 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-bold text-amber-950">
+                <RotateCcw className="w-4 h-4 text-amber-700" />
+                <span>
+                  {isSale ? 'اسناد برگشت از فروش صادرشده' : 'اسناد برگشت از خرید صادرشده'} (
+                  {toPersianDigits(myReturns.length)})
+                </span>
+              </div>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-right border-collapse text-xs min-w-[680px]">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
+                    <th className="p-2.5">شماره برگشتی</th>
+                    <th className="p-2.5">فاکتور مرجع</th>
+                    <th className="p-2.5">طرف‌حساب</th>
+                    <th className="p-2.5">نوع</th>
+                    <th className="p-2.5">سند حسابداری</th>
+                    <th className="p-2.5">رسید/حواله انبار</th>
+                    <th className="p-2.5">مبلغ برگشتی</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {myReturns.map((ret) => (
+                    <tr key={ret.id} className="hover:bg-slate-50/70">
+                      <td className="p-2.5 font-mono font-semibold text-slate-900">
+                        {ret.returnNumber}
+                      </td>
+                      <td className="p-2.5 font-mono text-teal-800">{ret.sourceInvoiceNumber}</td>
+                      <td className="p-2.5">{ret.contactName}</td>
+                      <td className="p-2.5">{ret.mode === 'full' ? 'کل فاکتور' : 'انتخابی کالا'}</td>
+                      <td className="p-2.5 font-mono text-slate-700">
+                        {ret.journalVoucherNumber || '—'}
+                      </td>
+                      <td className="p-2.5 font-mono text-slate-700">
+                        {ret.inventoryVoucherNumber || '—'}
+                      </td>
+                      <td className="p-2.5 tabular-nums font-bold text-amber-800">
+                        {formatToman(ret.totalAmount)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

@@ -1840,12 +1840,12 @@ app.post('/api/ai/test', async (req: AuthedRequest, res) => {
     }
     req.mizanUser = verified.user;
   }
-  const result = await testAiServiceConnection();
+  const result = await testAiServiceConnection(req.body?.provider);
   if (!result.ok) {
-    res.status(result.status).json({ ok: false, error: result.error });
+    res.status(result.status).json(result);
     return;
   }
-  res.json({ ok: true, model: result.model, latencyMs: result.latencyMs });
+  res.json(result);
 });
 
 // Protect all remaining /api/* endpoints with server-side authentication
@@ -2338,6 +2338,9 @@ app.post('/api/updates/apply', (req, res) => {
   const body = (req.body || {}) as {
     backupConfirmed?: boolean;
     backupFilename?: string;
+    backupChecksum?: string;
+    backupSizeBytes?: number;
+    preUpdateTotalRecords?: number;
     version?: string;
     releaseName?: string;
     changelog?: string[];

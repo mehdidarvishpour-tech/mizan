@@ -16,6 +16,7 @@ import {
   CloudOff,
   CloudUpload,
   Database,
+  Eye,
   FileCheck2,
   FolderTree,
   Gauge,
@@ -117,6 +118,10 @@ import { VoucherCodingSettingsView } from './components/VoucherCodingSettingsVie
 import { WordPressStoreView } from './components/WordPressStoreView';
 import { BotIntegrationView } from './components/BotIntegrationView';
 import { EnterpriseGovernanceView } from './components/EnterpriseGovernanceView';
+import { SecondaryDatabaseView } from './components/SecondaryDatabaseView';
+import { UserAuditMonitorView } from './components/UserAuditMonitorView';
+import { DeletionApprovalsView } from './components/DeletionApprovalsView';
+import { DocumentCartableView } from './components/DocumentCartableView';
 import {
   type AdminCommandEvent,
   type NetworkControlClientState,
@@ -159,6 +164,9 @@ const MASTER_DATA_ITEMS: NavItem[] = [
   { id: 'contacts', label: 'اشخاص', icon: Users },
   { id: 'opening_balances', label: 'اطلاعات اول دوره', icon: Scale },
   { id: 'users', label: 'کاربران و دسترسی‌ها', icon: ShieldCheck },
+  { id: 'user_audit', label: 'مانیتورینگ کاربران', icon: Eye },
+  { id: 'deletion_approvals', label: 'تأیید حذف‌ها (دو‌مرحله‌ای)', icon: ShieldAlert },
+  { id: 'secondary_db', label: 'بانک دوم (مالیاتی)', icon: Database },
   { id: 'settings', label: 'تنظیمات نرم‌افزار', icon: Settings },
   { id: 'enterprise_governance', label: 'حاکمیت سازمانی و مالی', icon: Landmark },
   { id: 'system_control', label: 'اتاق کنترل نرم‌افزار', icon: Activity },
@@ -237,6 +245,7 @@ const MASTER_DATA_IDS = new Set<ViewTab>(MASTER_DATA_ITEMS.map((i) => i.id));
 const FINANCE_IDS = new Set<ViewTab>([
   'treasury',
   'journal_vouchers',
+  'document_cartable',
   'document_flow',
   'cashier_control',
   'checks',
@@ -249,6 +258,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   purchases: 'خرید کالا و فاکتور تأمین‌کنندگان',
   treasury: 'خزانه‌داری، دریافت و پرداخت',
   journal_vouchers: 'دفتر اسناد حسابداری (صدور خودکار)',
+  document_cartable: 'کارتابل اسناد، کنترل و تأیید نهایی',
   document_flow: 'کنترل روند اسناد و مغایرت‌یابی',
   cashier_control: 'کنترل عملکرد صندوقدار و تحویل صندوق',
   reports: 'گزارشات جامع و گزارش‌ساز',
@@ -270,6 +280,9 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   bot_integration: 'ورود اطلاعات با ربات بله و تلگرام (پیش‌نویس و تأیید)',
   reminders: 'یادآوری‌ها، یادداشت‌ها، پیگیری و ارسال پیامک',
   enterprise_governance: 'حاکمیت سازمانی (دوره‌های مالی، نرخ‌های مالیات، زنجیره ممیزی و چندشرکتی)',
+  secondary_db: 'مدیریت بانک اطلاعاتی دوم (مالیاتی / اصلاحی) کاملاً مجزا از بانک اصلی',
+  user_audit: 'مانیتورینگ عملکرد کاربران، ثبت عملیات و مقایسه تغییرات قبل و بعد',
+  deletion_approvals: 'صف تأیید حذف دو‌مرحله‌ای (مرحله اول: حذف اولیه · مرحله دوم: حذف نهایی با تأیید مدیریت)',
 };
 
 const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
@@ -279,6 +292,7 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   purchases: { label: 'فاکتور خرید', icon: ShoppingCart },
   treasury: { label: 'دریافت و پرداخت', icon: ArrowLeftRight },
   journal_vouchers: { label: 'اسناد حسابداری', icon: BookOpen },
+  document_cartable: { label: 'کارتابل اسناد', icon: ClipboardCheck },
   document_flow: { label: 'کنترل روند اسناد', icon: FileCheck2 },
   cashier_control: { label: 'تحویل صندوق', icon: UserCheck },
   reports: { label: 'گزارشات', icon: BarChart3 },
@@ -300,6 +314,9 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   bot_integration: { label: 'ربات پیام‌رسان', icon: Bot },
   reminders: { label: 'یادآوری‌ها', icon: Bell },
   enterprise_governance: { label: 'حاکمیت سازمانی', icon: Landmark },
+  secondary_db: { label: 'بانک دوم', icon: Database },
+  user_audit: { label: 'مانیتورینگ کاربران', icon: Eye },
+  deletion_approvals: { label: 'تأیید حذف‌ها', icon: ShieldAlert },
 };
 
 const OPEN_TABS_STORAGE_PREFIX = 'mizan_open_tabs_v2_';
@@ -362,6 +379,11 @@ const StoreWorkspace: React.FC = () => {
     flushCloudOutboxNow,
     flushSqlOutboxNow,
     tabLock,
+    pendingDeletions,
+    createInitialSetupUser,
+    activeDbId,
+    activeDbMeta,
+    switchToDatabase,
   } = useStore();
   const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
     loadActiveSession()
@@ -1160,6 +1182,7 @@ const StoreWorkspace: React.FC = () => {
         users={state.users}
         userGroups={state.userGroups}
         onAuthenticated={handleAuthenticated}
+        onCreateInitialUser={createInitialSetupUser}
       />
     );
   }
@@ -1170,11 +1193,17 @@ const StoreWorkspace: React.FC = () => {
     .filter((item): item is NavItem => Boolean(item) && canAccessTab(item!.id, effectivePermissions));
   const canSeeTreasury = canAccessTab('treasury', effectivePermissions);
   const canSeeJournal = canAccessTab('journal_vouchers', effectivePermissions);
+  const canSeeDocumentCartable = canAccessTab('document_cartable', effectivePermissions);
   const canSeeDocumentFlow = canAccessTab('document_flow', effectivePermissions);
   const canSeeCashierControl = canAccessTab('cashier_control', effectivePermissions);
   const canSeeChecks = canAccessTab('checks', effectivePermissions);
   const showFinanceGroup =
-    canSeeTreasury || canSeeJournal || canSeeDocumentFlow || canSeeCashierControl || canSeeChecks;
+    canSeeTreasury ||
+    canSeeJournal ||
+    canSeeDocumentCartable ||
+    canSeeDocumentFlow ||
+    canSeeCashierControl ||
+    canSeeChecks;
   const visibleReportItems = REPORT_SUB_ITEMS.filter((sub) =>
     allowedReportCategories.includes(sub.id)
   );
@@ -1536,6 +1565,28 @@ const StoreWorkspace: React.FC = () => {
                           }`}
                         />
                         <span className="truncate">اسناد حسابداری</span>
+                      </button>
+                    )}
+
+                    {canSeeDocumentCartable && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigateToTab('document_cartable');
+                          setMobileNavOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-3 py-1.5 text-[13px] font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          activeTab === 'document_cartable'
+                            ? 'bg-teal-50 text-teal-800 font-semibold'
+                            : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                        }`}
+                      >
+                        <ClipboardCheck
+                          className={`w-4 h-4 shrink-0 ${
+                            activeTab === 'document_cartable' ? 'text-teal-700' : 'text-slate-400'
+                          }`}
+                        />
+                        <span className="truncate">کارتابل اسناد و تأیید</span>
                       </button>
                     )}
 
@@ -2163,6 +2214,55 @@ const StoreWorkspace: React.FC = () => {
           isMobileLayout={isMobileUserLayout}
         />
 
+        {(() => {
+          const pendingDelCount = pendingDeletions.filter((r) => r.status === 'pending_approval').length;
+          if (pendingDelCount <= 0) return null;
+          return (
+            <div className="bg-rose-50 border-b border-rose-200 px-4 sm:px-6 lg:px-8 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-rose-950">
+              <div className="flex items-center gap-2 font-semibold">
+                <ShieldAlert className="w-4 h-4 text-rose-700 shrink-0" />
+                <span>
+                  {toPersianDigits(pendingDelCount)} عملیات در مرحله اول حذف (مخفی از فهرست‌های فعال) در انتظار تأیید نهایی مدیریت است.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => navigateToTab('deletion_approvals')}
+                className="px-3 py-1 rounded-md bg-rose-700 hover:bg-rose-800 text-white font-semibold transition-colors shrink-0"
+              >
+                بررسی و تأیید حذف‌ها
+              </button>
+            </div>
+          );
+        })()}
+
+        {activeDbId !== 'main' && (
+          <div className="bg-amber-50 border-b border-amber-300 px-4 sm:px-6 lg:px-8 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
+            <div className="flex items-center gap-2 font-semibold">
+              <Database className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                شما هم‌اکنون در «بانک دوم (مالیاتی / اصلاحی): {activeDbMeta?.name || activeDbId}» هستید — تمام تغییرات مجزا ذخیره می‌شوند و هیچ اثری روی بانک اصلی و SQL Server ندارند.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => navigateToTab('secondary_db')}
+                className="px-2.5 py-1 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-medium transition-colors"
+              >
+                مدیریت بانک دوم
+              </button>
+              <button
+                type="button"
+                onClick={() => switchToDatabase('main')}
+                className="px-3 py-1 rounded-md bg-amber-700 hover:bg-amber-800 text-white font-semibold transition-colors"
+              >
+                بازگشت به بانک اصلی
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Keep-Alive Open Tab Viewports (each report & subpage runs in its own isolated tab) */}
         <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1440px] w-full mx-auto">
           {openTabs.map((tabItem) => {
@@ -2233,6 +2333,14 @@ const StoreWorkspace: React.FC = () => {
                 content = (
                   <JournalVouchersView
                     offlineCoordinator={offlineCoordinator}
+                    isAdmin={effectiveIsAdmin}
+                  />
+                );
+                break;
+              case 'document_cartable':
+                content = (
+                  <DocumentCartableView
+                    onNavigate={navigateToTab}
                     isAdmin={effectiveIsAdmin}
                   />
                 );
@@ -2370,6 +2478,15 @@ const StoreWorkspace: React.FC = () => {
                 break;
               case 'enterprise_governance':
                 content = <EnterpriseGovernanceView isAdmin={effectiveIsAdmin} />;
+                break;
+              case 'secondary_db':
+                content = <SecondaryDatabaseView />;
+                break;
+              case 'user_audit':
+                content = <UserAuditMonitorView />;
+                break;
+              case 'deletion_approvals':
+                content = <DeletionApprovalsView />;
                 break;
               default:
                 break;

@@ -32,6 +32,8 @@ interface JournalVoucherPreviewModalProps {
 export const JOURNAL_SOURCE_LABELS: Record<JournalVoucher['source'], string> = {
   sale_invoice: 'صدور خودکار — فاکتور فروش',
   purchase_invoice: 'صدور خودکار — فاکتور خرید',
+  sale_return: 'صدور خودکار — برگشت از فروش',
+  purchase_return: 'صدور خودکار — برگشت از خرید',
   receipt: 'صدور خودکار — دریافت وجه (خزانه)',
   payment: 'صدور خودکار — پرداخت وجه (خزانه)',
   check: 'صدور خودکار — عملیات چک',

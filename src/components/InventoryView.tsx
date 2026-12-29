@@ -21,6 +21,7 @@ import {
   toPersianDigits,
 } from '../utils/format';
 import { getInStockSerialCount } from '../utils/productVariants';
+import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
 import { Modal } from './Modal';
 import { ExcelImportModal } from './ExcelImportModal';
 import { ProductEditorModal } from './ProductEditorModal';
@@ -40,7 +41,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   externalOpenCreate,
   onExternalCreateHandled,
 }) => {
-  const { state, addProduct, updateProduct, deleteProduct, adjustStock } = useStore();
+  const { state, addProduct, updateProduct, deleteProduct, adjustStock, pendingDeletions } = useStore();
   const [search, setSearch] = useState('');
   const [stockFilter, setStockFilter] = useState<StockFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState('all');
@@ -65,13 +66,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
   }, [externalOpenCreate, onExternalCreateHandled]);
 
+  const pendingDeleteProductIds = useMemo(
+    () => getPendingDeleteIdSet(pendingDeletions, 'product'),
+    [pendingDeletions]
+  );
+
+  const visibleProducts = useMemo(
+    () => state.products.filter((p) => !pendingDeleteProductIds.has(p.id)),
+    [state.products, pendingDeleteProductIds]
+  );
+
   const categories = useMemo(() => {
     const set = new Set<string>();
-    for (const p of state.products) {
+    for (const p of visibleProducts) {
       if (p.category) set.add(p.category);
     }
     return Array.from(set);
-  }, [state.products]);
+  }, [visibleProducts]);
 
   const stats = useMemo(() => {
     let totalUnits = 0;
@@ -80,7 +91,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     let lowCount = 0;
     let outCount = 0;
 
-    for (const p of state.products) {
+    for (const p of visibleProducts) {
       totalUnits += p.stock;
       totalCostValue += p.stock * p.purchasePrice;
       totalSaleValue += p.stock * p.salePrice;
@@ -89,18 +100,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
     }
 
     return {
-      productCount: state.products.length,
+      productCount: visibleProducts.length,
       totalUnits,
       totalCostValue,
       totalSaleValue,
       lowCount,
       outCount,
     };
-  }, [state.products]);
+  }, [visibleProducts]);
 
   const filteredProducts = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return state.products.filter((p) => {
+    return visibleProducts.filter((p) => {
       if (stockFilter === 'low' && (p.stock === 0 || p.stock > p.minStock)) return false;
       if (stockFilter === 'out' && p.stock > 0) return false;
       if (stockFilter === 'inactive' && p.isActive !== false) return false;
@@ -119,7 +130,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         (p.variantStocks ?? []).some((vs) => (vs.barcode ?? '').toLowerCase().includes(q))
       );
     });
-  }, [state.products, search, stockFilter, categoryFilter]);
+  }, [visibleProducts, search, stockFilter, categoryFilter]);
 
   function openCreateModal() {
     setEditingProduct(null);

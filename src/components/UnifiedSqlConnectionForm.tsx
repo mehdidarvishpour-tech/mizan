@@ -1011,7 +1011,7 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
 
             <div className="space-y-1">
               <label className="block text-[11px] font-semibold text-slate-700" htmlFor="adv-data-dir">
-                مسیر ذخیره فایل‌های دیتابیس (پیش‌فرض: درایو غیر از C:)
+                مسیر ذخیره فایل‌های دیتابیس (الزاماً غیر از درایو C: — اولویت با درایو نرم‌افزار)
               </label>
               <input
                 id="adv-data-dir"
@@ -1020,11 +1020,21 @@ export const UnifiedSqlConnectionForm: React.FC<UnifiedSqlConnectionFormProps> =
                 value={dataDirectory}
                 onChange={(e) => setDataDirectory(e.target.value)}
                 placeholder="D:\MizanData"
-                className="w-full px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg text-left"
+                className={`w-full px-2.5 py-1.5 text-xs font-mono bg-white border rounded-lg text-left ${
+                  /^[cC]:[\\/]/.test(dataDirectory.trim())
+                    ? 'border-rose-400 bg-rose-50/40 text-rose-900'
+                    : 'border-slate-300'
+                }`}
               />
-              <p className="text-[11px] text-slate-500">
-                در صورت خالی بودن، برنامه به‌صورت خودکار اولین درایو غیر از C: را انتخاب می‌کند.
-              </p>
+              {/^[cC]:[\\/]/.test(dataDirectory.trim()) ? (
+                <p className="text-[11px] font-semibold text-rose-700">
+                  ذخیره بانک اطلاعاتی در درایو ویندوز (C:) مجاز نیست. لطفاً درایو نصب نرم‌افزار یا درایو دیگری مانند D:\MizanData وارد کنید.
+                </p>
+              ) : (
+                <p className="text-[11px] text-slate-500">
+                  در صورت خالی بودن، برنامه به‌صورت خودکار درایو محل نصب نرم‌افزار (در صورت غیر از C: بودن) و در غیر این صورت اولین درایو غیر از C: با بیشترین فضای آزاد را انتخاب می‌کند.
+                </p>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">

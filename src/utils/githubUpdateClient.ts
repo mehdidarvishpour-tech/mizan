@@ -20,6 +20,9 @@ export interface UpdateStatusResponse {
 export interface ApplyUpdatePayload {
   backupConfirmed: boolean;
   backupFilename: string;
+  backupChecksum: string;
+  backupSizeBytes: number;
+  preUpdateTotalRecords?: number;
   version: string;
   releaseName?: string;
   changelog?: string[];
@@ -31,6 +34,9 @@ export interface ApplyUpdateResponse {
   version?: string;
   releaseName?: string;
   backupFilename?: string;
+  backupChecksum?: string;
+  backupSizeBytes?: number;
+  preUpdateTotalRecords?: number;
   appliedAt?: string;
   changelog?: string[];
   htmlUrl?: string;
@@ -463,6 +469,15 @@ export async function applyUpdateSmart(
       error: 'برای ایمنی اطلاعات، ابتدا باید نسخه پشتیبان کامل تهیه و تأیید شود.',
     };
   }
+  const backupChecksum = String(payload.backupChecksum || '').trim();
+  const backupSizeBytes = Number(payload.backupSizeBytes || 0);
+  if (!backupChecksum || backupChecksum.length < 8 || !Number.isFinite(backupSizeBytes) || backupSizeBytes <= 0) {
+    return {
+      ok: false,
+      error:
+        'سلامت نسخه پشتیبان (Checksum و حجم فایل) تأیید نشده است. تا زمان تهیه پشتیبان معتبر امکان به‌روزرسانی وجود ندارد.',
+    };
+  }
   const version = String(payload.version || '').trim();
   if (!version) {
     return {
@@ -494,12 +509,15 @@ export async function applyUpdateSmart(
     // Backend unreachable (e.g. GitHub Pages / static deploy) -> continue locally
   }
 
-  // 2. Fallback for static deployments without Express backend (backup already downloaded)
+  // 2. Fallback for static deployments without Express backend (backup already downloaded & verified)
   return {
     ok: true,
     version,
     releaseName: String(payload.releaseName || version).trim(),
     backupFilename: payload.backupFilename.trim(),
+    backupChecksum,
+    backupSizeBytes: Math.round(backupSizeBytes),
+    preUpdateTotalRecords: payload.preUpdateTotalRecords,
     appliedAt: new Date().toISOString(),
     changelog: Array.isArray(payload.changelog)
       ? payload.changelog.map((c) => String(c || '').trim()).filter(Boolean).slice(0, 30)

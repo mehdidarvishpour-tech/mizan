@@ -4,6 +4,7 @@ import {
   FileCheck2,
   Pencil,
   Plus,
+  Printer,
   ReceiptText,
   RotateCcw,
   Search,
@@ -18,6 +19,7 @@ import {
   todayISODate,
   toPersianDigits,
 } from '../utils/format';
+import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
@@ -80,11 +82,19 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
   initialTab = 'all',
   onTabChange,
 }) => {
-  const { state, addCheck, updateCheck, updateCheckStatus, deleteCheck } = useStore();
-  const checks = useMemo(() => state.checks ?? [], [state.checks]);
+  const { state, addCheck, updateCheck, updateCheckStatus, deleteCheck, pendingDeletions } = useStore();
+  const pendingDeleteCheckIds = useMemo(
+    () => getPendingDeleteIdSet(pendingDeletions, 'check'),
+    [pendingDeletions]
+  );
+  const checks = useMemo(
+    () => (state.checks ?? []).filter((c) => !pendingDeleteCheckIds.has(c.id)),
+    [state.checks, pendingDeleteCheckIds]
+  );
 
   const [tab, setTab] = useState<CheckTabFilter>(initialTab);
   const [statusFilter, setStatusFilter] = useState<'all' | CheckStatus>('all');
+  const [formatFilter, setFormatFilter] = useState<'all' | 'paper' | 'digital'>('all');
   const [bankFilter, setBankFilter] = useState<string>('all');
   const [contactFilter, setContactFilter] = useState<string>('all');
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all');
@@ -112,10 +122,13 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
   const [deleteTarget, setDeleteTarget] = useState<CheckRecord | null>(null);
   const [previewVoucher, setPreviewVoucher] = useState<JournalVoucher | null>(null);
   const [previewInvoice, setPreviewInvoice] = useState<Invoice | null>(null);
+  const [receiptCheck, setReceiptCheck] = useState<CheckRecord | null>(null);
   const [formError, setFormError] = useState('');
 
   // Form fields
   const [type, setType] = useState<CheckType>('received');
+  const [checkFormat, setCheckFormat] = useState<'paper' | 'digital'>('paper');
+  const [digitalAuthCode, setDigitalAuthCode] = useState('');
   const [status, setStatus] = useState<CheckStatus>('in_hand');
   const [serialNumber, setSerialNumber] = useState('');
   const [sayadId, setSayadId] = useState('');
@@ -137,6 +150,8 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
     const resolvedType: CheckType = defaultType ?? (tab === 'paid' ? 'paid' : 'received');
     const resolvedStatus: CheckStatus = defaultStatus ?? (tab === 'in_transit' ? 'in_transit' : 'in_hand');
     setType(resolvedType);
+    setCheckFormat('paper');
+    setDigitalAuthCode('');
     setStatus(resolvedStatus);
     setSerialNumber('');
     setSayadId('');
@@ -159,6 +174,8 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
     setEditingCheck(chk);
     setFormError('');
     setType(chk.type);
+    setCheckFormat(chk.checkFormat === 'digital' ? 'digital' : 'paper');
+    setDigitalAuthCode(chk.digitalAuthCode ?? '');
     setStatus(chk.status);
     setSerialNumber(chk.serialNumber);
     setSayadId(chk.sayadId ?? '');
@@ -255,6 +272,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
   const activeAdvancedFilterCount = useMemo(() => {
     let count = 0;
     if (statusFilter !== 'all') count += 1;
+    if (formatFilter !== 'all') count += 1;
     if (bankFilter !== 'all') count += 1;
     if (contactFilter !== 'all') count += 1;
     if (originFilter !== 'all') count += 1;
@@ -266,6 +284,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
     return count;
   }, [
     statusFilter,
+    formatFilter,
     bankFilter,
     contactFilter,
     originFilter,
@@ -278,6 +297,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
 
   const resetAllFilters = () => {
     setStatusFilter('all');
+    setFormatFilter('all');
     setBankFilter('all');
     setContactFilter('all');
     setOriginFilter('all');
@@ -300,6 +320,10 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
       if (tab === 'paid' && c.type !== 'paid') return false;
       if (tab === 'in_transit' && c.status !== 'in_transit') return false;
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
+      if (formatFilter !== 'all') {
+        const fmt = c.checkFormat === 'digital' ? 'digital' : 'paper';
+        if (fmt !== formatFilter) return false;
+      }
       if (bankFilter !== 'all' && c.bankName.trim() !== bankFilter) return false;
       if (contactFilter !== 'all' && c.contactName.trim() !== contactFilter) return false;
       if (originFilter === 'opening' && !c.isOpening) return false;
@@ -326,6 +350,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
       return (
         c.serialNumber.toLowerCase().includes(q) ||
         (c.sayadId ?? '').toLowerCase().includes(q) ||
+        (c.digitalAuthCode ?? '').toLowerCase().includes(q) ||
         c.bankName.toLowerCase().includes(q) ||
         (c.branchName ?? '').toLowerCase().includes(q) ||
         (c.accountNumber ?? '').toLowerCase().includes(q) ||
@@ -353,6 +378,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
     checks,
     tab,
     statusFilter,
+    formatFilter,
     bankFilter,
     contactFilter,
     originFilter,
@@ -384,6 +410,8 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
     const numAmount = Math.max(0, Math.round(Number(amount) || 0));
     const payload = {
       type,
+      checkFormat,
+      digitalAuthCode: checkFormat === 'digital' ? digitalAuthCode.trim() || undefined : undefined,
       status,
       serialNumber: serialNumber.trim(),
       sayadId: sayadId.trim() || undefined,
@@ -660,6 +688,21 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
 
               <div>
                 <label className="block text-[11px] font-medium text-slate-500 mb-1">
+                  قالب چک (کاغذی / دیجیتال)
+                </label>
+                <select
+                  value={formatFilter}
+                  onChange={(e) => setFormatFilter(e.target.value as 'all' | 'paper' | 'digital')}
+                  className="w-full px-2.5 py-2 text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:border-teal-700 focus:bg-white"
+                >
+                  <option value="all">همه (کاغذی و دیجیتال)</option>
+                  <option value="paper">فقط چک کاغذی</option>
+                  <option value="digital">فقط چک دیجیتال (الکترونیکی)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-slate-500 mb-1">
                   از تاریخ سررسید (شمسی)
                 </label>
                 <JalaliDatePicker
@@ -759,10 +802,28 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
                   return (
                     <tr key={chk.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4 whitespace-nowrap tabular-nums">
-                        <div className="font-bold text-slate-900">{toPersianDigits(chk.serialNumber)}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold text-slate-900">
+                            {toPersianDigits(chk.serialNumber)}
+                          </span>
+                          <span
+                            className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                              chk.checkFormat === 'digital'
+                                ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                : 'bg-slate-50 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            {chk.checkFormat === 'digital' ? 'دیجیتال' : 'کاغذی'}
+                          </span>
+                        </div>
                         {chk.sayadId && (
                           <div className="text-[11px] text-slate-400 font-mono">
-                            {chk.sayadId}
+                            صیادی: {chk.sayadId}
+                          </div>
+                        )}
+                        {chk.checkFormat === 'digital' && chk.digitalAuthCode && (
+                          <div className="text-[10px] text-indigo-600 font-mono">
+                            کد رهگیری: {chk.digitalAuthCode}
                           </div>
                         )}
                       </td>
@@ -872,6 +933,15 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
                         <div className="inline-flex items-center gap-1">
                           <button
                             type="button"
+                            onClick={() => setReceiptCheck(chk)}
+                            className="p-1.5 text-slate-500 hover:text-indigo-700 hover:bg-indigo-50 rounded-md transition-colors"
+                            title="چاپ و دریافت رسید چک"
+                            aria-label="چاپ و دریافت رسید چک"
+                          >
+                            <Printer className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => openEditModal(chk)}
                             className="p-1.5 text-slate-500 hover:text-teal-700 hover:bg-teal-50 rounded-md transition-colors"
                             title="ویرایش چک"
@@ -914,30 +984,73 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
             </div>
           )}
 
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
-            <button
-              type="button"
-              onClick={() => setType('received')}
-              className={`py-2 text-xs font-semibold rounded-md transition-colors ${
-                type === 'received'
-                  ? 'bg-white text-emerald-700 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              چک دریافتی (از مشتری)
-            </button>
-            <button
-              type="button"
-              onClick={() => setType('paid')}
-              className={`py-2 text-xs font-semibold rounded-md transition-colors ${
-                type === 'paid'
-                  ? 'bg-white text-red-700 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              چک پرداختی (به فروشنده)
-            </button>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setType('received')}
+                className={`py-2 text-xs font-semibold rounded-md transition-colors ${
+                  type === 'received'
+                    ? 'bg-white text-emerald-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                چک دریافتی (از مشتری)
+              </button>
+              <button
+                type="button"
+                onClick={() => setType('paid')}
+                className={`py-2 text-xs font-semibold rounded-md transition-colors ${
+                  type === 'paid'
+                    ? 'bg-white text-red-700 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                چک پرداختی (به فروشنده)
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+              <button
+                type="button"
+                onClick={() => setCheckFormat('paper')}
+                className={`py-2 text-xs font-semibold rounded-md transition-colors ${
+                  checkFormat === 'paper'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                چک کاغذی (فیزیکی)
+              </button>
+              <button
+                type="button"
+                onClick={() => setCheckFormat('digital')}
+                className={`py-2 text-xs font-semibold rounded-md transition-colors ${
+                  checkFormat === 'digital'
+                    ? 'bg-white text-indigo-800 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                چک دیجیتال (الکترونیکی)
+              </button>
+            </div>
           </div>
+
+          {checkFormat === 'digital' && (
+            <div className="p-3 bg-indigo-50/60 border border-indigo-200 rounded-lg">
+              <label className="block text-xs font-semibold text-indigo-900 mb-1.5">
+                کد رهگیری / احراز امضای دیجیتال (چک الکترونیکی)
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                value={digitalAuthCode}
+                onChange={(e) => setDigitalAuthCode(e.target.value)}
+                placeholder="DIG-98451203"
+                className="w-full px-3 py-2 text-sm bg-white border border-indigo-200 rounded-lg text-left font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600"
+              />
+            </div>
+          )}
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
@@ -1202,6 +1315,114 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
         invoice={previewInvoice}
         onClose={() => setPreviewInvoice(null)}
       />
+
+      <Modal
+        open={Boolean(receiptCheck)}
+        onClose={() => setReceiptCheck(null)}
+        title="رسید چک (قابل چاپ)"
+        size="md"
+      >
+        {receiptCheck && (
+          <div className="space-y-4">
+            <div className="border border-slate-200 rounded-xl p-5 bg-slate-50/40 space-y-3">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    {state.settings.storeName}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    رسید {CHECK_TYPE_LABELS[receiptCheck.type]} —{' '}
+                    {receiptCheck.checkFormat === 'digital'
+                      ? 'چک دیجیتال (الکترونیکی)'
+                      : 'چک کاغذی'}
+                  </p>
+                </div>
+                <span className="text-xs font-bold text-slate-800 tabular-nums">
+                  {formatJalaliDate(todayISODate())}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <span className="text-slate-500 block">شماره سریال</span>
+                  <span className="font-bold text-slate-900 tabular-nums">
+                    {toPersianDigits(receiptCheck.serialNumber)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">شناسه صیادی</span>
+                  <span className="font-mono font-bold text-slate-900">
+                    {receiptCheck.sayadId || '—'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">بانک و شعبه</span>
+                  <span className="font-semibold text-slate-900">
+                    {receiptCheck.bankName}
+                    {receiptCheck.branchName ? ` · ${receiptCheck.branchName}` : ''}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">طرف‌حساب</span>
+                  <span className="font-semibold text-slate-900">{receiptCheck.contactName}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">تاریخ صدور / سررسید</span>
+                  <span className="font-semibold text-slate-900 tabular-nums">
+                    {formatJalaliDate(receiptCheck.issueDate)} /{' '}
+                    {formatJalaliDate(receiptCheck.dueDate)}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-slate-500 block">وضعیت</span>
+                  <span className="font-bold text-slate-900">
+                    {getCheckStatusLabel(receiptCheck.type, receiptCheck.status)}
+                  </span>
+                </div>
+                {receiptCheck.checkFormat === 'digital' && receiptCheck.digitalAuthCode && (
+                  <div className="col-span-2">
+                    <span className="text-indigo-700 block">کد رهگیری / احراز دیجیتال</span>
+                    <span className="font-mono font-bold text-indigo-900">
+                      {receiptCheck.digitalAuthCode}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-slate-200 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-600">مبلغ چک:</span>
+                <span className="text-base font-extrabold text-teal-800 tabular-nums">
+                  {formatToman(receiptCheck.amount)}
+                </span>
+              </div>
+
+              {receiptCheck.description && (
+                <div className="text-xs text-slate-600 bg-white border border-slate-200 rounded-lg p-2.5">
+                  {receiptCheck.description}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 no-print">
+              <button
+                type="button"
+                onClick={() => setReceiptCheck(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+              >
+                بستن
+              </button>
+              <button
+                type="button"
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-teal-700 hover:bg-teal-800 rounded-lg"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>چاپ رسید چک</span>
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 };

@@ -91,6 +91,7 @@ const MOVEMENT_TYPE_LABELS: Record<StockMovement['type'], string> = {
   waste: 'ضایعات',
   theft_loss: 'کسری / سرقت',
   supplier_return: 'مرجوعی به تأمین‌کننده',
+  customer_return: 'برگشت از فروش مشتری',
 };
 
 const ALL_DISCREPANCY_KINDS: DiscrepancyKind[] = [

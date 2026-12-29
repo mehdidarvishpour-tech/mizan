@@ -9,6 +9,8 @@ import type {
   CheckRecord,
   CheckStatus,
   Contact,
+  DeletionEntityType,
+  DocumentApprovalStatus,
   DocumentAttachment,
   FinancialAccount,
   InventoryVoucher,
@@ -17,10 +19,13 @@ import type {
   Invoice,
   InvoiceChangeLogEntry,
   InvoiceItem,
+  InvoiceReturn,
+  InvoiceReturnItem,
   InvoiceSettlementLine,
   InvoiceType,
   JournalVoucher,
   PaymentMethod,
+  PendingDeletionRecord,
   Product,
   ProductionBom,
   ProductionOrder,
@@ -39,6 +44,8 @@ import type {
   StoreState,
   Transaction,
   TransactionType,
+  UserActivityDiff,
+  UserActivityLogEntry,
   UserGroup,
   Warehouse,
   WarehouseLocation,
@@ -60,6 +67,7 @@ import { todayISODate, toPersianDigits } from '../utils/format';
 import {
   buildCheckEventJournalLines,
   buildInvoiceJournalLines,
+  buildInvoiceReturnJournalLines,
   buildStockAdjustmentJournalLines,
   buildTransactionJournalLines,
   buildVouchersForExistingInvoices,
@@ -71,7 +79,8 @@ import {
 import { resolvePrintSettings, resolveSharingSettings } from '../utils/printAndShare';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import { auth, testConnection } from '../firebase';
-import { loadActiveSession } from '../utils/authSession';
+import { loadActiveSession, setUserPassword } from '../utils/authSession';
+import { isAdminUser, resolveUserPermissions } from '../utils/accessControl';
 import { computeShiftSummary } from '../utils/cashierShift';
 import {
   buildFingerprints,
@@ -147,6 +156,25 @@ import { loadRawStoreStateSafely } from '../utils/storageGuard';
 import { createTabEditLock, type TabEditLockController } from '../utils/tabLock';
 import { computeInvoiceDeleteStockPlan } from '../utils/invoiceInventory';
 import { DataRecoveryScreen } from '../components/DataRecoveryScreen';
+import {
+  type SecondaryDbMeta,
+  type TransferToSecondaryResult,
+  createSecondaryDatabase,
+  deleteSecondaryDatabase,
+  getActiveDbId,
+  listSecondaryDatabases,
+  loadSecondaryDbState,
+  saveSecondaryDbState,
+  setActiveDbId,
+  transferRecordsToSecondaryDb,
+} from '../utils/secondaryDb';
+import {
+  type StoreIntegrityManifest,
+  collectRecordCounts,
+  computePayloadChecksum,
+  loadPreUpdateBackupSnapshotJson,
+  savePreUpdateBackupSnapshot,
+} from '../utils/updateIntegrity';
 
 const STORAGE_KEY = 'mizan_store_accounting_v1';
 
@@ -331,6 +359,69 @@ interface StoreContextValue {
   };
   updateInvoiceAttachments: (id: string, attachments: DocumentAttachment[]) => void;
   deleteInvoice: (id: string) => { ok: boolean; error?: string };
+  createInvoiceReturn: (input: {
+    sourceInvoiceId: string;
+    date: string;
+    mode: 'full' | 'partial';
+    items: Array<{ productId: string; quantity: number }>;
+    settlementMode: 'credit_account' | 'immediate_refund';
+    refundMethod?: PaymentMethod;
+    financialAccountId?: string;
+    reason?: string;
+  }) => { ok: boolean; error?: string; invoiceReturn?: InvoiceReturn };
+  logUserActivity: (entry: {
+    action: UserActivityLogEntry['action'];
+    module: UserActivityLogEntry['module'];
+    entityId?: string;
+    entityRef?: string;
+    summary: string;
+    diffs?: UserActivityDiff[];
+  }) => void;
+  pendingDeletions: PendingDeletionRecord[];
+  approvePendingDeletion: (
+    requestId: string,
+    reviewNote?: string
+  ) => { ok: boolean; error?: string };
+  rejectPendingDeletion: (
+    requestId: string,
+    reviewNote?: string
+  ) => { ok: boolean; error?: string };
+  setJournalVoucherApprovalStatus: (
+    voucherId: string,
+    status: DocumentApprovalStatus,
+    note?: string
+  ) => { ok: boolean; error?: string };
+  setCheckApprovalStatus: (
+    checkId: string,
+    status: DocumentApprovalStatus,
+    note?: string
+  ) => { ok: boolean; error?: string };
+  createInitialSetupUser: (input: {
+    username: string;
+    fullName: string;
+    password: string;
+    phone?: string;
+    deviceMode: 'desktop' | 'mobile';
+    isFirstSetup: boolean;
+  }) => Promise<{ ok: boolean; error?: string; userId?: string }>;
+  activeDbId: string;
+  activeDbMeta: SecondaryDbMeta | null;
+  secondaryDbs: SecondaryDbMeta[];
+  switchToDatabase: (id: string) => { ok: boolean; error?: string };
+  createSecondaryDb: (params: {
+    name: string;
+    description?: string;
+    purpose?: 'tax' | 'audit' | 'sandbox';
+    mode: 'full_clone' | 'structure_only';
+  }) => SecondaryDbMeta;
+  deleteSecondaryDb: (id: string) => void;
+  transferToSecondaryDb: (params: {
+    targetDbId: string;
+    invoiceIds?: string[];
+    voucherIds?: string[];
+    transactionIds?: string[];
+    includeRelatedProductsAndContacts?: boolean;
+  }) => { ok: boolean; error?: string; result?: TransferToSecondaryResult };
 
   // Inventory Vouchers & Stocktaking
   createInventoryVoucher: (input: {
@@ -607,6 +698,12 @@ interface StoreContextValue {
   // Backup / Reset
   exportBackup: () => void;
   exportNamedBackup: (filenamePrefix?: string) => { filename: string; bytes: number };
+  createVerifiedPreUpdateBackup: (targetVersion: string) => Promise<{
+    ok: boolean;
+    manifest?: StoreIntegrityManifest;
+    error?: string;
+  }>;
+  restoreLastPreUpdateBackup: () => Promise<{ ok: boolean; error?: string }>;
   importBackup: (jsonText: string) => boolean;
   resetSampleData: () => void;
   resetSelectedData: (categoryIds: ResetCategoryId[]) => {
@@ -764,6 +861,17 @@ function hydrateParsedStoreState(parsed: StoreState): StoreState {
 }
 
 function loadInitialStateResult(): InitialLoadResult {
+  const activeDb = getActiveDbId();
+  if (activeDb !== 'main') {
+    const secState = loadSecondaryDbState(activeDb);
+    if (secState) {
+      return {
+        state: hydrateParsedStoreState(secState),
+        corrupted: null,
+      };
+    }
+    setActiveDbId('main');
+  }
   const storage = typeof window !== 'undefined' ? window.localStorage : null;
   const loaded = loadRawStoreStateSafely(storage, STORAGE_KEY);
   if (loaded.status === 'ok') {
@@ -798,6 +906,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [isTabEditor, setIsTabEditor] = useState<boolean>(true);
   const tabLockRef = React.useRef<TabEditLockController | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [activeDbId, setActiveDbIdState] = useState<string>(() => getActiveDbId());
+  const [secondaryDbs, setSecondaryDbs] = useState<SecondaryDbMeta[]>(() =>
+    listSecondaryDatabases()
+  );
+  const activeDbIdRef = React.useRef<string>(activeDbId);
+  activeDbIdRef.current = activeDbId;
 
   useEffect(() => {
     const controller = createTabEditLock((isEditor) => {
@@ -854,6 +968,178 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const user = stateRef.current.users.find((u) => u.id === sess.userId);
     return user?.fullName || user?.username || 'اپراتور سیستم';
   }, []);
+
+  const isApprovalBypassRef = React.useRef<boolean>(false);
+
+  const isCurrentOperatorAdmin = useCallback((): boolean => {
+    const sess = loadActiveSession();
+    if (!sess) return false;
+    const user = stateRef.current.users.find((u) => u.id === sess.userId);
+    if (!user) return false;
+    const perms = resolveUserPermissions(user, stateRef.current.userGroups);
+    return isAdminUser(user, perms);
+  }, []);
+
+  const enqueuePendingDeletion = useCallback(
+    (params: {
+      entityType: DeletionEntityType;
+      entityId: string;
+      parentId?: string;
+      entityLabel: string;
+      summary?: string;
+      snapshot?: Record<string, string | number | boolean | null | undefined>;
+      reason?: string;
+    }): boolean => {
+      const existingPending = (stateRef.current.pendingDeletions ?? []).some(
+        (r) =>
+          r.status === 'pending_approval' &&
+          r.entityType === params.entityType &&
+          r.entityId === params.entityId &&
+          (r.parentId ?? '') === (params.parentId ?? '')
+      );
+      if (existingPending) {
+        const toastId = generateId('toast');
+        setToasts((prev) => [
+          ...prev.slice(-3),
+          {
+            id: toastId,
+            text: `درخواست حذف اولیه «${params.entityLabel}» قبلاً ثبت شده و در صف تأیید مدیریت است.`,
+            tone: 'info',
+          },
+        ]);
+        setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== toastId)), 3600);
+        return false;
+      }
+      const sess = loadActiveSession();
+      const operator = sess
+        ? stateRef.current.users.find((u) => u.id === sess.userId)
+        : undefined;
+      const nowIso = new Date().toISOString();
+      const record: PendingDeletionRecord = {
+        id: generateId('del'),
+        entityType: params.entityType,
+        entityId: params.entityId,
+        parentId: params.parentId,
+        entityLabel: params.entityLabel,
+        summary: params.summary,
+        snapshot: params.snapshot,
+        status: 'pending_approval',
+        requestedBy: operator?.fullName || operator?.username || 'کاربر سیستم',
+        requestedByUserId: operator?.id ?? sess?.userId,
+        requestedAt: nowIso,
+        reason: params.reason,
+      };
+      const activity: UserActivityLogEntry = {
+        id: generateId('ual'),
+        timestamp: nowIso,
+        userId: operator?.id ?? sess?.userId ?? 'system',
+        userName: record.requestedBy,
+        action: 'delete',
+        module:
+          params.entityType === 'invoice'
+            ? 'sales'
+            : params.entityType === 'product'
+              ? 'inventory'
+              : params.entityType === 'contact'
+                ? 'contacts'
+                : params.entityType === 'transaction' || params.entityType === 'check'
+                  ? 'treasury'
+                  : params.entityType === 'journal_voucher'
+                    ? 'journal'
+                    : params.entityType === 'user' || params.entityType === 'user_group'
+                      ? 'users'
+                      : params.entityType === 'secondary_db'
+                        ? 'secondary_db'
+                        : 'settings',
+        entityId: params.entityId,
+        entityRef: params.entityLabel,
+        summary: `مرحله اول (حذف اولیه): درخواست حذف «${params.entityLabel}» — منتظر تأیید نهایی مدیریت`,
+        diffs: [
+          {
+            field: 'deletionStage',
+            label: 'وضعیت حذف',
+            before: 'فعال',
+            after: 'در انتظار تأیید مدیریت',
+          },
+        ],
+      };
+      setState((prev) => ({
+        ...prev,
+        journalVouchers:
+          params.entityType === 'journal_voucher'
+            ? prev.journalVouchers.map((jv) =>
+                jv.id === params.entityId
+                  ? {
+                      ...jv,
+                      isHidden: true,
+                      hiddenAt: nowIso,
+                      hiddenReason: 'مرحله اول حذف — مخفی‌شده تا تأیید نهایی مدیریت',
+                    }
+                  : jv
+              )
+            : prev.journalVouchers,
+        pendingDeletions: [record, ...(prev.pendingDeletions ?? [])].slice(0, 500),
+        userActivityLogs: [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+      const toastId = generateId('toast');
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        {
+          id: toastId,
+          text: `حذف اولیه «${params.entityLabel}» ثبت شد — برای حذف نهایی منتظر تأیید مدیریت در بخش «تأیید حذف‌ها» است.`,
+          tone: 'info',
+        },
+      ]);
+      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== toastId)), 4200);
+      return true;
+    },
+    []
+  );
+
+  const buildUserActivityEntry = useCallback(
+    (entry: {
+      action: UserActivityLogEntry['action'];
+      module: UserActivityLogEntry['module'];
+      entityId?: string;
+      entityRef?: string;
+      summary: string;
+      diffs?: UserActivityDiff[];
+    }): UserActivityLogEntry => {
+      const sess = loadActiveSession();
+      const user = sess ? stateRef.current.users.find((u) => u.id === sess.userId) : undefined;
+      return {
+        id: generateId('ual'),
+        timestamp: new Date().toISOString(),
+        userId: user?.id ?? sess?.userId ?? 'system',
+        userName: user?.fullName || user?.username || 'مدیر سیستم',
+        action: entry.action,
+        module: entry.module,
+        entityId: entry.entityId,
+        entityRef: entry.entityRef,
+        summary: entry.summary,
+        diffs: entry.diffs ?? [],
+      };
+    },
+    []
+  );
+
+  const logUserActivity = useCallback(
+    (entry: {
+      action: UserActivityLogEntry['action'];
+      module: UserActivityLogEntry['module'];
+      entityId?: string;
+      entityRef?: string;
+      summary: string;
+      diffs?: UserActivityDiff[];
+    }) => {
+      const log = buildUserActivityEntry(entry);
+      setState((prev) => ({
+        ...prev,
+        userActivityLogs: [log, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+    },
+    [buildUserActivityEntry]
+  );
 
   const runFlushInternal = useCallback(
     async (user: FirebaseUser | null) => {
@@ -960,6 +1246,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const hydrateFromSqlOnConnect = useCallback(
     async (force = false) => {
+      if (activeDbIdRef.current !== 'main') {
+        return { ok: false, totalRecords: 0 };
+      }
       if (!sqlAnyConnectedRef.current || !navigator.onLine || sqlHydratingRef.current) {
         return { ok: false, totalRecords: 0 };
       }
@@ -1182,6 +1471,20 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   useEffect(() => {
     // Never overwrite corrupted stored data or write from a secondary read-only tab
     if (corruptedData || !isTabEditor) return;
+
+    // When operating in an isolated Secondary / Tax database, NEVER touch main localStorage or SQL/Firebase!
+    if (activeDbId !== 'main') {
+      try {
+        saveSecondaryDbState(activeDbId, state);
+        setSecondaryDbs(listSecondaryDatabases());
+      } catch (err) {
+        console.error('[Secondary DB save error]:', err);
+      }
+      prevFingerprintsRef.current = buildFingerprints(state);
+      prevSqlFpRef.current = buildSqlFingerprints(state);
+      return;
+    }
+
     const t0 = performance.now();
     let payloadBytes = 0;
     try {
@@ -1445,14 +1748,26 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        const target = stateRef.current.contacts.find((c) => c.id === id);
+        if (!target) return false;
+        enqueuePendingDeletion({
+          entityType: 'contact',
+          entityId: id,
+          entityLabel: target.name,
+          summary: `طرف‌حساب — ${target.phone || 'بدون تلفن'}`,
+          snapshot: { نقش: target.role, تلفن: target.phone || '—' },
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         contacts: prev.contacts.filter((c) => c.id !== id),
       }));
-      notify('طرف‌حساب حذف شد.', 'info');
+      notify('طرف‌حساب با تأیید مدیریت حذف نهایی شد.', 'info');
       return true;
     },
-    [state.invoices, state.transactions, notify]
+    [state.invoices, state.transactions, enqueuePendingDeletion, notify]
   );
 
   const addProduct = useCallback(
@@ -1512,15 +1827,27 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('این کالا در فاکتورهای ثبت‌شده استفاده شده و قابل حذف نیست.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        const target = stateRef.current.products.find((p) => p.id === id);
+        if (!target) return false;
+        enqueuePendingDeletion({
+          entityType: 'product',
+          entityId: id,
+          entityLabel: target.name,
+          summary: `کد کالا: ${target.sku} · موجودی: ${toPersianDigits(target.stock)} ${target.unit}`,
+          snapshot: { کد: target.sku, موجودی: target.stock, واحد: target.unit },
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         products: prev.products.filter((p) => p.id !== id),
         stockMovements: prev.stockMovements.filter((m) => m.productId !== id),
       }));
-      notify('کالا از فهرست انبار حذف شد.', 'info');
+      notify('کالا با تأیید مدیریت از فهرست انبار حذف نهایی شد.', 'info');
       return true;
     },
-    [state.invoices, notify]
+    [state.invoices, enqueuePendingDeletion, notify]
   );
 
   const adjustStock = useCallback(
@@ -1760,6 +2087,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         contactName: contact.name,
         subtotal,
         discount,
+        taxPercent: input.taxPercent,
         taxAmount,
         serviceFee,
         hourlyFee,
@@ -1825,6 +2153,8 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         settlementLines: normalizedSettlements.length > 0 ? normalizedSettlements : undefined,
         journalVoucherId: voucher.id,
         journalVoucherNumber: voucher.voucherNumber,
+        inventoryVoucherId: `iv-auto-${invoiceId}`,
+        inventoryVoucherNumber: `${input.type === 'purchase' ? 'ر' : 'ح'}-${invoiceNumber}`,
         screenMode: input.screenMode,
         orderType: input.orderType,
         tableNumber: input.tableNumber,
@@ -1957,20 +2287,70 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           },
         });
 
+        const defaultWh = state.warehouses[0];
+        const autoInvVoucher: InventoryVoucher = {
+          id: `iv-auto-${invoiceId}`,
+          voucherNumber: `${input.type === 'purchase' ? 'ر' : 'ح'}-${invoiceNumber}`,
+          kind: input.type === 'purchase' ? 'receipt' : 'issue',
+          date: input.date,
+          branchId: defaultWh?.branchId,
+          warehouseId: defaultWh?.id ?? 'wh-main',
+          warehouseName: defaultWh?.name ?? 'انبار مرکزی',
+          items: invoiceItems.map((it) => ({
+            productId: it.productId,
+            productName: it.productName,
+            sku: it.sku,
+            unit: it.unit,
+            quantity: it.quantity,
+            unitCost: it.unitPrice,
+            lineValue: it.lineTotal,
+            serialNumbers: it.serialNumbers,
+            size: it.size,
+            color: it.color,
+          })),
+          totalValue: subtotal - discount,
+          valuationMethod: state.settings.inventoryConfig?.valuationMethod ?? 'weighted_avg',
+          reference: invoiceNumber,
+          journalVoucherId: voucher.id,
+          journalVoucherNumber: voucher.voucherNumber,
+          notes:
+            (input.type === 'purchase'
+              ? `رسید اتوماتیک انبار بابت فاکتور خرید ${invoiceNumber} — ${contact.name}`
+              : `حواله اتوماتیک انبار بابت فاکتور فروش ${invoiceNumber} — ${contact.name}`) +
+            qaInvoiceSuffix,
+          createdBy: getOperatorName(),
+          createdAt: nowIso,
+        };
+
+        const activityEntry = buildUserActivityEntry({
+          action: 'create',
+          module: input.type === 'sale' ? 'sales' : 'purchases',
+          entityId: invoice.id,
+          entityRef: invoiceNumber,
+          summary: `${input.type === 'sale' ? 'صدور فاکتور فروش' : 'ثبت فاکتور خرید'} ${invoiceNumber} — ${contact.name} (سند ${voucherNumber} / ${input.type === 'purchase' ? 'رسید' : 'حواله'} ${autoInvVoucher.voucherNumber})`,
+          diffs: [
+            { field: 'totalAmount', label: 'مبلغ کل', before: '—', after: `${toPersianDigits(totalAmount)} تومان` },
+            { field: 'taxAmount', label: `مالیات بر ارزش افزوده (${input.taxPercent}٪)`, before: '—', after: `${toPersianDigits(taxAmount)} تومان` },
+            { field: 'paidAmount', label: 'مبلغ تسویه‌شده', before: '—', after: `${toPersianDigits(paidAmount)} تومان` },
+          ],
+        });
+
         return {
           ...prev,
           products: updatedProducts,
           invoices: [invoice, ...prev.invoices],
+          inventoryVouchers: [autoInvVoucher, ...(prev.inventoryVouchers ?? [])],
           stockMovements: [...prev.stockMovements, ...newMovements],
           transactions: [...linkedTransactions, ...prev.transactions],
           journalVouchers: [voucher, ...prev.journalVouchers],
           invoiceAuditLogs: [createdAudit, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500),
+          userActivityLogs: [activityEntry, ...(prev.userActivityLogs ?? [])].slice(0, 500),
           documentCounters: nextCounters,
         };
       });
 
       notify(
-        `${input.type === 'sale' ? 'فاکتور فروش' : 'فاکتور خرید'} ${invoiceNumber} و سند حسابداری ${voucherNumber} با موفقیت صادر شد.`
+        `${input.type === 'sale' ? 'فاکتور فروش' : 'فاکتور خرید'} ${invoiceNumber}، سند حسابداری ${voucherNumber} و ${input.type === 'purchase' ? 'رسید' : 'حواله'} انبار با موفقیت صادر شد.`
       );
       return { ok: true, invoice, voucher };
     },
@@ -2104,6 +2484,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         contactName: contact.name,
         subtotal,
         discount,
+        taxPercent: input.taxPercent,
         taxAmount,
         serviceFee,
         hourlyFee,
@@ -2205,6 +2586,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const dupInvoiceNums = new Set(findDuplicateValues(prev.invoices.map((i) => i.invoiceNumber)));
         const isExistingNumDup = dupInvoiceNums.has(toLatinDigits(existing.invoiceNumber.trim()));
 
+        const activityEntry = changeLog
+          ? buildUserActivityEntry({
+              action: 'update',
+              module: updated.type === 'sale' ? 'sales' : 'purchases',
+              entityId: updated.id,
+              entityRef: updated.invoiceNumber,
+              summary: `ویرایش ${updated.type === 'sale' ? 'فاکتور فروش' : 'فاکتور خرید'} ${updated.invoiceNumber} — ${contact.name}`,
+              diffs: changeLog.diffs,
+            })
+          : null;
+
         return {
           ...prev,
           products: updatedProducts,
@@ -2219,6 +2611,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           invoiceAuditLogs: changeLog
             ? [changeLog, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500)
             : prev.invoiceAuditLogs ?? [],
+          userActivityLogs: activityEntry
+            ? [activityEntry, ...(prev.userActivityLogs ?? [])].slice(0, 500)
+            : prev.userActivityLogs,
         };
       });
 
@@ -2229,7 +2624,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       return { ok: true, invoice: updated, changeLog };
     },
-    [state.invoices, state.contacts, state.products, state.financialAccounts, state.users, notify]
+    [state.invoices, state.contacts, state.products, state.financialAccounts, state.users, buildUserActivityEntry, notify]
   );
 
   const updateInvoiceAttachments = useCallback(
@@ -2275,6 +2670,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return { ok: false, error: plan.error };
       }
 
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'invoice',
+          entityId: id,
+          entityLabel: `${target.type === 'sale' ? 'فاکتور فروش' : 'فاکتور خرید'} ${target.invoiceNumber}`,
+          summary: `${target.contactName} — مبلغ کل: ${toPersianDigits(target.totalAmount.toLocaleString('en-US'))} تومان`,
+          snapshot: {
+            شماره: target.invoiceNumber,
+            طرف‌حساب: target.contactName,
+            تاریخ: target.date,
+            مبلغ: target.totalAmount,
+          },
+        });
+        return { ok: true };
+      }
+
       const sess = loadActiveSession();
       const operatorName =
         (sess ? state.users.find((u) => u.id === sess.userId)?.fullName : undefined) ||
@@ -2309,23 +2720,484 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const dupInvoiceNums = new Set(findDuplicateValues(prev.invoices.map((i) => i.invoiceNumber)));
         const isTargetNumDup = dupInvoiceNums.has(toLatinDigits(target.invoiceNumber.trim()));
 
+        const activityEntry = buildUserActivityEntry({
+          action: 'delete',
+          module: target.type === 'sale' ? 'sales' : 'purchases',
+          entityId: target.id,
+          entityRef: target.invoiceNumber,
+          summary: `ابطال و حذف ${target.type === 'sale' ? 'فاکتور فروش' : 'فاکتور خرید'} ${target.invoiceNumber} — ${target.contactName}`,
+          diffs: deletedLog.diffs,
+        });
+
         return {
           ...prev,
           products: updatedProducts,
           invoices: prev.invoices.filter((inv) => inv.id !== id),
+          inventoryVouchers: (prev.inventoryVouchers ?? []).filter(
+            (iv) => iv.id !== target.inventoryVoucherId && iv.reference !== target.invoiceNumber
+          ),
           stockMovements: prev.stockMovements.filter(
             (m) => !isMovementLinkedToDocument(m, id, target.invoiceNumber, isTargetNumDup)
           ),
           transactions: prev.transactions.filter((tx) => tx.linkedInvoiceId !== id),
           journalVouchers: prev.journalVouchers.filter((jv) => jv.linkedInvoiceId !== id),
           invoiceAuditLogs: [deletedLog, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500),
+          userActivityLogs: [activityEntry, ...(prev.userActivityLogs ?? [])].slice(0, 500),
         };
       });
 
-      notify(`فاکتور ${target.invoiceNumber} و سند حسابداری مرتبط ابطال و در لاگ ثبت شد.`, 'info');
+      notify(`فاکتور ${target.invoiceNumber}، رسید/حواله و سند حسابداری مرتبط با تأیید مدیریت ابطال و حذف نهایی شد.`, 'info');
       return { ok: true };
     },
-    [state.invoices, state.products, state.settings.allowNegativeStock, state.users, notify]
+    [state.invoices, state.products, state.settings.allowNegativeStock, state.users, buildUserActivityEntry, enqueuePendingDeletion, notify]
+  );
+
+  // ==================== Sales & Purchase Returns (Invoice / Item level) ====================
+
+  const createInvoiceReturn = useCallback(
+    (input: {
+      sourceInvoiceId: string;
+      date: string;
+      mode: 'full' | 'partial';
+      items: Array<{ productId: string; quantity: number }>;
+      settlementMode: 'credit_account' | 'immediate_refund';
+      refundMethod?: PaymentMethod;
+      financialAccountId?: string;
+      reason?: string;
+    }): { ok: boolean; error?: string; invoiceReturn?: InvoiceReturn } => {
+      const source = state.invoices.find((inv) => inv.id === input.sourceInvoiceId);
+      if (!source) return { ok: false, error: 'فاکتور مرجع یافت نشد.' };
+
+      const priorReturns = (state.invoiceReturns ?? []).filter(
+        (r) => r.sourceInvoiceId === source.id
+      );
+      const returnedQtyByProduct = new Map<string, number>();
+      for (const pr of priorReturns) {
+        for (const it of pr.items) {
+          returnedQtyByProduct.set(
+            it.productId,
+            (returnedQtyByProduct.get(it.productId) ?? 0) + it.quantity
+          );
+        }
+      }
+
+      const sourceQtyByProduct = new Map<string, { item: InvoiceItem; totalQty: number; lineDiscTotal: number }>();
+      for (const it of source.items) {
+        const cur = sourceQtyByProduct.get(it.productId);
+        if (cur) {
+          cur.totalQty += it.quantity;
+          cur.lineDiscTotal += it.lineDiscount ?? 0;
+        } else {
+          sourceQtyByProduct.set(it.productId, {
+            item: it,
+            totalQty: it.quantity,
+            lineDiscTotal: it.lineDiscount ?? 0,
+          });
+        }
+      }
+
+      const rawSelection =
+        input.mode === 'full'
+          ? Array.from(sourceQtyByProduct.entries()).map(([productId, info]) => ({
+              productId,
+              quantity: Math.max(0, Number((info.totalQty - (returnedQtyByProduct.get(productId) ?? 0)).toFixed(3))),
+            }))
+          : input.items;
+
+      const returnItems: InvoiceReturnItem[] = [];
+      let subtotal = 0;
+      let lineDiscSum = 0;
+      for (const sel of rawSelection) {
+        if (sel.quantity <= 0) continue;
+        const info = sourceQtyByProduct.get(sel.productId);
+        if (!info) continue;
+        const already = returnedQtyByProduct.get(sel.productId) ?? 0;
+        const maxAllowed = Math.max(0, Number((info.totalQty - already).toFixed(3)));
+        if (sel.quantity > maxAllowed + 0.0001) {
+          return {
+            ok: false,
+            error: `تعداد برگشتی برای «${info.item.productName}» از مقدار قابل برگشت (${toPersianDigits(maxAllowed)}) بیشتر است.`,
+          };
+        }
+        const unitPrice = info.item.unitPrice;
+        const lineGross = Math.round(sel.quantity * unitPrice);
+        const proportionalDisc =
+          info.totalQty > 0 ? Math.round((info.lineDiscTotal * sel.quantity) / info.totalQty) : 0;
+        const lineTotal = Math.max(0, lineGross - proportionalDisc);
+        subtotal += lineGross;
+        lineDiscSum += proportionalDisc;
+        returnItems.push({
+          productId: sel.productId,
+          productName: info.item.productName,
+          sku: info.item.sku,
+          unit: info.item.unit,
+          quantity: sel.quantity,
+          unitPrice,
+          lineDiscount: proportionalDisc,
+          lineTotal,
+        });
+      }
+
+      if (returnItems.length === 0) {
+        return { ok: false, error: 'هیچ قلم معتبری برای ثبت برگشت انتخاب نشده یا کل فاکتور قبلاً برگشت خورده است.' };
+      }
+
+      const ratio = source.subtotal > 0 ? Math.min(1, subtotal / source.subtotal) : 0;
+      const headerDiscountShare = Math.round(source.discount * ratio);
+      const totalDiscount = Math.min(subtotal, Math.max(lineDiscSum, headerDiscountShare));
+      const taxableBase = Math.max(0, subtotal - totalDiscount);
+      const taxAmount = Math.round((taxableBase * (source.taxPercent || 0)) / 100);
+      const totalAmount = taxableBase + taxAmount;
+
+      const returnType: 'sale_return' | 'purchase_return' =
+        source.type === 'sale' ? 'sale_return' : 'purchase_return';
+      const returnCount = (state.invoiceReturns ?? []).filter((r) => r.type === returnType).length;
+      const returnNumber = `${returnType === 'sale_return' ? 'بف' : 'بخ'}-${toPersianDigits(1001 + returnCount)}`;
+      const nowIso = new Date().toISOString();
+      const returnId = generateId('ret');
+
+      const voucherId = generateId('jv');
+      const voucherNumber = getNextJournalVoucherNumber(state.journalVouchers);
+      const builtJournal = buildInvoiceReturnJournalLines({
+        returnType,
+        returnNumber,
+        sourceInvoiceNumber: source.invoiceNumber,
+        contactName: source.contactName,
+        subtotal,
+        discount: totalDiscount,
+        taxPercent: source.taxPercent,
+        taxAmount,
+        settlementMode: input.settlementMode,
+        refundMethod: input.refundMethod,
+        financialAccountId: input.financialAccountId,
+        financialAccounts: state.financialAccounts,
+      });
+
+      const voucher: JournalVoucher = {
+        id: voucherId,
+        voucherNumber,
+        date: input.date,
+        source: returnType,
+        linkedInvoiceId: source.id,
+        linkedInvoiceNumber: source.invoiceNumber,
+        contactId: source.contactId,
+        contactName: source.contactName,
+        description: `${returnType === 'sale_return' ? 'سند برگشت از فروش' : 'سند برگشت از خرید'} ${returnNumber} بابت فاکتور ${source.invoiceNumber} — ${source.contactName}`,
+        lines: builtJournal.lines,
+        totalDebit: builtJournal.totalDebit,
+        totalCredit: builtJournal.totalCredit,
+        isBalanced: builtJournal.isBalanced,
+        createdAt: nowIso,
+      };
+
+      const defaultWh = state.warehouses[0];
+      const ivKind: InventoryVoucherKind = returnType === 'sale_return' ? 'return_in' : 'return_out';
+      const ivId = generateId('iv');
+      const ivNumber = `${returnType === 'sale_return' ? 'رب' : 'حب'}-${returnNumber}`;
+      const invVoucher: InventoryVoucher = {
+        id: ivId,
+        voucherNumber: ivNumber,
+        kind: ivKind,
+        date: input.date,
+        branchId: defaultWh?.branchId,
+        warehouseId: defaultWh?.id ?? 'wh-main',
+        warehouseName: defaultWh?.name ?? 'انبار مرکزی',
+        items: returnItems.map((it) => ({
+          productId: it.productId,
+          productName: it.productName,
+          sku: it.sku,
+          unit: it.unit,
+          quantity: it.quantity,
+          unitCost: it.unitPrice,
+          lineValue: it.lineTotal,
+        })),
+        totalValue: taxableBase,
+        valuationMethod: state.settings.inventoryConfig?.valuationMethod ?? 'weighted_avg',
+        reference: `${source.invoiceNumber} / ${returnNumber}`,
+        journalVoucherId: voucher.id,
+        journalVoucherNumber: voucher.voucherNumber,
+        notes: `${returnType === 'sale_return' ? 'رسید برگشت از فروش' : 'حواله برگشت از خرید'} بابت فاکتور ${source.invoiceNumber}${input.reason ? ` — ${input.reason}` : ''}`,
+        createdBy: getOperatorName(),
+        createdAt: nowIso,
+      };
+
+      let refundTx: Transaction | undefined;
+      let resolvedAcct: FinancialAccount | undefined;
+      if (input.settlementMode === 'immediate_refund' && input.refundMethod && totalAmount > 0) {
+        resolvedAcct = input.financialAccountId
+          ? state.financialAccounts.find((a) => a.id === input.financialAccountId)
+          : getDefaultAccountForMethod(input.refundMethod, state.financialAccounts);
+        refundTx = {
+          id: generateId('tx'),
+          voucherNumber: `${returnType === 'sale_return' ? 'پ' : 'د'}-${returnNumber}`,
+          type: returnType === 'sale_return' ? 'payment' : 'receipt',
+          date: input.date,
+          contactId: source.contactId,
+          contactName: source.contactName,
+          amount: totalAmount,
+          method: input.refundMethod,
+          fund: input.refundMethod === 'cash' ? 'cash_register' : 'bank_account',
+          financialAccountId: resolvedAcct?.id,
+          financialAccountName: resolvedAcct?.name,
+          linkedInvoiceId: source.id,
+          linkedInvoiceNumber: source.invoiceNumber,
+          journalVoucherId: voucher.id,
+          journalVoucherNumber: voucher.voucherNumber,
+          description: `${returnType === 'sale_return' ? 'استرداد وجه برگشت از فروش' : 'دریافت وجه برگشت از خرید'} ${returnNumber} (فاکتور ${source.invoiceNumber})`,
+          createdAt: nowIso,
+        };
+      }
+
+      const invoiceReturn: InvoiceReturn = {
+        id: returnId,
+        returnNumber,
+        type: returnType,
+        mode: input.mode,
+        date: input.date,
+        sourceInvoiceId: source.id,
+        sourceInvoiceNumber: source.invoiceNumber,
+        contactId: source.contactId,
+        contactName: source.contactName,
+        items: returnItems,
+        subtotal,
+        discount: totalDiscount,
+        taxPercent: source.taxPercent,
+        taxAmount,
+        totalAmount,
+        settlementMode: input.settlementMode,
+        refundMethod: input.refundMethod,
+        financialAccountId: resolvedAcct?.id,
+        financialAccountName: resolvedAcct?.name,
+        refundTransactionId: refundTx?.id,
+        journalVoucherId: voucher.id,
+        journalVoucherNumber: voucher.voucherNumber,
+        inventoryVoucherId: invVoucher.id,
+        inventoryVoucherNumber: invVoucher.voucherNumber,
+        reason: input.reason?.trim() || undefined,
+        createdBy: getOperatorName(),
+        createdAt: nowIso,
+      };
+
+      const newMovements: StockMovement[] = returnItems.map((it) => {
+        const delta = returnType === 'sale_return' ? it.quantity : -it.quantity;
+        return {
+          id: generateId('mv'),
+          date: input.date,
+          productId: it.productId,
+          productName: it.productName,
+          type: returnType === 'sale_return' ? 'customer_return' : 'supplier_return',
+          quantityDelta: delta,
+          unitPrice: it.unitPrice,
+          reference: `${returnNumber} (فاکتور ${source.invoiceNumber})`,
+          warehouseId: defaultWh?.id,
+          note: `${returnType === 'sale_return' ? 'برگشت از فروش' : 'برگشت از خرید'}${input.reason ? ` — ${input.reason}` : ''}`,
+          createdAt: nowIso,
+        };
+      });
+
+      const auditEntry: InvoiceChangeLogEntry = {
+        id: generateId('ial'),
+        invoiceId: source.id,
+        invoiceNumber: source.invoiceNumber,
+        invoiceType: source.type,
+        action: 'updated',
+        changedAt: nowIso,
+        changedBy: getOperatorName(),
+        summary: `ثبت ${returnType === 'sale_return' ? 'برگشت از فروش' : 'برگشت از خرید'} ${returnNumber} (${input.mode === 'full' ? 'کل فاکتور' : 'گزینشی'})`,
+        diffs: [
+          {
+            field: 'return',
+            label: 'مبلغ برگشتی (با مالیات)',
+            before: '۰ تومان',
+            after: `${toPersianDigits(totalAmount)} تومان`,
+          },
+          {
+            field: 'voucher',
+            label: 'سند حسابداری و انبار',
+            before: '—',
+            after: `سند ${voucherNumber} / ${invVoucher.voucherNumber}`,
+          },
+        ],
+      };
+
+      const activityEntry = buildUserActivityEntry({
+        action: 'return',
+        module: 'returns',
+        entityId: returnId,
+        entityRef: returnNumber,
+        summary: `${returnType === 'sale_return' ? 'برگشت از فروش' : 'برگشت از خرید'} ${returnNumber} بابت فاکتور ${source.invoiceNumber} — ${source.contactName}`,
+        diffs: auditEntry.diffs,
+      });
+
+      setState((prev) => {
+        const deltaMap = new Map<string, number>();
+        for (const it of returnItems) {
+          const d = returnType === 'sale_return' ? it.quantity : -it.quantity;
+          deltaMap.set(it.productId, (deltaMap.get(it.productId) ?? 0) + d);
+        }
+        const updatedProducts = prev.products.map((p) => {
+          const d = deltaMap.get(p.id);
+          return d === undefined ? p : { ...p, stock: Number((p.stock + d).toFixed(3)) };
+        });
+
+        const updatedInvoices = prev.invoices.map((inv) =>
+          inv.id === source.id
+            ? {
+                ...inv,
+                auditHistory: [auditEntry, ...(inv.auditHistory ?? [])],
+                updatedAt: nowIso,
+              }
+            : inv
+        );
+
+        return {
+          ...prev,
+          products: updatedProducts,
+          invoices: updatedInvoices,
+          invoiceReturns: [invoiceReturn, ...(prev.invoiceReturns ?? [])],
+          inventoryVouchers: [invVoucher, ...(prev.inventoryVouchers ?? [])],
+          journalVouchers: [voucher, ...prev.journalVouchers],
+          transactions: refundTx ? [refundTx, ...prev.transactions] : prev.transactions,
+          stockMovements: [...prev.stockMovements, ...newMovements],
+          invoiceAuditLogs: [auditEntry, ...(prev.invoiceAuditLogs ?? [])].slice(0, 500),
+          userActivityLogs: [activityEntry, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+        };
+      });
+
+      notify(
+        `${returnType === 'sale_return' ? 'برگشت از فروش' : 'برگشت از خرید'} ${returnNumber} بابت فاکتور ${source.invoiceNumber} همراه با سند حسابداری و ${returnType === 'sale_return' ? 'رسید' : 'حواله'} انبار ثبت شد.`
+      );
+      return { ok: true, invoiceReturn };
+    },
+    [
+      state.invoices,
+      state.invoiceReturns,
+      state.journalVouchers,
+      state.financialAccounts,
+      state.warehouses,
+      state.settings.inventoryConfig,
+      buildUserActivityEntry,
+      getOperatorName,
+      notify,
+    ]
+  );
+
+  // ==================== Secondary / Tax Database Actions ====================
+
+  const switchToDatabase = useCallback(
+    (id: string): { ok: boolean; error?: string } => {
+      if (id === 'main') {
+        const storage = typeof window !== 'undefined' ? window.localStorage : null;
+        const loaded = loadRawStoreStateSafely(storage, STORAGE_KEY);
+        const nextMain =
+          loaded.status === 'ok' ? hydrateParsedStoreState(loaded.parsed) : createSeedData();
+        setActiveDbId('main');
+        activeDbIdRef.current = 'main';
+        setActiveDbIdState('main');
+        skipNextSqlDiffRef.current = true;
+        prevFingerprintsRef.current = buildFingerprints(nextMain);
+        prevSqlFpRef.current = buildSqlFingerprints(nextMain);
+        setState(nextMain);
+        notify('به بانک اطلاعاتی اصلی بازگشتید.', 'info');
+        return { ok: true };
+      }
+      const secState = loadSecondaryDbState(id);
+      if (!secState) {
+        return { ok: false, error: 'بانک دوم انتخاب‌شده یافت نشد یا خراب است.' };
+      }
+      const hydrated = hydrateParsedStoreState(secState);
+      setActiveDbId(id);
+      activeDbIdRef.current = id;
+      setActiveDbIdState(id);
+      skipNextSqlDiffRef.current = true;
+      prevFingerprintsRef.current = buildFingerprints(hydrated);
+      prevSqlFpRef.current = buildSqlFingerprints(hydrated);
+      setState(hydrated);
+      const meta = listSecondaryDatabases().find((m) => m.id === id);
+      notify(`بانک دوم «${meta?.name ?? id}» فعال شد. تغییرات هیچ اثری روی بانک اصلی ندارد.`, 'info');
+      return { ok: true };
+    },
+    [notify]
+  );
+
+  const createSecondaryDb = useCallback(
+    (params: {
+      name: string;
+      description?: string;
+      purpose?: 'tax' | 'audit' | 'sandbox';
+      mode: 'full_clone' | 'structure_only';
+    }): SecondaryDbMeta => {
+      const sourceState =
+        activeDbIdRef.current === 'main'
+          ? stateRef.current
+          : (() => {
+              const storage = typeof window !== 'undefined' ? window.localStorage : null;
+              const loaded = loadRawStoreStateSafely(storage, STORAGE_KEY);
+              return loaded.status === 'ok' ? hydrateParsedStoreState(loaded.parsed) : stateRef.current;
+            })();
+      const meta = createSecondaryDatabase({
+        ...params,
+        sourceState,
+        createdBy: getOperatorName(),
+      });
+      setSecondaryDbs(listSecondaryDatabases());
+      notify(`بانک دوم «${meta.name}» با موفقیت ایجاد شد.`);
+      return meta;
+    },
+    [getOperatorName, notify]
+  );
+
+  const deleteSecondaryDb = useCallback(
+    (id: string) => {
+      if (!isApprovalBypassRef.current) {
+        const meta = secondaryDbs.find((d) => d.id === id);
+        enqueuePendingDeletion({
+          entityType: 'secondary_db',
+          entityId: id,
+          entityLabel: meta ? `بانک دوم: ${meta.name}` : `بانک دوم (${id})`,
+          summary: meta?.description || 'حذف کامل بانک اطلاعاتی دوم (بانک اصلی دست‌نخورده است)',
+        });
+        return;
+      }
+      const wasActive = activeDbIdRef.current === id;
+      deleteSecondaryDatabase(id);
+      setSecondaryDbs(listSecondaryDatabases());
+      if (wasActive) {
+        switchToDatabase('main');
+      }
+      notify('بانک دوم با تأیید مدیریت حذف نهایی شد. بانک اطلاعاتی اصلی دست‌نخورده است.', 'info');
+    },
+    [secondaryDbs, enqueuePendingDeletion, notify, switchToDatabase]
+  );
+
+  const transferToSecondaryDb = useCallback(
+    (params: {
+      targetDbId: string;
+      invoiceIds?: string[];
+      voucherIds?: string[];
+      transactionIds?: string[];
+      includeRelatedProductsAndContacts?: boolean;
+    }): { ok: boolean; error?: string; result?: TransferToSecondaryResult } => {
+      const storage = typeof window !== 'undefined' ? window.localStorage : null;
+      const loaded = loadRawStoreStateSafely(storage, STORAGE_KEY);
+      const sourceState =
+        activeDbIdRef.current === 'main'
+          ? stateRef.current
+          : loaded.status === 'ok'
+            ? hydrateParsedStoreState(loaded.parsed)
+            : stateRef.current;
+      const res = transferRecordsToSecondaryDb({ ...params, sourceState });
+      if (res.ok && res.result) {
+        setSecondaryDbs(listSecondaryDatabases());
+        notify(
+          `${toPersianDigits(res.result.copiedInvoices)} فاکتور، ${toPersianDigits(res.result.copiedVouchers)} سند حسابداری و ${toPersianDigits(res.result.copiedTransactions)} تراکنش به بانک دوم کپی شد.`
+        );
+      } else if (res.error) {
+        notify(res.error, 'error');
+      }
+      return res;
+    },
+    [notify]
   );
 
   // ==================== Inventory Vouchers & Stocktaking ====================
@@ -2567,6 +3439,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (id: string) => {
       const target = (state.inventoryVouchers ?? []).find((v) => v.id === id);
       if (!target) return;
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'inventory_voucher',
+          entityId: id,
+          entityLabel: `حواله/رسید ${target.voucherNumber}`,
+          summary: `تاریخ: ${target.date} · تعداد اقلام: ${toPersianDigits(target.items.length)}`,
+        });
+        return;
+      }
       const meta = INVENTORY_VOUCHER_KIND_META[target.kind];
       const reverseSign = meta.direction === 'in' ? -1 : 1;
       const locKey = makeLocationKey(target.warehouseId);
@@ -2601,9 +3482,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : prev.journalVouchers,
         };
       });
-      notify(`حواله ${target.voucherNumber} حذف و موجودی انبار اصلاح شد.`, 'info');
+      notify(`حواله ${target.voucherNumber} با تأیید مدیریت حذف نهایی و موجودی انبار اصلاح شد.`, 'info');
     },
-    [state.inventoryVouchers, notify]
+    [state.inventoryVouchers, enqueuePendingDeletion, notify]
   );
 
   const createStocktakingSession = useCallback(
@@ -2831,13 +3712,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteStocktakingSession = useCallback(
     (id: string) => {
+      if (!isApprovalBypassRef.current) {
+        const target = (stateRef.current.stocktakingSessions ?? []).find((s) => s.id === id);
+        enqueuePendingDeletion({
+          entityType: 'stocktaking_session',
+          entityId: id,
+          entityLabel: target ? `انبارگردانی: ${target.title}` : `جلسه انبارگردانی ${id}`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         stocktakingSessions: (prev.stocktakingSessions ?? []).filter((s) => s.id !== id),
       }));
-      notify('جلسه انبارگردانی حذف شد.', 'info');
+      notify('جلسه انبارگردانی با تأیید مدیریت حذف نهایی شد.', 'info');
     },
-    [notify]
+    [enqueuePendingDeletion, notify]
   );
 
   // ==================== Manufacturing (BOM & Production Orders) ====================
@@ -2877,13 +3767,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteProductionBom = useCallback(
     (id: string) => {
+      if (!isApprovalBypassRef.current) {
+        const target = (stateRef.current.productionBoms ?? []).find((b) => b.id === id);
+        enqueuePendingDeletion({
+          entityType: 'production_bom',
+          entityId: id,
+          entityLabel: target ? `فرمول ساخت: ${target.name}` : `فرمول ساخت ${id}`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         productionBoms: (prev.productionBoms ?? []).filter((b) => b.id !== id),
       }));
-      notify('فرمول ساخت حذف شد.', 'info');
+      notify('فرمول ساخت با تأیید مدیریت حذف نهایی شد.', 'info');
     },
-    [notify]
+    [enqueuePendingDeletion, notify]
   );
 
   const createProductionOrder = useCallback(
@@ -3059,13 +3958,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteProductionOrder = useCallback(
     (id: string) => {
+      if (!isApprovalBypassRef.current) {
+        const target = (stateRef.current.productionOrders ?? []).find((o) => o.id === id);
+        enqueuePendingDeletion({
+          entityType: 'production_order',
+          entityId: id,
+          entityLabel: target ? `دستور تولید ${target.orderNumber}` : `دستور تولید ${id}`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         productionOrders: (prev.productionOrders ?? []).filter((o) => o.id !== id),
       }));
-      notify('دستور تولید حذف شد.', 'info');
+      notify('دستور تولید با تأیید مدیریت حذف نهایی شد.', 'info');
     },
-    [notify]
+    [enqueuePendingDeletion, notify]
   );
 
   const addTransaction = useCallback(
@@ -3591,6 +4499,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (id: string) => {
       const target = state.transactions.find((t) => t.id === id);
       if (!target) return;
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'transaction',
+          entityId: id,
+          entityLabel: `تراکنش ${target.voucherNumber}`,
+          summary: `${target.type === 'receipt' ? 'دریافت' : 'پرداخت'} — ${target.contactName} — ${toPersianDigits(target.amount.toLocaleString('en-US'))} تومان`,
+        });
+        return;
+      }
 
       setState((prev) => ({
         ...prev,
@@ -3614,9 +4531,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             )
           : prev.invoices,
       }));
-      notify(`سند ${target.voucherNumber} و سند حسابداری مرتبط حذف شد.`, 'info');
+      notify(`سند ${target.voucherNumber} و سند حسابداری مرتبط با تأیید مدیریت حذف نهایی شد.`, 'info');
     },
-    [state.transactions, notify]
+    [state.transactions, enqueuePendingDeletion, notify]
   );
 
   const addManualJournalVoucher = useCallback(
@@ -3731,14 +4648,24 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('فقط اسناد دستی از این بخش قابل حذف مستقیم هستند؛ از مخفی‌سازی یا حذف در ماژول مبدأ استفاده کنید.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'journal_voucher',
+          entityId: id,
+          entityLabel: `سند حسابداری ${target.voucherNumber}`,
+          summary: target.description,
+          snapshot: { بدهکار: target.totalDebit, بستانکار: target.totalCredit, تاریخ: target.date },
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         journalVouchers: prev.journalVouchers.filter((v) => v.id !== id),
       }));
-      notify(`سند دستی ${target.voucherNumber} حذف شد.`, 'info');
+      notify(`سند دستی ${target.voucherNumber} با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.journalVouchers, notify]
+    [state.journalVouchers, enqueuePendingDeletion, notify]
   );
 
   const hideJournalVouchers = useCallback(
@@ -3793,8 +4720,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (ids: string[]): number => {
       const idSet = new Set(ids);
       if (idSet.size === 0) return 0;
-      const count = state.journalVouchers.filter((v) => idSet.has(v.id)).length;
-      if (count === 0) return 0;
+      const targets = state.journalVouchers.filter((v) => idSet.has(v.id));
+      if (targets.length === 0) return 0;
+      if (!isApprovalBypassRef.current) {
+        let queued = 0;
+        for (const t of targets) {
+          const ok = enqueuePendingDeletion({
+            entityType: 'journal_voucher',
+            entityId: t.id,
+            entityLabel: `سند حسابداری ${t.voucherNumber}`,
+            summary: t.description,
+            snapshot: { بدهکار: t.totalDebit, بستانکار: t.totalCredit, تاریخ: t.date },
+          });
+          if (ok) queued += 1;
+        }
+        return queued;
+      }
+      const count = targets.length;
       setState((prev) => ({
         ...prev,
         journalVouchers: prev.journalVouchers.filter((v) => !idSet.has(v.id)),
@@ -4158,6 +5100,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           contactName: inv.contactName,
           subtotal: inv.subtotal,
           discount: inv.discount,
+          taxPercent: inv.taxPercent,
           taxAmount: inv.taxAmount,
           serviceFee: inv.serviceFee,
           hourlyFee: inv.hourlyFee,
@@ -4306,13 +5249,41 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const updateSettings = useCallback(
     (input: Partial<StoreSettings>) => {
-      setState((prev) => ({
-        ...prev,
-        settings: { ...prev.settings, ...input },
-      }));
+      setState((prev) => {
+        const diffs: UserActivityDiff[] = [];
+        for (const key of Object.keys(input) as Array<keyof StoreSettings>) {
+          const beforeVal = prev.settings[key];
+          const afterVal = input[key];
+          if (JSON.stringify(beforeVal) !== JSON.stringify(afterVal)) {
+            diffs.push({
+              field: String(key),
+              label: String(key),
+              before: beforeVal === undefined ? '—' : typeof beforeVal === 'object' ? 'پیکربندی قبلی' : String(beforeVal),
+              after: afterVal === undefined ? '—' : typeof afterVal === 'object' ? 'پیکربندی جدید' : String(afterVal),
+            });
+          }
+        }
+        const activity =
+          diffs.length > 0
+            ? buildUserActivityEntry({
+                action: 'settings',
+                module: 'settings',
+                entityRef: 'store_settings',
+                summary: `ویرایش تنظیمات نرم‌افزار (${toPersianDigits(diffs.length)} مورد)`,
+                diffs: diffs.slice(0, 15),
+              })
+            : null;
+        return {
+          ...prev,
+          settings: { ...prev.settings, ...input },
+          userActivityLogs: activity
+            ? [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500)
+            : prev.userActivityLogs,
+        };
+      });
       notify('تنظیمات نرم‌افزار با موفقیت ذخیره شد.');
     },
-    [notify]
+    [buildUserActivityEntry, notify]
   );
 
   const addReminder = useCallback(
@@ -4363,13 +5334,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteReminder = useCallback(
     (id: string) => {
+      if (!isApprovalBypassRef.current) {
+        const target = (stateRef.current.reminders ?? []).find((item) => item.id === id);
+        enqueuePendingDeletion({
+          entityType: 'reminder',
+          entityId: id,
+          entityLabel: target ? `یادآوری: ${target.title}` : `یادآوری ${id}`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         reminders: (prev.reminders ?? []).filter((item) => item.id !== id),
       }));
-      notify('مورد انتخاب‌شده حذف شد.', 'info');
+      notify('مورد انتخاب‌شده با تأیید مدیریت حذف نهایی شد.', 'info');
     },
-    [notify]
+    [enqueuePendingDeletion, notify]
   );
 
   const addReminderFollowUp = useCallback(
@@ -4480,14 +5460,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('ابتدا زیرمجموعه‌های این حساب را حذف کنید.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'account',
+          entityId: id,
+          entityLabel: `حساب ${target.code} — ${target.name}`,
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         accounts: prev.accounts.filter((a) => a.id !== id),
       }));
-      notify(`حساب «${target.name}» حذف شد.`, 'info');
+      notify(`حساب «${target.name}» با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.accounts, notify]
+    [state.accounts, enqueuePendingDeletion, notify]
   );
 
   const addWarehouse = useCallback(
@@ -4575,14 +5563,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('این انبار دارای کالاهای منتسب است و قابل حذف نیست.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'warehouse',
+          entityId: id,
+          entityLabel: `انبار ${target.name}`,
+          summary: `کد انبار: ${target.code}`,
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         warehouses: prev.warehouses.filter((w) => w.id !== id),
       }));
-      notify(`انبار «${target.name}» حذف شد.`, 'info');
+      notify(`انبار «${target.name}» با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.warehouses, state.products, notify]
+    [state.warehouses, state.products, enqueuePendingDeletion, notify]
   );
 
   const addBranch = useCallback(
@@ -4660,14 +5657,23 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('این شعبه دارای انبارهای زیرمجموعه است و قابل حذف نیست.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'branch',
+          entityId: id,
+          entityLabel: `شعبه ${target.name}`,
+          summary: `کد شعبه: ${target.code}`,
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         branches: (prev.branches ?? []).filter((b) => b.id !== id),
       }));
-      notify(`شعبه «${target.name}» حذف شد.`, 'info');
+      notify(`شعبه «${target.name}» با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.branches, state.warehouses, notify]
+    [state.branches, state.warehouses, enqueuePendingDeletion, notify]
   );
 
   const addWarehouseLocation = useCallback(
@@ -4749,6 +5755,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('این لوکیشن دارای موجودی کالا است. ابتدا موجودی آن را منتقل کنید.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        const wh = stateRef.current.warehouses.find((w) => w.id === warehouseId);
+        const loc = wh?.locations?.find((l) => l.id === locationId);
+        enqueuePendingDeletion({
+          entityType: 'warehouse_location',
+          entityId: locationId,
+          parentId: warehouseId,
+          entityLabel: `لوکیشن ${loc?.name || locationId} (${wh?.name || ''})`,
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         warehouses: prev.warehouses.map((w) =>
@@ -4757,10 +5774,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             : w
         ),
       }));
-      notify('لوکیشن حذف شد.', 'info');
+      notify('لوکیشن با تأیید مدیریت حذف نهایی شد.', 'info');
       return true;
     },
-    [state.products, notify]
+    [state.products, enqueuePendingDeletion, notify]
   );
 
   const createWarehouseTransfer = useCallback(
@@ -5055,13 +6072,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteWarehouseTransfer = useCallback(
     (transferId: string) => {
+      if (!isApprovalBypassRef.current) {
+        const target = (stateRef.current.warehouseTransfers ?? []).find((t) => t.id === transferId);
+        enqueuePendingDeletion({
+          entityType: 'warehouse_transfer',
+          entityId: transferId,
+          entityLabel: target ? `انتقال انبار ${target.transferNumber}` : `انتقال انبار ${transferId}`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         warehouseTransfers: (prev.warehouseTransfers ?? []).filter((t) => t.id !== transferId),
       }));
-      notify('رکورد حواله انتقال حذف شد.', 'info');
+      notify('رکورد حواله انتقال با تأیید مدیریت حذف نهایی شد.', 'info');
     },
-    [notify]
+    [enqueuePendingDeletion, notify]
   );
 
   const addCheck = useCallback(
@@ -5240,6 +6266,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (id: string) => {
       const target = (state.checks ?? []).find((c) => c.id === id);
       if (!target) return;
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'check',
+          entityId: id,
+          entityLabel: `چک شماره ${target.serialNumber}`,
+          summary: `${target.bankName} — ${target.contactName} — ${toPersianDigits(target.amount.toLocaleString('en-US'))} تومان`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         checks: (prev.checks ?? []).filter((c) => c.id !== id),
@@ -5247,9 +6282,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           (jv) => !(jv.source === 'check' && jv.linkedCheckId === id)
         ),
       }));
-      notify(`چک شماره ${target.serialNumber} و اسناد حسابداری مرتبط حذف شد.`, 'info');
+      notify(`چک شماره ${target.serialNumber} و اسناد حسابداری مرتبط با تأیید مدیریت حذف نهایی شد.`, 'info');
     },
-    [state.checks, notify]
+    [state.checks, enqueuePendingDeletion, notify]
   );
 
   const updateOpeningContactBalance = useCallback(
@@ -5728,6 +6763,15 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('حداقل یک حساب از هر نوع باید در سامانه باقی بماند.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'financial_account',
+          entityId: id,
+          entityLabel: `حساب مالی: ${target.name}`,
+          summary: `نوع: ${target.type}`,
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         financialAccounts: prev.financialAccounts.filter((a) => a.id !== id),
@@ -5742,10 +6786,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             u.defaultCardToCardBankId === id ? undefined : u.defaultCardToCardBankId,
         })),
       }));
-      notify(`حساب «${target.name}» حذف شد.`, 'info');
+      notify(`حساب «${target.name}» با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.financialAccounts, notify]
+    [state.financialAccounts, enqueuePendingDeletion, notify]
   );
 
   // User Groups CRUD
@@ -5805,14 +6849,22 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         );
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'user_group',
+          entityId: id,
+          entityLabel: `گروه کاربری: ${target.name}`,
+        });
+        return true;
+      }
       setState((prev) => ({
         ...prev,
         userGroups: prev.userGroups.filter((g) => g.id !== id),
       }));
-      notify(`گروه کاربری «${target.name}» حذف شد.`, 'info');
+      notify(`گروه کاربری «${target.name}» با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.userGroups, state.users, notify]
+    [state.userGroups, state.users, enqueuePendingDeletion, notify]
   );
 
   // App Users CRUD
@@ -5870,11 +6922,19 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         notify('حداقل یک کاربر باید در سیستم فعال بماند.', 'error');
         return false;
       }
+      if (!isApprovalBypassRef.current) {
+        enqueuePendingDeletion({
+          entityType: 'user',
+          entityId: id,
+          entityLabel: `کاربر: ${target.fullName} (${target.username})`,
+        });
+        return true;
+      }
       setState((prev) => ({ ...prev, users: prev.users.filter((u) => u.id !== id) }));
-      notify(`کاربر «${target.fullName}» حذف شد.`, 'info');
+      notify(`کاربر «${target.fullName}» با تأیید مدیریت حذف نهایی شد.`, 'info');
       return true;
     },
-    [state.users, notify]
+    [state.users, enqueuePendingDeletion, notify]
   );
 
   const exportBackup = useCallback(() => {
@@ -5923,6 +6983,87 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       URL.revokeObjectURL(url);
       notify(`نسخه پشتیبان SQL «${filename}» با موفقیت تهیه و دانلود شد.`);
       return { filename, bytes: sizeBytes };
+    },
+    [notify]
+  );
+
+  const createVerifiedPreUpdateBackup = useCallback(
+    async (
+      targetVersion: string
+    ): Promise<{ ok: boolean; manifest?: StoreIntegrityManifest; error?: string }> => {
+      try {
+        const snapshotState = stateRef.current;
+        const jsonSnapshot = JSON.stringify(snapshotState);
+        if (!jsonSnapshot || jsonSnapshot.length < 10) {
+          return {
+            ok: false,
+            error: 'داده قابل پشتیبان‌گیری خالی است؛ فرآیند به‌روزرسانی متوقف شد.',
+          };
+        }
+
+        const engine = sqlStatusRef.current.engine ?? 'mssql';
+        const dbName = sqlStatusRef.current.databaseName;
+        const safePrefix = `mizan-pre-update-${String(targetVersion || 'latest').replace(/[^a-zA-Z0-9._-]/g, '-')}`;
+        const { filename, sql, sizeBytes } = serializeStoreSqlBackup(
+          snapshotState,
+          engine,
+          dbName,
+          safePrefix
+        );
+
+        if (!sql || sizeBytes <= 0) {
+          return {
+            ok: false,
+            error: 'فایل پشتیبان SQL خالی تولید شد؛ امکان ادامه به‌روزرسانی وجود ندارد.',
+          };
+        }
+
+        // Round-trip integrity verification: extract JSON back from generated SQL and confirm counts match
+        const extractedJson = extractStoreStateJson(sql);
+        const reparsed = JSON.parse(extractedJson) as StoreState;
+        const expected = collectRecordCounts(snapshotState);
+        const actual = collectRecordCounts(reparsed);
+        if (actual.totalRecords !== expected.totalRecords) {
+          return {
+            ok: false,
+            error: `عدم تطابق تعداد رکوردها در بررسی سلامت پشتیبان (فعلی: ${expected.totalRecords}، داخل فایل پشتیبان: ${actual.totalRecords}). به‌روزرسانی لغو شد.`,
+          };
+        }
+
+        const checksum = await computePayloadChecksum(sql);
+        const manifest = await savePreUpdateBackupSnapshot(
+          {
+            capturedAt: new Date().toISOString(),
+            targetVersion: String(targetVersion || 'unknown'),
+            backupFilename: filename,
+            backupSizeBytes: sizeBytes,
+            checksum,
+            totalRecords: expected.totalRecords,
+            counts: expected.counts,
+          },
+          jsonSnapshot
+        );
+
+        // Download verified SQL backup file to user's disk
+        const blob = new Blob([sql], { type: 'application/sql;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+
+        notify(`نسخه پشتیبان اجباری «${filename}» تهیه، راستی‌آزمایی و دانلود شد.`);
+        return { ok: true, manifest };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          ok: false,
+          error: `خطا در تهیه یا راستی‌آزمایی نسخه پشتیبان اجباری: ${msg}. هیچ تغییری اعمال نشد.`,
+        };
+      }
     },
     [notify]
   );
@@ -6507,11 +7648,474 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteCashierShift = useCallback(
     (shiftId: string) => {
+      if (!isApprovalBypassRef.current) {
+        const target = (stateRef.current.cashierShifts ?? []).find((s) => s.id === shiftId);
+        enqueuePendingDeletion({
+          entityType: 'cashier_shift',
+          entityId: shiftId,
+          entityLabel: target ? `شیفت صندوقدار ${target.cashierName}` : `شیفت ${shiftId}`,
+        });
+        return;
+      }
       setState((prev) => ({
         ...prev,
         cashierShifts: (prev.cashierShifts ?? []).filter((s) => s.id !== shiftId),
       }));
-      notify('رکورد شیفت صندوقدار حذف شد.', 'info');
+      notify('رکورد شیفت صندوقدار با تأیید مدیریت حذف نهایی شد.', 'info');
+    },
+    [enqueuePendingDeletion, notify]
+  );
+
+  const approvePendingDeletion = useCallback(
+    (requestId: string, reviewNote?: string): { ok: boolean; error?: string } => {
+      if (!isCurrentOperatorAdmin()) {
+        const err = 'تنها مدیر سیستم مجاز به تأیید مرحله دوم و حذف نهایی اطلاعات است.';
+        notify(err, 'error');
+        return { ok: false, error: err };
+      }
+      const req = (stateRef.current.pendingDeletions ?? []).find((r) => r.id === requestId);
+      if (!req) return { ok: false, error: 'درخواست حذف یافت نشد.' };
+      if (req.status !== 'pending_approval') {
+        return { ok: false, error: 'این درخواست قبلاً بررسی شده است.' };
+      }
+
+      isApprovalBypassRef.current = true;
+      let outcome: { ok: boolean; error?: string } = { ok: true };
+      try {
+        switch (req.entityType) {
+          case 'contact':
+            if (!deleteContact(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی طرف‌حساب برقرار نیست.' };
+            }
+            break;
+          case 'product':
+            if (!deleteProduct(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی کالا برقرار نیست.' };
+            }
+            break;
+          case 'invoice':
+            outcome = deleteInvoice(req.entityId);
+            break;
+          case 'secondary_db':
+            deleteSecondaryDb(req.entityId);
+            break;
+          case 'inventory_voucher':
+            deleteInventoryVoucher(req.entityId);
+            break;
+          case 'stocktaking_session':
+            deleteStocktakingSession(req.entityId);
+            break;
+          case 'production_bom':
+            deleteProductionBom(req.entityId);
+            break;
+          case 'production_order':
+            deleteProductionOrder(req.entityId);
+            break;
+          case 'transaction':
+            deleteTransaction(req.entityId);
+            break;
+          case 'journal_voucher': {
+            const jv = stateRef.current.journalVouchers.find((v) => v.id === req.entityId);
+            if (jv?.source === 'manual') {
+              deleteManualJournalVoucher(req.entityId);
+            } else {
+              permanentlyDeleteJournalVouchers([req.entityId]);
+            }
+            break;
+          }
+          case 'reminder':
+            deleteReminder(req.entityId);
+            break;
+          case 'account':
+            if (!deleteAccount(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی کد حسابداری برقرار نیست.' };
+            }
+            break;
+          case 'branch':
+            if (!deleteBranch(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی شعبه برقرار نیست.' };
+            }
+            break;
+          case 'warehouse':
+            if (!deleteWarehouse(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی انبار برقرار نیست.' };
+            }
+            break;
+          case 'warehouse_location':
+            if (!deleteWarehouseLocation(req.parentId || '', req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی لوکیشن برقرار نیست.' };
+            }
+            break;
+          case 'warehouse_transfer':
+            deleteWarehouseTransfer(req.entityId);
+            break;
+          case 'check':
+            deleteCheck(req.entityId);
+            break;
+          case 'financial_account':
+            if (!deleteFinancialAccount(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی حساب مالی برقرار نیست.' };
+            }
+            break;
+          case 'user_group':
+            if (!deleteUserGroup(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی گروه کاربری برقرار نیست.' };
+            }
+            break;
+          case 'user':
+            if (!deleteUser(req.entityId)) {
+              outcome = { ok: false, error: 'شرایط حذف نهایی کاربر برقرار نیست.' };
+            }
+            break;
+          case 'cashier_shift':
+            deleteCashierShift(req.entityId);
+            break;
+        }
+      } finally {
+        isApprovalBypassRef.current = false;
+      }
+
+      if (!outcome.ok) return outcome;
+
+      const sess = loadActiveSession();
+      const reviewer = sess
+        ? stateRef.current.users.find((u) => u.id === sess.userId)
+        : undefined;
+      const nowIso = new Date().toISOString();
+      const activity: UserActivityLogEntry = {
+        id: generateId('ual'),
+        timestamp: nowIso,
+        userId: reviewer?.id ?? sess?.userId ?? 'system',
+        userName: reviewer?.fullName || reviewer?.username || 'مدیر سیستم',
+        action: 'delete',
+        module: 'settings',
+        entityId: req.entityId,
+        entityRef: req.entityLabel,
+        summary: `مرحله دوم (حذف نهایی با تأیید مدیریت): «${req.entityLabel}»`,
+        diffs: [
+          {
+            field: 'deletionStage',
+            label: 'وضعیت حذف',
+            before: 'در انتظار تأیید مدیریت',
+            after: 'تأیید و حذف نهایی شد',
+          },
+        ],
+      };
+
+      setState((prev) => ({
+        ...prev,
+        pendingDeletions: (prev.pendingDeletions ?? []).map((r) =>
+          r.id === requestId
+            ? {
+                ...r,
+                status: 'approved',
+                reviewedBy: reviewer?.fullName || reviewer?.username || 'مدیر سیستم',
+                reviewedByUserId: reviewer?.id ?? sess?.userId,
+                reviewedAt: nowIso,
+                reviewNote,
+              }
+            : r
+        ),
+        userActivityLogs: [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+      return { ok: true };
+    },
+    [
+      isCurrentOperatorAdmin,
+      deleteContact,
+      deleteProduct,
+      deleteInvoice,
+      deleteSecondaryDb,
+      deleteInventoryVoucher,
+      deleteStocktakingSession,
+      deleteProductionBom,
+      deleteProductionOrder,
+      deleteTransaction,
+      deleteManualJournalVoucher,
+      permanentlyDeleteJournalVouchers,
+      deleteReminder,
+      deleteAccount,
+      deleteBranch,
+      deleteWarehouse,
+      deleteWarehouseLocation,
+      deleteWarehouseTransfer,
+      deleteCheck,
+      deleteFinancialAccount,
+      deleteUserGroup,
+      deleteUser,
+      deleteCashierShift,
+      notify,
+    ]
+  );
+
+  const rejectPendingDeletion = useCallback(
+    (requestId: string, reviewNote?: string): { ok: boolean; error?: string } => {
+      if (!isCurrentOperatorAdmin()) {
+        const err = 'تنها مدیر سیستم مجاز به بررسی و رد درخواست‌های حذف است.';
+        notify(err, 'error');
+        return { ok: false, error: err };
+      }
+      const req = (stateRef.current.pendingDeletions ?? []).find((r) => r.id === requestId);
+      if (!req) return { ok: false, error: 'درخواست حذف یافت نشد.' };
+      if (req.status !== 'pending_approval') {
+        return { ok: false, error: 'این درخواست قبلاً بررسی شده است.' };
+      }
+      const sess = loadActiveSession();
+      const reviewer = sess
+        ? stateRef.current.users.find((u) => u.id === sess.userId)
+        : undefined;
+      const nowIso = new Date().toISOString();
+      const activity: UserActivityLogEntry = {
+        id: generateId('ual'),
+        timestamp: nowIso,
+        userId: reviewer?.id ?? sess?.userId ?? 'system',
+        userName: reviewer?.fullName || reviewer?.username || 'مدیر سیستم',
+        action: 'update',
+        module: 'settings',
+        entityId: req.entityId,
+        entityRef: req.entityLabel,
+        summary: `رد درخواست حذف و حفظ داده: «${req.entityLabel}»`,
+        diffs: [
+          {
+            field: 'deletionStage',
+            label: 'وضعیت حذف',
+            before: 'در انتظار تأیید مدیریت',
+            after: 'رد شد — داده حفظ گردید',
+          },
+        ],
+      };
+      setState((prev) => ({
+        ...prev,
+        journalVouchers:
+          req.entityType === 'journal_voucher'
+            ? prev.journalVouchers.map((jv) =>
+                jv.id === req.entityId
+                  ? { ...jv, isHidden: false, hiddenAt: undefined, hiddenReason: undefined }
+                  : jv
+              )
+            : prev.journalVouchers,
+        pendingDeletions: (prev.pendingDeletions ?? []).map((r) =>
+          r.id === requestId
+            ? {
+                ...r,
+                status: 'rejected',
+                reviewedBy: reviewer?.fullName || reviewer?.username || 'مدیر سیستم',
+                reviewedByUserId: reviewer?.id ?? sess?.userId,
+                reviewedAt: nowIso,
+                reviewNote,
+              }
+            : r
+        ),
+        userActivityLogs: [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+      notify(`درخواست حذف «${req.entityLabel}» رد شد و اطلاعات اصلی مجدداً نمایش داده می‌شود.`, 'info');
+      return { ok: true };
+    },
+    [isCurrentOperatorAdmin, notify]
+  );
+
+  const setJournalVoucherApprovalStatus = useCallback(
+    (
+      voucherId: string,
+      status: DocumentApprovalStatus,
+      note?: string
+    ): { ok: boolean; error?: string } => {
+      if ((status === 'approved' || status === 'rejected') && !isCurrentOperatorAdmin()) {
+        const err = 'تأیید نهایی یا رد سند در کارتابل فقط با دسترسی مدیریت مجاز است.';
+        notify(err, 'error');
+        return { ok: false, error: err };
+      }
+      const target = stateRef.current.journalVouchers.find((v) => v.id === voucherId);
+      if (!target) return { ok: false, error: 'سند حسابداری یافت نشد.' };
+      if (status === 'approved' && !target.isBalanced) {
+        const err = 'امکان تأیید نهایی سند نامتوازن وجود ندارد؛ ابتدا بدهکار و بستانکار را تراز کنید.';
+        notify(err, 'error');
+        return { ok: false, error: err };
+      }
+      const sess = loadActiveSession();
+      const actor = sess ? stateRef.current.users.find((u) => u.id === sess.userId) : undefined;
+      const actorName = actor?.fullName || actor?.username || 'مدیر سیستم';
+      const nowIso = new Date().toISOString();
+      const statusLabel =
+        status === 'approved'
+          ? 'تأیید نهایی‌شده'
+          : status === 'rejected'
+            ? 'برگشت‌خورده برای اصلاح'
+            : status === 'in_review'
+              ? 'در کارتابل بررسی مدیریت'
+              : 'پیش‌نویس';
+      const activity: UserActivityLogEntry = {
+        id: generateId('ual'),
+        timestamp: nowIso,
+        userId: actor?.id ?? sess?.userId ?? 'system',
+        userName: actorName,
+        action: 'update',
+        module: 'journal',
+        entityId: voucherId,
+        entityRef: target.voucherNumber,
+        summary: `تغییر وضعیت کارتابل سند ${target.voucherNumber} به «${statusLabel}»`,
+        diffs: [
+          {
+            field: 'approvalStatus',
+            label: 'وضعیت کارتابل',
+            before: target.approvalStatus ?? 'draft',
+            after: status,
+          },
+        ],
+      };
+      setState((prev) => ({
+        ...prev,
+        journalVouchers: prev.journalVouchers.map((v) =>
+          v.id === voucherId
+            ? {
+                ...v,
+                approvalStatus: status,
+                approvedBy: status === 'approved' || status === 'rejected' ? actorName : v.approvedBy,
+                approvedAt: status === 'approved' || status === 'rejected' ? nowIso : v.approvedAt,
+                approvalNote: note?.trim() || v.approvalNote,
+              }
+            : v
+        ),
+        userActivityLogs: [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+      notify(`وضعیت سند ${target.voucherNumber} به «${statusLabel}» تغییر یافت.`);
+      return { ok: true };
+    },
+    [isCurrentOperatorAdmin, notify]
+  );
+
+  const setCheckApprovalStatus = useCallback(
+    (
+      checkId: string,
+      status: DocumentApprovalStatus,
+      note?: string
+    ): { ok: boolean; error?: string } => {
+      if ((status === 'approved' || status === 'rejected') && !isCurrentOperatorAdmin()) {
+        const err = 'تأیید نهایی یا رد چک در کارتابل فقط با دسترسی مدیریت مجاز است.';
+        notify(err, 'error');
+        return { ok: false, error: err };
+      }
+      const target = (stateRef.current.checks ?? []).find((c) => c.id === checkId);
+      if (!target) return { ok: false, error: 'چک موردنظر یافت نشد.' };
+      const sess = loadActiveSession();
+      const actor = sess ? stateRef.current.users.find((u) => u.id === sess.userId) : undefined;
+      const actorName = actor?.fullName || actor?.username || 'مدیر سیستم';
+      const nowIso = new Date().toISOString();
+      const statusLabel =
+        status === 'approved'
+          ? 'تأیید نهایی‌شده'
+          : status === 'rejected'
+            ? 'برگشت‌خورده برای اصلاح'
+            : status === 'in_review'
+              ? 'در کارتابل بررسی'
+              : 'پیش‌نویس';
+      const activity: UserActivityLogEntry = {
+        id: generateId('ual'),
+        timestamp: nowIso,
+        userId: actor?.id ?? sess?.userId ?? 'system',
+        userName: actorName,
+        action: 'update',
+        module: 'treasury',
+        entityId: checkId,
+        entityRef: target.serialNumber,
+        summary: `تغییر وضعیت کارتابل چک ${target.serialNumber} به «${statusLabel}»`,
+        diffs: [
+          {
+            field: 'approvalStatus',
+            label: 'وضعیت کارتابل چک',
+            before: target.approvalStatus ?? 'draft',
+            after: status,
+          },
+        ],
+      };
+      setState((prev) => ({
+        ...prev,
+        checks: (prev.checks ?? []).map((c) =>
+          c.id === checkId
+            ? {
+                ...c,
+                approvalStatus: status,
+                approvedBy: status === 'approved' || status === 'rejected' ? actorName : c.approvedBy,
+                approvedAt: status === 'approved' || status === 'rejected' ? nowIso : c.approvedAt,
+                approvalNote: note?.trim() || c.approvalNote,
+              }
+            : c
+        ),
+        userActivityLogs: [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+      notify(`وضعیت چک ${target.serialNumber} به «${statusLabel}» تغییر یافت.`);
+      return { ok: true };
+    },
+    [isCurrentOperatorAdmin, notify]
+  );
+
+  const createInitialSetupUser = useCallback(
+    async (input: {
+      username: string;
+      fullName: string;
+      password: string;
+      phone?: string;
+      deviceMode: 'desktop' | 'mobile';
+      isFirstSetup: boolean;
+    }): Promise<{ ok: boolean; error?: string; userId?: string }> => {
+      const cleanUsername = input.username.trim().toLowerCase();
+      const cleanFullName = input.fullName.trim();
+      if (!cleanUsername || cleanFullName.length < 2) {
+        return { ok: false, error: 'نام کاربری و نام کامل الزامی است.' };
+      }
+      if (stateRef.current.users.some((u) => u.username.toLowerCase() === cleanUsername)) {
+        return { ok: false, error: 'این نام کاربری قبلاً در سیستم ثبت شده است.' };
+      }
+      const assignedGroupId = input.isFirstSetup
+        ? 'grp-admin'
+        : stateRef.current.userGroups.find((g) => g.id === 'grp-cashier')?.id ??
+          stateRef.current.userGroups.find((g) => g.id !== 'grp-admin')?.id ??
+          'grp-cashier';
+      const assignedGroup =
+        stateRef.current.userGroups.find((g) => g.id === assignedGroupId) ??
+        stateRef.current.userGroups[0];
+      const defaultCash = stateRef.current.financialAccounts.find((a) => a.type === 'cash')?.id;
+      const newUserId = generateId('usr');
+      const nextNum = 101 + stateRef.current.users.length;
+      const newUser: AppUser = {
+        id: newUserId,
+        code: `ک-${toPersianDigits(nextNum)}`,
+        username: cleanUsername,
+        fullName: cleanFullName,
+        phone: input.phone?.trim() ?? '',
+        groupId: assignedGroupId,
+        deviceMode: input.deviceMode,
+        permissionMode: 'group',
+        customPermissions: { ...assignedGroup.permissions },
+        allowedCashAccountIds: defaultCash ? [defaultCash] : [],
+        allowedPosBankIds: [],
+        allowedCardToCardBankIds: [],
+        defaultCashAccountId: defaultCash,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      };
+      await setUserPassword(newUserId, input.password);
+      const activity: UserActivityLogEntry = {
+        id: generateId('ual'),
+        timestamp: new Date().toISOString(),
+        userId: newUserId,
+        userName: cleanFullName,
+        action: 'create',
+        module: 'users',
+        entityId: newUserId,
+        entityRef: cleanUsername,
+        summary: input.isFirstSetup
+          ? `راه‌اندازی اولیه: ایجاد کاربر مدیر «${cleanFullName}»`
+          : `ایجاد کاربر جدید از صفحه ورود: «${cleanFullName}» (دسترسی پایه)`,
+        diffs: [],
+      };
+      setState((prev) => ({
+        ...prev,
+        users: [newUser, ...prev.users],
+        userActivityLogs: [activity, ...(prev.userActivityLogs ?? [])].slice(0, 500),
+      }));
+      notify(`کاربر «${cleanFullName}» با موفقیت ایجاد شد.`);
+      return { ok: true, userId: newUserId };
     },
     [notify]
   );
@@ -6534,6 +8138,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         updateInvoice,
         updateInvoiceAttachments,
         deleteInvoice,
+        createInvoiceReturn,
+        logUserActivity,
+        pendingDeletions: state.pendingDeletions ?? [],
+        approvePendingDeletion,
+        rejectPendingDeletion,
+        setJournalVoucherApprovalStatus,
+        setCheckApprovalStatus,
+        createInitialSetupUser,
+        activeDbId,
+        activeDbMeta: secondaryDbs.find((d) => d.id === activeDbId) ?? null,
+        secondaryDbs,
+        switchToDatabase,
+        createSecondaryDb,
+        deleteSecondaryDb,
+        transferToSecondaryDb,
         createInventoryVoucher,
         deleteInventoryVoucher,
         createStocktakingSession,
@@ -6610,6 +8229,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         deleteCashierShift,
         exportBackup,
         exportNamedBackup,
+        createVerifiedPreUpdateBackup,
+        restoreLastPreUpdateBackup: async () => {
+          const snap = await loadPreUpdateBackupSnapshotJson();
+          if (!snap) {
+            return {
+              ok: false,
+              error:
+                'تصویر پشتیبان داخلی یافت نشد. لطفاً فایل پشتیبان دانلودشده (.sql) را از بخش بازیابی انتخاب کنید.',
+            };
+          }
+          const ok = importBackup(snap);
+          return ok
+            ? { ok: true }
+            : { ok: false, error: 'بازیابی از تصویر پشتیبان داخلی با خطا مواجه شد.' };
+        },
         importBackup,
         resetSampleData,
         resetSelectedData,

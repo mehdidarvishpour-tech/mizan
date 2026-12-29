@@ -21,6 +21,7 @@ import {
   getRoleLabel,
   toPersianDigits,
 } from '../utils/format';
+import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
 import { Modal } from './Modal';
 import { ExcelImportModal } from './ExcelImportModal';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
@@ -61,7 +62,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   externalOpenCreate,
   onExternalCreateHandled,
 }) => {
-  const { state, addContact, updateContact, deleteContact } = useStore();
+  const { state, addContact, updateContact, deleteContact, pendingDeletions } = useStore();
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<ContactFilter>('all');
 
@@ -85,18 +86,25 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     }
   }, [externalOpenCreate, onExternalCreateHandled]);
 
+  const pendingDeleteContactIds = useMemo(
+    () => getPendingDeleteIdSet(pendingDeletions, 'contact'),
+    [pendingDeletions]
+  );
+
   const enrichedContacts = useMemo(() => {
-    return state.contacts.map((contact) => {
-      const balance = computeContactBalance(contact, state.invoices, state.transactions);
-      const salesCount = state.invoices.filter(
-        (i) => i.contactId === contact.id && i.type === 'sale'
-      ).length;
-      const purchaseCount = state.invoices.filter(
-        (i) => i.contactId === contact.id && i.type === 'purchase'
-      ).length;
-      return { contact, balance, salesCount, purchaseCount };
-    });
-  }, [state.contacts, state.invoices, state.transactions]);
+    return state.contacts
+      .filter((contact) => !pendingDeleteContactIds.has(contact.id))
+      .map((contact) => {
+        const balance = computeContactBalance(contact, state.invoices, state.transactions);
+        const salesCount = state.invoices.filter(
+          (i) => i.contactId === contact.id && i.type === 'sale'
+        ).length;
+        const purchaseCount = state.invoices.filter(
+          (i) => i.contactId === contact.id && i.type === 'purchase'
+        ).length;
+        return { contact, balance, salesCount, purchaseCount };
+      });
+  }, [state.contacts, state.invoices, state.transactions, pendingDeleteContactIds]);
 
   const summary = useMemo(() => {
     let buyers = 0;

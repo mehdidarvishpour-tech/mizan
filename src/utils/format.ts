@@ -173,6 +173,8 @@ export function getMovementTypeLabel(type: StockMovementType): string {
       return 'ثبت دزدی / مفقودی و کسری';
     case 'supplier_return':
       return 'برگشت به تأمین‌کننده';
+    case 'customer_return':
+      return 'برگشت از فروش';
   }
 }
 

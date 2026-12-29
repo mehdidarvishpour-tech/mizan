@@ -94,6 +94,20 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
       );
     case 'enterprise_governance':
       return perms.settings_manage || perms.users_manage || perms.accounting_coding;
+    case 'secondary_db':
+      return perms.settings_manage || perms.accounting_coding || perms.users_manage;
+    case 'user_audit':
+      return perms.users_manage || perms.settings_manage;
+    case 'deletion_approvals':
+      return true;
+    case 'document_cartable':
+      return (
+        perms.reports_profit ||
+        perms.accounting_coding ||
+        perms.treasury_view ||
+        perms.checks_view ||
+        perms.users_manage
+      );
     case 'system_control':
       return perms.settings_manage || perms.users_manage || perms.reports_profit || perms.accounting_coding;
   }

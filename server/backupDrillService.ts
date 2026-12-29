@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import type sql from 'mssql';
 import type { PublicUserDto } from './authService.ts';
 import { isValidSqlIdentifier } from '../shared/sqlSchema.ts';
+import {
+  SYSTEM_DRIVE_FORBIDDEN_ERROR,
+  extractWindowsDriveLetter,
+  getAppInstallDriveLetter,
+} from './sqlStoragePath.ts';
 
 /**
  * Backup & Restore Verification Drill Service (Phase 06).
@@ -54,6 +59,10 @@ export function buildSafeBackupPlan(raw: {
   }
   if (!/^[a-zA-Z0-9_:/\\.\-\s]+$/.test(dir)) {
     return { ok: false, error: 'مسیر پوشه پشتیبان‌گیری شامل کاراکتر غیرمجاز است.' };
+  }
+  const driveLetter = extractWindowsDriveLetter(dir.endsWith('\\') || dir.endsWith('/') ? dir : `${dir}\\`);
+  if (driveLetter === 'C') {
+    return { ok: false, error: SYSTEM_DRIVE_FORBIDDEN_ERROR };
   }
 
   const tsIso = raw.timestampIso || new Date().toISOString();
@@ -133,9 +142,11 @@ export class BackupDrillService {
       };
     }
 
+    const appDrive = getAppInstallDriveLetter();
+    const defaultBackupDir = `${appDrive && appDrive !== 'C' ? appDrive : 'D'}:\\MizanBackups`;
     const built = buildSafeBackupPlan({
       databaseName: String(raw.databaseName || ''),
-      backupDir: String(raw.backupDir || 'C:\\MizanBackups'),
+      backupDir: String(raw.backupDir || defaultBackupDir),
     });
     if (!built.ok) {
       return { ok: false as const, status: 400, code: 'INVALID_BACKUP_PLAN', error: built.error };

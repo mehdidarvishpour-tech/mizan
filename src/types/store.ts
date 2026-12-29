@@ -156,6 +156,8 @@ export interface Invoice {
   settlementLines?: InvoiceSettlementLine[];
   journalVoucherId?: string;
   journalVoucherNumber?: string;
+  inventoryVoucherId?: string;
+  inventoryVoucherNumber?: string;
   screenMode?: SalesScreenMode;
   orderType?: RestaurantOrderType;
   tableNumber?: number;
@@ -252,7 +254,8 @@ export type StockMovementType =
   | 'transfer_out'
   | 'waste'
   | 'theft_loss'
-  | 'supplier_return';
+  | 'supplier_return'
+  | 'customer_return';
 
 export interface StockMovement {
   id: string;
@@ -292,6 +295,7 @@ export interface StoreSettings {
   defaultSaleSettlement?: 'full' | 'partial' | 'credit';
   allowNegativeStock?: boolean;
   allowLineDiscount?: boolean;
+  saleDuplicateItemPolicy?: 'merge' | 'separate';
   autoPrintInvoice?: boolean;
   invoiceFooterNote?: string;
   // تنظیمات اختصاصی فروش ساده
@@ -337,6 +341,7 @@ export interface StoreSettings {
   updateCostOnPurchase?: boolean;
   defaultPurchaseMethod?: PaymentMethod;
   defaultPurchaseSettlement?: 'full' | 'partial' | 'credit';
+  purchaseDuplicateItemPolicy?: 'merge' | 'separate';
   requirePurchaseRef?: boolean;
 
   // تنظیمات مالی
@@ -424,6 +429,11 @@ export interface AppUpdateLogEntry {
   sourceType: 'release' | 'commit';
   installedAt: string;
   backupFilename: string;
+  backupSizeBytes?: number;
+  backupChecksum?: string;
+  backupVerified?: boolean;
+  preUpdateTotalRecords?: number;
+  integrityVerifiedAfterUpdate?: boolean;
   changelog: string[];
   htmlUrl?: string;
 }
@@ -749,6 +759,14 @@ export interface CheckRecord {
   linkedInvoiceNumber?: string;
   journalVoucherId?: string;
   journalVoucherNumber?: string;
+  /** Physical paper check vs electronic digital Sayad check */
+  checkFormat?: 'paper' | 'digital';
+  /** Electronic signature / digital Sayad tracking code */
+  digitalAuthCode?: string;
+  approvalStatus?: DocumentApprovalStatus;
+  approvedBy?: string;
+  approvedAt?: string;
+  approvalNote?: string;
   createdAt: string;
 }
 
@@ -842,6 +860,8 @@ export interface AppUser {
 export type JournalVoucherSource =
   | 'sale_invoice'
   | 'purchase_invoice'
+  | 'sale_return'
+  | 'purchase_return'
   | 'receipt'
   | 'payment'
   | 'check'
@@ -879,8 +899,14 @@ export interface JournalVoucher {
   isHidden?: boolean;
   hiddenAt?: string;
   hiddenReason?: string;
+  approvalStatus?: DocumentApprovalStatus;
+  approvedBy?: string;
+  approvedAt?: string;
+  approvalNote?: string;
   createdAt: string;
 }
+
+export type DocumentApprovalStatus = 'draft' | 'in_review' | 'approved' | 'rejected';
 
 export type CashierShiftStatus = 'open' | 'closed';
 
@@ -957,10 +983,129 @@ export interface StoreState {
   productionBoms?: ProductionBom[];
   productionOrders?: ProductionOrder[];
   invoiceAuditLogs?: InvoiceChangeLogEntry[];
+  invoiceReturns?: InvoiceReturn[];
+  userActivityLogs?: UserActivityLogEntry[];
+  pendingDeletions?: PendingDeletionRecord[];
   networkEvents?: NetworkAuditLogItem[];
   wordpressOrders?: WordPressOrderRecord[];
   reminders?: ReminderItem[];
   documentCounters?: DocumentCounters;
+}
+
+export type DeletionEntityType =
+  | 'contact'
+  | 'product'
+  | 'invoice'
+  | 'secondary_db'
+  | 'inventory_voucher'
+  | 'stocktaking_session'
+  | 'production_bom'
+  | 'production_order'
+  | 'transaction'
+  | 'journal_voucher'
+  | 'reminder'
+  | 'account'
+  | 'branch'
+  | 'warehouse'
+  | 'warehouse_location'
+  | 'warehouse_transfer'
+  | 'check'
+  | 'financial_account'
+  | 'user_group'
+  | 'user'
+  | 'cashier_shift';
+
+export type PendingDeletionStatus = 'pending_approval' | 'approved' | 'rejected';
+
+export interface PendingDeletionRecord {
+  id: string;
+  entityType: DeletionEntityType;
+  entityId: string;
+  parentId?: string;
+  entityLabel: string;
+  summary?: string;
+  snapshot?: Record<string, string | number | boolean | null | undefined>;
+  status: PendingDeletionStatus;
+  requestedBy: string;
+  requestedByUserId?: string;
+  requestedAt: string;
+  reason?: string;
+  reviewedBy?: string;
+  reviewedByUserId?: string;
+  reviewedAt?: string;
+  reviewNote?: string;
+}
+
+export interface InvoiceReturnItem {
+  productId: string;
+  productName: string;
+  sku: string;
+  unit: string;
+  quantity: number;
+  unitPrice: number;
+  lineDiscount: number;
+  lineTotal: number;
+}
+
+export interface InvoiceReturn {
+  id: string;
+  returnNumber: string;
+  type: 'sale_return' | 'purchase_return';
+  mode: 'full' | 'partial';
+  date: string; // YYYY-MM-DD
+  sourceInvoiceId: string;
+  sourceInvoiceNumber: string;
+  contactId: string;
+  contactName: string;
+  items: InvoiceReturnItem[];
+  subtotal: number;
+  discount: number;
+  taxPercent: number;
+  taxAmount: number;
+  totalAmount: number;
+  settlementMode: 'credit_account' | 'immediate_refund';
+  refundMethod?: PaymentMethod;
+  financialAccountId?: string;
+  financialAccountName?: string;
+  refundTransactionId?: string;
+  journalVoucherId?: string;
+  journalVoucherNumber?: string;
+  inventoryVoucherId?: string;
+  inventoryVoucherNumber?: string;
+  reason?: string;
+  createdBy?: string;
+  createdAt: string;
+}
+
+export interface UserActivityDiff {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export interface UserActivityLogEntry {
+  id: string;
+  timestamp: string;
+  userId: string;
+  userName: string;
+  action: 'create' | 'update' | 'delete' | 'return' | 'transfer' | 'settings' | 'security';
+  module:
+    | 'sales'
+    | 'purchases'
+    | 'returns'
+    | 'inventory'
+    | 'treasury'
+    | 'checks'
+    | 'journal'
+    | 'contacts'
+    | 'users'
+    | 'settings'
+    | 'secondary_db';
+  entityId?: string;
+  entityRef?: string;
+  summary: string;
+  diffs: UserActivityDiff[];
 }
 
 // ==================== Reminders, Notes & Follow-ups ====================
@@ -1027,10 +1172,14 @@ export type InventoryValuationMethod =
   | 'moving_avg'
   | 'fifo'
   | 'lifo'
-  | 'specific_id';
+  | 'specific_id'
+  | 'last_purchase'
+  | 'standard';
 
 export interface InventoryConfigSettings {
   valuationMethod: InventoryValuationMethod;
+  /** Optional per-warehouse valuation method override keyed by warehouseId */
+  warehouseValuationMethods?: Record<string, InventoryValuationMethod>;
   autoSyncValuationCost: boolean;
   requireStocktakeApproval: boolean;
   defaultBranchId?: string;
@@ -1369,6 +1518,10 @@ export type ViewTab =
   | 'bot_integration'
   | 'reminders'
   | 'enterprise_governance'
+  | 'secondary_db'
+  | 'user_audit'
+  | 'deletion_approvals'
+  | 'document_cartable'
   | 'system_control';
 
 export interface NetworkAuditLogItem {

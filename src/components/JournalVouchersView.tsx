@@ -41,6 +41,7 @@ import {
   toPersianDigits,
 } from '../utils/format';
 import { exportJournalVouchersToExcel } from '../utils/treasuryExcel';
+import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
@@ -56,6 +57,8 @@ import type { OfflineSyncCoordinator } from '../utils/offlineQueueDb';
 const SOURCE_LABELS: Record<JournalVoucherSource, string> = {
   sale_invoice: 'فاکتور فروش',
   purchase_invoice: 'فاکتور خرید',
+  sale_return: 'برگشت از فروش',
+  purchase_return: 'برگشت از خرید',
   receipt: 'دریافت وجه',
   payment: 'پرداخت وجه',
   check: 'عملیات چک',
@@ -66,6 +69,8 @@ const SOURCE_LABELS: Record<JournalVoucherSource, string> = {
 const SOURCE_BADGE_STYLES: Record<JournalVoucherSource, string> = {
   sale_invoice: 'bg-teal-50 text-teal-800 border-teal-200',
   purchase_invoice: 'bg-sky-50 text-sky-800 border-sky-200',
+  sale_return: 'bg-orange-50 text-orange-800 border-orange-200',
+  purchase_return: 'bg-purple-50 text-purple-800 border-purple-200',
   receipt: 'bg-emerald-50 text-emerald-800 border-emerald-200',
   payment: 'bg-rose-50 text-rose-800 border-rose-200',
   check: 'bg-amber-50 text-amber-800 border-amber-200',
@@ -121,6 +126,7 @@ export const JournalVouchersView: React.FC<{
     mergeJournalVouchers,
     renumberJournalVouchers,
     syncMissingJournalVouchers,
+    pendingDeletions,
   } = useStore();
 
   const [viewTab, setViewTab] = useState<ViewTab>('active');
@@ -201,9 +207,14 @@ export const JournalVouchersView: React.FC<{
   // Permanent delete confirmation modal
   const [permDeleteIds, setPermDeleteIds] = useState<string[]>([]);
 
+  const pendingDeleteVoucherIds = useMemo(
+    () => getPendingDeleteIdSet(pendingDeletions, 'journal_voucher'),
+    [pendingDeletions]
+  );
+
   const activeVouchers = useMemo(
-    () => state.journalVouchers.filter((v) => !v.isHidden),
-    [state.journalVouchers]
+    () => state.journalVouchers.filter((v) => !v.isHidden && !pendingDeleteVoucherIds.has(v.id)),
+    [state.journalVouchers, pendingDeleteVoucherIds]
   );
 
   const hiddenVouchers = useMemo(

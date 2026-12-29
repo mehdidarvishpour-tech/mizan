@@ -13,6 +13,13 @@ import {
   type EncryptedTenantDbPassword,
 } from './masterRegistry.ts';
 import { runSqlMigrations } from './sqlMigrations.ts';
+import {
+  type FixedDriveInfo,
+  SYSTEM_DRIVE_FORBIDDEN_ERROR,
+  buildCreateDatabaseSql,
+  getAppInstallDriveLetter,
+  selectPreferredDataDirectory,
+} from './sqlStoragePath.ts';
 
 /**
  * Multi-Company Independent SQL Database Provisioning Service (Phase 05).
@@ -307,7 +314,51 @@ export class MssqlDatabaseProvisioner implements CompanyDatabaseProvisioner {
       dbCheckReq.input('dbName', this.sqlLib.NVarChar(128), spec.databaseName);
       const existsRes = await dbCheckReq.query('SELECT DB_ID(@dbName) AS dbId;');
       if (!existsRes.recordset[0]?.dbId) {
-        await bootstrapPool.request().query(`CREATE DATABASE ${safeDbBracketed};`);
+        const drives: FixedDriveInfo[] = [];
+        let instanceDefaultDataPath: string | null = null;
+        try {
+          const drvRes = await bootstrapPool
+            .request()
+            .query('SELECT fixed_drive_path, free_space_in_bytes FROM sys.dm_os_enumerate_fixed_drives;');
+          for (const r of (drvRes.recordset || []) as Array<{ fixed_drive_path?: string; free_space_in_bytes?: number }>) {
+            if (!r.fixed_drive_path) continue;
+            drives.push({
+              drive: String(r.fixed_drive_path).trim(),
+              freeSpaceMb: Number(r.free_space_in_bytes || 0) / (1024 * 1024),
+            });
+          }
+        } catch {
+          // Ignore if drive inspection isn't permitted
+        }
+        try {
+          const pRes = await bootstrapPool
+            .request()
+            .query("SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS NVARCHAR(400)) AS defaultPath;");
+          const val = (pRes.recordset?.[0] as { defaultPath?: string | null } | undefined)?.defaultPath;
+          instanceDefaultDataPath = val ? String(val).trim() : null;
+        } catch {
+          instanceDefaultDataPath = null;
+        }
+        const preferred = selectPreferredDataDirectory(drives, {
+          instanceDefaultDataPath,
+          appDriveLetter: getAppInstallDriveLetter(),
+        });
+        if (preferred.reason === 'blocked_system_drive') {
+          throw new Error(preferred.error || SYSTEM_DRIVE_FORBIDDEN_ERROR);
+        }
+        if (preferred.directory) {
+          try {
+            const dirReq = bootstrapPool.request();
+            dirReq.input('dirPath', this.sqlLib.NVarChar(400), preferred.directory);
+            await dirReq.query('EXEC master.dbo.xp_create_subdir @dirPath;');
+          } catch {
+            // Directory may already exist
+          }
+          const createStmt = buildCreateDatabaseSql(spec.databaseName, preferred.directory);
+          await bootstrapPool.request().query(createStmt.sqlText);
+        } else {
+          await bootstrapPool.request().query(`CREATE DATABASE ${safeDbBracketed};`);
+        }
       }
     } finally {
       await bootstrapPool.close().catch(() => undefined);

@@ -287,6 +287,21 @@ export async function logoutServerApi(): Promise<void> {
   }
 }
 
+export async function createServerUserApi(payload: {
+  username: string;
+  fullName: string;
+  password: string;
+  phone?: string;
+  groupId?: string;
+  deviceMode?: 'desktop' | 'mobile';
+  isAdmin?: boolean;
+}): Promise<{ ok: boolean; user: ServerUserDto }> {
+  return apiJson<{ ok: boolean; user: ServerUserDto }>('/api/auth/users', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
 export interface SqlTableCountDto {
   tableName: string;
   rowCount: number;

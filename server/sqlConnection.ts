@@ -64,10 +64,13 @@ import {
 import {
   type DatabaseStorageInfo,
   type FixedDriveInfo,
+  type StorageSelectionReason,
+  SYSTEM_DRIVE_FORBIDDEN_ERROR,
   buildCreateDatabaseSql,
   buildStorageLocationMessage,
+  getAppInstallDriveLetter,
   selectPreferredDataDirectory,
-  validateCustomDataDirectory,
+  validateNonSystemWindowsDirectory,
 } from './sqlStoragePath.ts';
 import {
   RESET_CATEGORIES,
@@ -1302,7 +1305,7 @@ async function fetchActualDatabaseStorageInfo(
   pool: sql.ConnectionPool,
   databaseName: string,
   createdDatabase: boolean,
-  fallbackReason?: 'custom' | 'non_system_drive' | 'system_drive_fallback' | 'server_default',
+  fallbackReason?: StorageSelectionReason,
   plannedPaths?: { dataFilePath: string | null; logFilePath: string | null }
 ): Promise<DatabaseStorageInfo> {
   let dataFilePath = plannedPaths?.dataFilePath ?? null;
@@ -1368,19 +1371,18 @@ export async function initializeSqlServerAndMigrate(
   const cfg = validated.config;
   const shouldSavePassword = rawInput.savePassword !== false;
 
-  // Validate custom storage directory upfront if provided
+  // Validate custom storage directory upfront if provided (strictly blocks C: drive)
   let customDirectory: string | null = null;
   if (rawInput.dataDirectory && rawInput.dataDirectory.trim()) {
-    const dirCheck = validateCustomDataDirectory(rawInput.dataDirectory);
+    const dirCheck = validateNonSystemWindowsDirectory(rawInput.dataDirectory);
     if (!dirCheck.ok) {
-      return { ok: false, code: 'INVALID_DATA_DIRECTORY', error: dirCheck.error };
+      return { ok: false, code: 'SYSTEM_DRIVE_FORBIDDEN', error: dirCheck.error };
     }
     customDirectory = dirCheck.path;
   }
 
   let createdDatabase = false;
-  let storageReason: 'custom' | 'non_system_drive' | 'system_drive_fallback' | 'server_default' =
-    'server_default';
+  let storageReason: StorageSelectionReason = 'server_default';
   let plannedPaths: { dataFilePath: string | null; logFilePath: string | null } = {
     dataFilePath: null,
     logFilePath: null,
@@ -1398,8 +1400,17 @@ export async function initializeSqlServerAndMigrate(
         const preferred = selectPreferredDataDirectory(drives, {
           instanceDefaultDataPath,
           customDirectory,
+          appDriveLetter: getAppInstallDriveLetter(),
         });
         storageReason = preferred.reason;
+
+        if (preferred.reason === 'blocked_system_drive') {
+          return {
+            ok: false,
+            code: 'SYSTEM_DRIVE_FORBIDDEN',
+            error: preferred.error || SYSTEM_DRIVE_FORBIDDEN_ERROR,
+          };
+        }
 
         if (preferred.directory) {
           // Ensure target directory exists on SQL Server host using parameterized xp_create_subdir
@@ -1412,19 +1423,13 @@ export async function initializeSqlServerAndMigrate(
           }
 
           const createStmt = buildCreateDatabaseSql(cfg.database, preferred.directory);
-          try {
-            await adminPool.request().query(createStmt.sqlText);
-            plannedPaths = {
-              dataFilePath: createStmt.dataFilePath,
-              logFilePath: createStmt.logFilePath,
-            };
-          } catch {
-            // Graceful fallback to SQL Server default path if explicit path is blocked (e.g. Linux SQL host)
-            await adminPool.request().query(`CREATE DATABASE [${cfg.database}];`);
-            storageReason = 'server_default';
-          }
+          await adminPool.request().query(createStmt.sqlText);
+          plannedPaths = {
+            dataFilePath: createStmt.dataFilePath,
+            logFilePath: createStmt.logFilePath,
+          };
         } else {
-          // cfg.database strictly validated by /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
+          // cfg.database strictly validated by /^[A-Za-z_][A-Za-z0-9_]{0,62}$/ (POSIX / non-Windows SQL host)
           await adminPool.request().query(`CREATE DATABASE [${cfg.database}];`);
         }
         createdDatabase = true;
@@ -2104,7 +2109,7 @@ export async function createNativeSqlBackup(customDirectory?: string): Promise<{
 
   let customPath: string | null = null;
   if (customDirectory && customDirectory.trim()) {
-    const validated = validateCustomDataDirectory(customDirectory);
+    const validated = validateNonSystemWindowsDirectory(customDirectory);
     if (!validated.ok) {
       return { ok: false, error: validated.error };
     }
@@ -2117,8 +2122,12 @@ export async function createNativeSqlBackup(customDirectory?: string): Promise<{
       folderName: 'MizanBackups',
       instanceDefaultDataPath,
       customDirectory: customPath,
+      appDriveLetter: getAppInstallDriveLetter(),
     });
-    const backupDir = chosen.directory || 'C:\\MizanBackups';
+    if (!chosen.directory || chosen.reason === 'blocked_system_drive') {
+      return { ok: false, error: chosen.error || SYSTEM_DRIVE_FORBIDDEN_ERROR };
+    }
+    const backupDir = chosen.directory;
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const safeDb = activeConfig.database.replace(/[^A-Za-z0-9_]/g, '_');
     const backupPath = `${backupDir.replace(/\\+$/, '')}\\${safeDb}_${stamp}.bak`;

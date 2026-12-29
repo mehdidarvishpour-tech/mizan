@@ -96,6 +96,8 @@ const SCREEN_MODE_LABELS: Record<SalesScreenMode, string> = {
 const JOURNAL_SOURCE_SHORT: Record<JournalVoucherSource, string> = {
   sale_invoice: 'فاکتور فروش',
   purchase_invoice: 'فاکتور خرید',
+  sale_return: 'برگشت از فروش',
+  purchase_return: 'برگشت از خرید',
   receipt: 'دریافت وجه',
   payment: 'پرداخت وجه',
   check: 'عملیات چک',

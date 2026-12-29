@@ -9,6 +9,7 @@ import {
 import { useStore } from '../context/StoreContext';
 import type {
   CloudBackupSettings,
+  InventoryValuationMethod,
   InvoiceActionMode,
   InvoicePrintSettings,
   InvoicePrintTemplate,
@@ -19,6 +20,7 @@ import type {
   PrinterRoutingSettings,
   StoreSettings,
 } from '../types/store';
+import { VALUATION_METHOD_META } from '../utils/inventoryValuation';
 import { toPersianDigits } from '../utils/format';
 import {
   ACTION_MODE_META,
@@ -378,6 +380,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         checked={draft.simpleShowDescription !== false}
                         onChange={(v) => setField('simpleShowDescription', v)}
                       />
+                      <div className="pt-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <div className="text-sm font-semibold text-slate-900">
+                            رفتار کالای تکراری در فاکتور فروش
+                          </div>
+                          <div className="text-xs text-slate-500 mt-0.5">
+                            هنگام افزودن یا اسکن مجدد یک کالا، تعداد در یک ردیف جمع شود یا ردیف جدید ساخته شود.
+                          </div>
+                        </div>
+                        <select
+                          value={draft.saleDuplicateItemPolicy ?? 'merge'}
+                          onChange={(e) =>
+                            setField(
+                              'saleDuplicateItemPolicy',
+                              e.target.value as 'merge' | 'separate'
+                            )
+                          }
+                          className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg shrink-0"
+                        >
+                          <option value="merge">جمع شدن در یک ردیف</option>
+                          <option value="separate">درج هرکدام در یک ردیف مجزا</option>
+                        </select>
+                      </div>
                     </div>
                   </>
                 )}
@@ -953,7 +978,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-slate-200">
+              <div className="pt-2 border-t border-slate-200 space-y-2">
+                <div className="py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">
+                      رفتار کالای تکراری در فاکتور خرید
+                    </div>
+                    <div className="text-xs text-slate-500 mt-0.5">
+                      هنگام افزودن مجدد یک کالا در فاکتور خرید، با ردیف قبلی جمع شود یا در ردیف جداگانه ثبت گردد.
+                    </div>
+                  </div>
+                  <select
+                    value={draft.purchaseDuplicateItemPolicy ?? 'merge'}
+                    onChange={(e) =>
+                      setField(
+                        'purchaseDuplicateItemPolicy',
+                        e.target.value as 'merge' | 'separate'
+                      )
+                    }
+                    className="px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg shrink-0"
+                  >
+                    <option value="merge">جمع شدن در یک ردیف</option>
+                    <option value="separate">درج هرکدام در یک ردیف مجزا</option>
+                  </select>
+                </div>
                 <ToggleRow
                   title="بروزرسانی خودکار قیمت خرید کالا"
                   description="با ثبت هر فاکتور خرید جدید، قیمت خرید مرجع کالا در انبار با نرخ آخرین فاکتور بروز شود."
@@ -1050,6 +1098,173 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   checked={Boolean(draft.roundInvoiceAmounts)}
                   onChange={(v) => setField('roundInvoiceAmounts', v)}
                 />
+              </div>
+
+              {/* روش‌های متعدد قیمت‌گذاری کالا بر اساس انبارها */}
+              <div className="pt-5 border-t border-slate-200 space-y-4">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    روش‌های قیمت‌گذاری کالا بر اساس انبارها
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    روش پیش‌فرض محاسبه بهای تمام‌شده کالا را انتخاب کنید و در صورت نیاز برای هر انبار
+                    روش اختصاصی (میانگین موزون، میانگین متحرک، FIFO، LIFO، شناسایی ویژه، آخرین خرید یا
+                    قیمت استاندارد) تعریف نمایید.
+                  </p>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    روش قیمت‌گذاری پیش‌فرض کل سامانه
+                  </label>
+                  <select
+                    value={draft.inventoryConfig?.valuationMethod ?? 'weighted_avg'}
+                    onChange={(e) => {
+                      const nextMethod = e.target.value as InventoryValuationMethod;
+                      setField('inventoryConfig', {
+                        valuationMethod: nextMethod,
+                        warehouseValuationMethods:
+                          draft.inventoryConfig?.warehouseValuationMethods ?? {},
+                        autoSyncValuationCost:
+                          draft.inventoryConfig?.autoSyncValuationCost ?? false,
+                        requireStocktakeApproval:
+                          draft.inventoryConfig?.requireStocktakeApproval ?? true,
+                        defaultBranchId: draft.inventoryConfig?.defaultBranchId,
+                      });
+                    }}
+                    className="w-full sm:max-w-md px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                  >
+                    {(Object.keys(VALUATION_METHOD_META) as InventoryValuationMethod[]).map((m) => (
+                      <option key={m} value={m}>
+                        {VALUATION_METHOD_META[m].label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500 mt-1">
+                    {
+                      VALUATION_METHOD_META[
+                        draft.inventoryConfig?.valuationMethod ?? 'weighted_avg'
+                      ].description
+                    }
+                  </p>
+                </div>
+
+                {state.warehouses.length > 0 && (
+                  <div className="border border-slate-200 rounded-xl overflow-hidden">
+                    <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 text-xs font-bold text-slate-700 flex items-center justify-between">
+                      <span>تنظیم اختصاصی قیمت‌گذاری برای هر انبار</span>
+                      <span className="text-[11px] font-normal text-slate-500">
+                        {toPersianDigits(state.warehouses.length)} انبار فعال
+                      </span>
+                    </div>
+                    <div className="divide-y divide-slate-200">
+                      {state.warehouses.map((wh) => {
+                        const override =
+                          draft.inventoryConfig?.warehouseValuationMethods?.[wh.id] ?? '';
+                        return (
+                          <div
+                            key={wh.id}
+                            className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900">
+                                {wh.name}{' '}
+                                {wh.isDefault && (
+                                  <span className="text-[10px] font-semibold text-teal-700 mr-1">
+                                    (انبار پیش‌فرض)
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500">
+                                کد: {toPersianDigits(wh.code)}
+                                {wh.address ? ` · ${wh.address}` : ''}
+                              </div>
+                            </div>
+                            <select
+                              value={override}
+                              onChange={(e) => {
+                                const val = e.target.value as InventoryValuationMethod | '';
+                                const nextMap = {
+                                  ...(draft.inventoryConfig?.warehouseValuationMethods ?? {}),
+                                };
+                                if (!val) {
+                                  delete nextMap[wh.id];
+                                } else {
+                                  nextMap[wh.id] = val;
+                                }
+                                setField('inventoryConfig', {
+                                  valuationMethod:
+                                    draft.inventoryConfig?.valuationMethod ?? 'weighted_avg',
+                                  warehouseValuationMethods: nextMap,
+                                  autoSyncValuationCost:
+                                    draft.inventoryConfig?.autoSyncValuationCost ?? false,
+                                  requireStocktakeApproval:
+                                    draft.inventoryConfig?.requireStocktakeApproval ?? true,
+                                  defaultBranchId: draft.inventoryConfig?.defaultBranchId,
+                                });
+                              }}
+                              className="w-full sm:w-72 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-700"
+                            >
+                              <option value="">
+                                پیروی از پیش‌فرض سامانه (
+                                {
+                                  VALUATION_METHOD_META[
+                                    draft.inventoryConfig?.valuationMethod ?? 'weighted_avg'
+                                  ].shortLabel
+                                }
+                                )
+                              </option>
+                              {(Object.keys(VALUATION_METHOD_META) as InventoryValuationMethod[]).map(
+                                (m) => (
+                                  <option key={m} value={m}>
+                                    {VALUATION_METHOD_META[m].label}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                <div className="pt-1">
+                  <ToggleRow
+                    title="همگام‌سازی خودکار بهای مرجع کالا پس از محاسبه قیمت‌گذاری"
+                    description="در گزارش انبارگردانی و ارزیابی موجودی، بهای محاسبه‌شده با کارت کالا هماهنگ بماند."
+                    checked={Boolean(draft.inventoryConfig?.autoSyncValuationCost)}
+                    onChange={(v) =>
+                      setField('inventoryConfig', {
+                        valuationMethod:
+                          draft.inventoryConfig?.valuationMethod ?? 'weighted_avg',
+                        warehouseValuationMethods:
+                          draft.inventoryConfig?.warehouseValuationMethods ?? {},
+                        autoSyncValuationCost: v,
+                        requireStocktakeApproval:
+                          draft.inventoryConfig?.requireStocktakeApproval ?? true,
+                        defaultBranchId: draft.inventoryConfig?.defaultBranchId,
+                      })
+                    }
+                  />
+                  <ToggleRow
+                    title="الزام تأیید مدیریت برای ثبت تعدیلات انبارگردانی"
+                    description="اختلاف شمارش انبار پس از بررسی و تأیید نهایی مدیریت به موجودی اعمال شود."
+                    checked={draft.inventoryConfig?.requireStocktakeApproval !== false}
+                    onChange={(v) =>
+                      setField('inventoryConfig', {
+                        valuationMethod:
+                          draft.inventoryConfig?.valuationMethod ?? 'weighted_avg',
+                        warehouseValuationMethods:
+                          draft.inventoryConfig?.warehouseValuationMethods ?? {},
+                        autoSyncValuationCost:
+                          draft.inventoryConfig?.autoSyncValuationCost ?? false,
+                        requireStocktakeApproval: v,
+                        defaultBranchId: draft.inventoryConfig?.defaultBranchId,
+                      })
+                    }
+                  />
+                </div>
               </div>
             </div>
           </div>

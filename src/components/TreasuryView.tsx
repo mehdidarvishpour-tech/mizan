@@ -45,6 +45,7 @@ import {
   parseTransactionsExcel,
   type ParsedTransactionRow,
 } from '../utils/treasuryExcel';
+import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { LiveClockBadge } from './LiveClockBadge';
@@ -100,6 +101,7 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
     importTransactionsBatch,
     deleteTransaction,
     notify,
+    pendingDeletions,
   } = useStore();
 
   const [filter, setFilter] = useState<TxFilter>('all');
@@ -223,9 +225,15 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
 
   const treasury = useMemo(() => computeTreasurySummary(state), [state]);
 
+  const pendingDeleteTxIds = useMemo(
+    () => getPendingDeleteIdSet(pendingDeletions, 'transaction'),
+    [pendingDeletions]
+  );
+
   const filteredTransactions = useMemo(() => {
     const q = search.trim().toLowerCase();
     return state.transactions.filter((tx) => {
+      if (pendingDeleteTxIds.has(tx.id)) return false;
       if (filter !== 'all' && tx.type !== filter) return false;
       if (methodFilter !== 'all' && tx.method !== methodFilter) return false;
       if (dateFrom && tx.date < dateFrom) return false;
@@ -241,7 +249,7 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
         (tx.financialAccountName ?? '').toLowerCase().includes(q)
       );
     });
-  }, [state.transactions, filter, methodFilter, dateFrom, dateTo, search]);
+  }, [state.transactions, pendingDeleteTxIds, filter, methodFilter, dateFrom, dateTo, search]);
 
   const filteredContacts = useMemo(() => {
     const q = contactFilter.trim().toLowerCase();

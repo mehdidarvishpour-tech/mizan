@@ -15,6 +15,7 @@ import {
   ShieldCheck,
   Smartphone,
   User as UserIcon,
+  UserPlus,
 } from 'lucide-react';
 import type { AppUser, UserGroup } from '../types/store';
 import {
@@ -40,6 +41,14 @@ interface LoginViewProps {
   users: AppUser[];
   userGroups: UserGroup[];
   onAuthenticated: (session: ActiveAuthSession) => void;
+  onCreateInitialUser?: (input: {
+    username: string;
+    fullName: string;
+    password: string;
+    phone?: string;
+    deviceMode: 'desktop' | 'mobile';
+    isFirstSetup: boolean;
+  }) => Promise<{ ok: boolean; error?: string; userId?: string }>;
 }
 
 function getPasswordStrength(password: string): {
@@ -72,8 +81,20 @@ export const LoginView: React.FC<LoginViewProps> = ({
   users,
   userGroups,
   onAuthenticated,
+  onCreateInitialUser,
 }) => {
   const activeUsers = useMemo(() => users.filter((u) => u.isActive), [users]);
+  const hasAnyLocalPassword = useMemo(
+    () => activeUsers.some((u) => hasUserPassword(u.id)),
+    [activeUsers]
+  );
+  const [authMode, setAuthMode] = useState<'login' | 'create_user'>('login');
+  const [newFullName, setNewFullName] = useState('');
+  const [newUsername, setNewUsername] = useState('');
+  const [newPhone, setNewPhone] = useState('');
+  const [newDeviceMode, setNewDeviceMode] = useState<'desktop' | 'mobile'>('desktop');
+  const [newPassword, setNewPassword] = useState('');
+  const [newConfirmPassword, setNewConfirmPassword] = useState('');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -206,7 +227,56 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
   };
 
+  const handleCreateInitialUserSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (!onCreateInitialUser) return;
+    const cleanFullName = newFullName.trim();
+    const cleanUsername = newUsername.trim().toLowerCase();
+    if (cleanFullName.length < 2) {
+      setError('نام و نام خانوادگی کاربر الزامی است.');
+      return;
+    }
+    if (!/^[a-z0-9_.-]{3,32}$/.test(cleanUsername)) {
+      setError('نام کاربری باید ۳ تا ۳۲ کاراکتر انگلیسی، عدد، نقطه یا خط زیر باشد.');
+      return;
+    }
+    if (newPassword.length < 6) {
+      setError('رمز عبور باید حداقل ۶ کاراکتر باشد.');
+      return;
+    }
+    if (newPassword !== newConfirmPassword) {
+      setError('رمز عبور و تکرار آن یکسان نیستند.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await onCreateInitialUser({
+        username: cleanUsername,
+        fullName: cleanFullName,
+        password: newPassword,
+        phone: newPhone.trim() || undefined,
+        deviceMode: newDeviceMode,
+        isFirstSetup: !hasAnyLocalPassword,
+      });
+      if (!res.ok || !res.userId) {
+        setError(res.error || 'ایجاد کاربر جدید ناموفق بود.');
+        return;
+      }
+      onAuthenticated({
+        userId: res.userId,
+        authMethod: 'local',
+        signedInAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'خطا در ایجاد کاربر جدید.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const initialLetter = matchedUser?.fullName?.trim()?.charAt(0) || '';
+  const newStrength = useMemo(() => getPasswordStrength(newPassword), [newPassword]);
 
   return (
     <div className="min-h-screen w-full grid lg:grid-cols-12 items-stretch bg-[#f4f6f5] text-slate-900">
@@ -245,15 +315,53 @@ export const LoginView: React.FC<LoginViewProps> = ({
               ورود اختصاصی مدیر و پرسنل
             </div>
             <h1 className="text-2xl sm:text-[30px] font-extrabold text-slate-950 leading-[1.3] text-balance">
-              خوش آمدید
+              {authMode === 'create_user' ? 'ایجاد کاربر جدید' : 'خوش آمدید'}
             </h1>
             <p className="text-[13px] text-slate-500 leading-relaxed">
-              نام کاربری و رمز عبور خود را برای ورود به فضای کاری اختصاصی وارد نمایید.
+              {authMode === 'create_user'
+                ? !hasAnyLocalPassword
+                  ? 'در راه‌اندازی اولیه، نخستین حساب مدیر سیستم را با نام کاربری و رمز عبور دلخواه ایجاد کنید.'
+                  : 'حساب کاربر جدید با دسترسی پایه ایجاد می‌شود و مدیر سیستم می‌تواند سطح دسترسی آن را تنظیم نماید.'
+                : 'نام کاربری و رمز عبور خود را برای ورود به فضای کاری اختصاصی وارد نمایید.'}
             </p>
           </div>
 
+          {!sqlAuthActive && onCreateInitialUser && (
+            <div className="mb-5 grid grid-cols-2 gap-1.5 p-1 bg-slate-100 rounded-xl border border-slate-200/80">
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('login');
+                  setError(null);
+                }}
+                className={`py-2 text-xs font-bold rounded-lg transition-all ${
+                  authMode === 'login'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                ورود با حساب قبلی
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthMode('create_user');
+                  setError(null);
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-bold rounded-lg transition-all ${
+                  authMode === 'create_user'
+                    ? 'bg-white text-teal-800 shadow-xs'
+                    : 'text-slate-500 hover:text-slate-800'
+                }`}
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>ایجاد کاربر جدید</span>
+              </button>
+            </div>
+          )}
+
           {/* Live Recognized User Preview */}
-          {matchedUser && (
+          {authMode === 'login' && matchedUser && (
             <div className="mb-5 px-3.5 py-2.5 rounded-xl bg-teal-50/70 border border-teal-200/70 flex items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 <div className="w-8 h-8 rounded-lg bg-teal-800 text-white text-xs font-bold flex items-center justify-center shrink-0">
@@ -286,6 +394,166 @@ export const LoginView: React.FC<LoginViewProps> = ({
             </div>
           )}
 
+          {authMode === 'create_user' && !sqlAuthActive && onCreateInitialUser ? (
+            <form onSubmit={handleCreateInitialUserSubmit} className="space-y-3.5" noValidate>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-800">
+                  نام و نام خانوادگی
+                </label>
+                <input
+                  type="text"
+                  value={newFullName}
+                  onChange={(e) => {
+                    setNewFullName(e.target.value);
+                    setError(null);
+                  }}
+                  placeholder="مثلاً: علی محمدی"
+                  className="w-full px-3.5 py-2.5 text-sm bg-slate-50/80 border border-slate-300/80 rounded-xl focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700"
+                />
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-800">
+                    نام کاربری (انگلیسی)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={newUsername}
+                    onChange={(e) => {
+                      setNewUsername(e.target.value);
+                      setError(null);
+                    }}
+                    placeholder="manager"
+                    className="w-full px-3.5 py-2.5 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-800">
+                    شماره موبایل (اختیاری)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={newPhone}
+                    onChange={(e) => setNewPhone(e.target.value)}
+                    placeholder="0912..."
+                    className="w-full px-3.5 py-2.5 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700"
+                  />
+                </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-800">نمای پیش‌فرض</label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewDeviceMode('desktop')}
+                    className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-xl border ${
+                      newDeviceMode === 'desktop'
+                        ? 'bg-teal-50 border-teal-700 text-teal-900'
+                        : 'bg-white border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    <Monitor className="w-3.5 h-3.5" />
+                    <span>نمای سیستم</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewDeviceMode('mobile')}
+                    className={`flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-xl border ${
+                      newDeviceMode === 'mobile'
+                        ? 'bg-teal-50 border-teal-700 text-teal-900'
+                        : 'bg-white border-slate-200 text-slate-600'
+                    }`}
+                  >
+                    <Smartphone className="w-3.5 h-3.5" />
+                    <span>نمای موبایل</span>
+                  </button>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-800">
+                    رمز عبور (حداقل ۶ کاراکتر)
+                  </label>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    dir="ltr"
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => {
+                      setNewPassword(e.target.value);
+                      setError(null);
+                    }}
+                    placeholder="••••••••"
+                    className="w-full px-3.5 py-2.5 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold text-slate-800">تکرار رمز عبور</label>
+                  <input
+                    type={showPassword ? 'text' : 'password'}
+                    dir="ltr"
+                    autoComplete="new-password"
+                    value={newConfirmPassword}
+                    onChange={(e) => {
+                      setNewConfirmPassword(e.target.value);
+                      setError(null);
+                    }}
+                    placeholder="تکرار رمز"
+                    className="w-full px-3.5 py-2.5 text-sm text-left bg-slate-50/80 border border-slate-300/80 rounded-xl focus:outline-none focus:bg-white focus:ring-4 focus:ring-teal-700/10 focus:border-teal-700"
+                  />
+                </div>
+              </div>
+
+              {newPassword.length > 0 && (
+                <div className="flex items-center gap-3">
+                  <div className="flex-1 grid grid-cols-3 gap-1.5">
+                    {[1, 2, 3].map((step) => (
+                      <div
+                        key={step}
+                        className={`h-1 rounded-full transition-colors ${
+                          newStrength.level >= step ? newStrength.barClass : 'bg-slate-200'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  <span className={`text-[11px] font-medium shrink-0 ${newStrength.textClass}`}>
+                    امنیت رمز: {newStrength.label}
+                  </span>
+                </div>
+              )}
+
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 text-xs text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-3.5 py-2.5 leading-relaxed"
+                >
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3.5 text-sm font-bold text-white bg-gradient-to-l from-teal-800 to-slate-900 hover:from-teal-700 hover:to-teal-900 rounded-xl shadow-sm transition-all disabled:opacity-60"
+              >
+                {busy ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <>
+                    <UserPlus className="w-4 h-4" />
+                    <span>
+                      {!hasAnyLocalPassword
+                        ? 'ایجاد کاربر مدیر و ورود به برنامه'
+                        : 'ثبت کاربر جدید و ورود'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </form>
+          ) : (
           <form onSubmit={handleSubmit} className="space-y-4.5" noValidate>
             {/* Username */}
             <div className="space-y-1.5">
@@ -434,6 +702,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               )}
             </button>
           </form>
+          )}
 
           {/* Pre-login SQL Connection & Setup Action */}
           <div className="mt-6 pt-5 border-t border-slate-100 space-y-3">

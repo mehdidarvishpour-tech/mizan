@@ -1,5 +1,16 @@
 export const DEFAULT_MIZAN_DATA_FOLDER = 'MizanData';
 
+export const SYSTEM_DRIVE_FORBIDDEN_ERROR =
+  'ایجاد یا ذخیره بانک اطلاعاتی و فایل پشتیبان در درایو ویندوز (C:) مجاز نیست. لطفاً روی درایو نصب نرم‌افزار (غیر از C:) یا یک درایو دیگر مانند D:\\MizanData قرار داده شود.';
+
+export type StorageSelectionReason =
+  | 'custom'
+  | 'app_drive'
+  | 'non_system_drive'
+  | 'blocked_system_drive'
+  | 'system_drive_fallback'
+  | 'server_default';
+
 export interface FixedDriveInfo {
   /** Drive root or letter, e.g. 'C:', 'C:\', 'D:' */
   drive: string;
@@ -26,6 +37,18 @@ export function extractWindowsDriveLetter(filePath?: string | null): string | nu
   if (!filePath) return null;
   const match = String(filePath).trim().match(/^([A-Za-z]):[\\/]/);
   return match ? match[1]!.toUpperCase() : null;
+}
+
+/**
+ * Returns the uppercase drive letter where the application itself is running (Windows only),
+ * e.g. 'D' if running from 'D:\MizanApp'. Returns null on Linux/POSIX hosts.
+ */
+export function getAppInstallDriveLetter(): string | null {
+  try {
+    return extractWindowsDriveLetter(process.cwd());
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -56,9 +79,26 @@ export function validateCustomDataDirectory(
 }
 
 /**
- * Selects the safest default storage directory on the SQL Server host:
- * prefers the first non-C: fixed drive with the most free space (e.g. D:\MizanData).
- * Falls back to C:\MizanData (or instanceDefaultPath) ONLY when no non-C: drive exists.
+ * Strictly validates a Windows storage directory and forbids placing databases or backups on drive C:.
+ */
+export function validateNonSystemWindowsDirectory(
+  raw?: string | null
+): { ok: true; path: string; driveLetter: string } | { ok: false; error: string } {
+  const basic = validateCustomDataDirectory(raw);
+  if (!basic.ok) return basic;
+  const letter = extractWindowsDriveLetter(`${basic.path}\\`);
+  if (!letter || letter === 'C') {
+    return { ok: false, error: SYSTEM_DRIVE_FORBIDDEN_ERROR };
+  }
+  return { ok: true, path: basic.path, driveLetter: letter };
+}
+
+/**
+ * Selects the safest storage directory on the SQL Server host:
+ * 1) Explicit custom non-C: directory (C: is strictly forbidden)
+ * 2) Software's own install drive when it is NOT C: (e.g. D:\MizanData)
+ * 3) First other non-C: fixed drive with the most free space
+ * Never falls back to drive C:.
  */
 export function selectPreferredDataDirectory(
   drives: FixedDriveInfo[],
@@ -66,36 +106,47 @@ export function selectPreferredDataDirectory(
     folderName?: string;
     instanceDefaultDataPath?: string | null;
     customDirectory?: string | null;
+    appDriveLetter?: string | null;
   }
 ): {
   directory: string | null;
   driveLetter: string | null;
   isNonSystemDrive: boolean;
-  reason: 'custom' | 'non_system_drive' | 'system_drive_fallback' | 'server_default';
+  reason: StorageSelectionReason;
+  error?: string;
 } {
   const folder = options?.folderName || DEFAULT_MIZAN_DATA_FOLDER;
+  const appDrive = (options?.appDriveLetter ?? getAppInstallDriveLetter())?.toUpperCase() || null;
 
   if (options?.customDirectory && options.customDirectory.trim()) {
-    const validated = validateCustomDataDirectory(options.customDirectory);
-    if (validated.ok) {
-      const letter = extractWindowsDriveLetter(validated.path + '\\');
+    const validated = validateNonSystemWindowsDirectory(options.customDirectory);
+    if (!validated.ok) {
       return {
-        directory: validated.path,
-        driveLetter: letter,
-        isNonSystemDrive: Boolean(letter && letter !== 'C'),
-        reason: 'custom',
+        directory: null,
+        driveLetter: extractWindowsDriveLetter(options.customDirectory),
+        isNonSystemDrive: false,
+        reason: 'blocked_system_drive',
+        error: validated.error,
       };
     }
+    return {
+      directory: validated.path,
+      driveLetter: validated.driveLetter,
+      isNonSystemDrive: true,
+      reason: 'custom',
+    };
   }
 
   const normalizedDrives = drives
     .map((d) => ({
-      letter: extractWindowsDriveLetter(d.drive.endsWith('\\') ? d.drive : `${d.drive.replace(/:?$/, ':')}\\`),
-      freeSpaceMb: typeof d.freeSpaceMb === 'number' && Number.isFinite(d.freeSpaceMb) ? d.freeSpaceMb : 0,
+      letter: extractWindowsDriveLetter(
+        d.drive.endsWith('\\') ? d.drive : `${d.drive.replace(/:?$/, ':')}\\`
+      ),
+      freeSpaceMb:
+        typeof d.freeSpaceMb === 'number' && Number.isFinite(d.freeSpaceMb) ? d.freeSpaceMb : 0,
     }))
     .filter((d): d is { letter: string; freeSpaceMb: number } => Boolean(d.letter));
 
-  // Prefer any non-C: fixed drive, choosing the one with the most free space (tie-broken alphabetically)
   const nonSystemDrives = normalizedDrives
     .filter((d) => d.letter !== 'C')
     .sort((a, b) => {
@@ -103,6 +154,21 @@ export function selectPreferredDataDirectory(
       return a.letter.localeCompare(b.letter);
     });
 
+  // Priority 1: Software's own drive if it is NOT C:
+  if (appDrive && appDrive !== 'C') {
+    const appDrivePresent =
+      nonSystemDrives.length === 0 || nonSystemDrives.some((d) => d.letter === appDrive);
+    if (appDrivePresent) {
+      return {
+        directory: `${appDrive}:\\${folder}`,
+        driveLetter: appDrive,
+        isNonSystemDrive: true,
+        reason: 'app_drive',
+      };
+    }
+  }
+
+  // Priority 2: Any other non-C: fixed drive with the most free space
   if (nonSystemDrives.length > 0) {
     const picked = nonSystemDrives[0]!;
     return {
@@ -113,25 +179,37 @@ export function selectPreferredDataDirectory(
     };
   }
 
-  // Fallback when SQL Server only has drive C:
+  // Priority 3: Instance default path ONLY if it is on a non-C: drive (never allow C:)
   const defaultPath = options?.instanceDefaultDataPath?.trim();
   if (defaultPath) {
     const cleanDefault = defaultPath.replace(/[\\/]+$/, '');
     const letter = extractWindowsDriveLetter(`${cleanDefault}\\`);
-    return {
-      directory: cleanDefault,
-      driveLetter: letter,
-      isNonSystemDrive: Boolean(letter && letter !== 'C'),
-      reason: letter && letter !== 'C' ? 'non_system_drive' : 'system_drive_fallback',
-    };
+    if (letter && letter !== 'C') {
+      return {
+        directory: cleanDefault,
+        driveLetter: letter,
+        isNonSystemDrive: true,
+        reason: 'non_system_drive',
+      };
+    }
+    if (letter === 'C') {
+      return {
+        directory: null,
+        driveLetter: 'C',
+        isNonSystemDrive: false,
+        reason: 'blocked_system_drive',
+        error: SYSTEM_DRIVE_FORBIDDEN_ERROR,
+      };
+    }
   }
 
-  if (normalizedDrives.some((d) => d.letter === 'C')) {
+  if (normalizedDrives.length > 0 && normalizedDrives.every((d) => d.letter === 'C')) {
     return {
-      directory: `C:\\${folder}`,
+      directory: null,
       driveLetter: 'C',
       isNonSystemDrive: false,
-      reason: 'system_drive_fallback',
+      reason: 'blocked_system_drive',
+      error: SYSTEM_DRIVE_FORBIDDEN_ERROR,
     };
   }
 
@@ -148,7 +226,7 @@ function escapeSqlLiteral(val: string): string {
 }
 
 /**
- * Builds a safe SQL Server CREATE DATABASE statement placing .mdf and .ldf in the chosen directory.
+ * Builds a safe SQL Server CREATE DATABASE statement placing .mdf and .ldf in the chosen non-C: directory.
  */
 export function buildCreateDatabaseSql(
   databaseName: string,
@@ -164,7 +242,7 @@ export function buildCreateDatabaseSql(
       logFilePath: null,
     };
   }
-  const validated = validateCustomDataDirectory(dataDirectory);
+  const validated = validateNonSystemWindowsDirectory(dataDirectory);
   if (!validated.ok) {
     throw new Error(validated.error);
   }
@@ -191,7 +269,7 @@ LOG ON (
 export function buildStorageLocationMessage(
   dataFilePath: string | null,
   createdDatabase: boolean,
-  fallbackReason?: 'custom' | 'non_system_drive' | 'system_drive_fallback' | 'server_default'
+  fallbackReason?: StorageSelectionReason
 ): DatabaseStorageInfo {
   const driveLetter = extractWindowsDriveLetter(dataFilePath);
   const isNonSystemDrive = Boolean(driveLetter && driveLetter !== 'C');
@@ -204,27 +282,27 @@ export function buildStorageLocationMessage(
   const verb = createdDatabase ? 'ایجاد و ذخیره شد' : 'ذخیره شده است';
 
   if (dataFilePath && isNonSystemDrive) {
+    const label =
+      fallbackReason === 'app_drive'
+        ? `درایو نرم‌افزار (${driveLetter}: — غیر از C:)`
+        : `درایو غیر از ویندوز (${driveLetter}:)`;
     return {
       storageDirectory,
       dataFilePath,
       logFilePath: null,
       driveLetter,
       isNonSystemDrive: true,
-      message: `دیتابیس با موفقیت در درایو غیر از ویندوز (${driveLetter}:) ${verb}: ${dataFilePath}`,
+      message: `دیتابیس با موفقیت در ${label} ${verb}: ${dataFilePath}`,
     };
   }
   if (dataFilePath && driveLetter === 'C') {
-    const why =
-      fallbackReason === 'system_drive_fallback'
-        ? 'چون درایو دیگری غیر از C: روی سرور SQL پیدا نشد، '
-        : '';
     return {
       storageDirectory,
       dataFilePath,
       logFilePath: null,
       driveLetter: 'C',
       isNonSystemDrive: false,
-      message: `توجه: ${why}دیتابیس روی درایو ویندوز (C:) ${verb}: ${dataFilePath}. برای امنیت بیشتر، پشتیبان‌گیری منظم یا انتقال به درایو دیگر توصیه می‌شود.`,
+      message: `هشدار مهم: این دیتابیس از قبل روی درایو ویندوز (C:) ${verb}: ${dataFilePath}. توصیه می‌شود هرچه سریع‌تر فایل‌های دیتابیس را به درایو نرم‌افزار (غیر از C:) یا درایو دیگر منتقل کنید.`,
     };
   }
   if (dataFilePath) {
