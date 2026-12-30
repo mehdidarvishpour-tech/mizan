@@ -25,6 +25,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   CheckRecord,
   Invoice,
@@ -460,6 +461,58 @@ export const JournalVouchersView: React.FC<{
     setEditorOpen(true);
   };
 
+  const isVoucherDraftDirty =
+    editorOpen &&
+    (editorDesc.trim().length > 0 ||
+      Boolean(editorContactId) ||
+      editorLines.some(
+        (l) =>
+          Boolean(l.accountCode.trim()) ||
+          Boolean(l.description.trim()) ||
+          Boolean(l.debit.trim()) ||
+          Boolean(l.credit.trim())
+      ));
+
+  const voucherDraftPayload = useMemo(
+    () => ({
+      editingVoucherId: editingVoucher?.id ?? null,
+      editorDate,
+      editorContactId,
+      editorDesc,
+      editorLines,
+    }),
+    [editingVoucher, editorDate, editorContactId, editorDesc, editorLines]
+  );
+
+  const { clearSavedDraft: clearVoucherSavedDraft } = useFormCrashDraft<typeof voucherDraftPayload>({
+    formId: 'journal_voucher_editor',
+    view: 'journal_vouchers',
+    label: 'فرم ثبت سند حسابداری',
+    summary: `${toPersianDigits(editorLines.length)} سطر سند${editorDesc.trim() ? ` — ${editorDesc.trim().slice(0, 32)}` : ''}`,
+    isDirty: isVoucherDraftDirty,
+    data: voucherDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      const existing = d.editingVoucherId
+        ? state.journalVouchers.find((v) => v.id === d.editingVoucherId) ?? null
+        : null;
+      setEditingVoucher(existing);
+      setEditorDate(d.editorDate || todayISODate());
+      setEditorContactId(d.editorContactId || '');
+      setEditorDesc(d.editorDesc || '');
+      setEditorLines(
+        Array.isArray(d.editorLines) && d.editorLines.length > 0
+          ? d.editorLines
+          : [
+              { uid: 'ml-r1', accountCode: '', accountName: '', description: '', debit: '', credit: '' },
+              { uid: 'ml-r2', accountCode: '', accountName: '', description: '', debit: '', credit: '' },
+            ]
+      );
+      setEditorError('');
+      setEditorOpen(true);
+    },
+  });
+
   const handleSelectAccountForLine = (uid: string, code: string) => {
     const matched = state.accounts.find((a) => a.code === code);
     setEditorLines((prev) =>
@@ -523,6 +576,7 @@ export const JournalVouchersView: React.FC<{
         setEditorError(res.error ?? 'خطا در ثبت تغییرات سند');
         return;
       }
+      clearVoucherSavedDraft();
       setEditorOpen(false);
       setEditingVoucher(null);
       return;
@@ -2080,12 +2134,14 @@ export const JournalVouchersView: React.FC<{
           pendingVoucherRef.current = null;
           if (pv) {
             addManualJournalVoucher(pv);
+            clearVoucherSavedDraft();
             setEditorOpen(false);
             setEditingVoucher(null);
           }
         }}
         onQueuedOffline={() => {
           pendingVoucherRef.current = null;
+          clearVoucherSavedDraft();
           setEditorOpen(false);
           setEditingVoucher(null);
         }}

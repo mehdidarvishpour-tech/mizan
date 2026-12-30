@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Download,
   RotateCcw,
@@ -7,6 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   CloudBackupSettings,
   InventoryValuationMethod,
@@ -228,6 +229,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     ? state.journalVouchers.find((v) => v.linkedInvoiceId === sampleInvoice.id) ?? null
     : null;
 
+  const savedSettingsJson = useMemo(() => JSON.stringify(state.settings), [state.settings]);
+  const draftSettingsJson = useMemo(() => JSON.stringify(draft), [draft]);
+
+  const { clearSavedDraft: clearSettingsDraft } = useFormCrashDraft<StoreSettings>({
+    formId: 'settings_form_draft',
+    view: 'settings',
+    label: 'تنظیمات نرم‌افزار',
+    summary: `تغییرات ذخیره‌نشده (${draft.storeName || 'فروشگاه'})`,
+    isDirty: draftSettingsJson !== savedSettingsJson,
+    data: draft,
+    onRestore: (d) => {
+      if (d && typeof d === 'object' && typeof d.storeName === 'string') {
+        setDraft(d);
+      }
+    },
+  });
+
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
     if (!draft.storeName.trim()) return;
@@ -246,6 +264,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         dropboxAccountHint: (rawBackup.dropboxAccountHint ?? '').trim(),
       },
     });
+    clearSettingsDraft();
   };
 
   const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {

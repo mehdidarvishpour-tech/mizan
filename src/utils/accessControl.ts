@@ -20,7 +20,8 @@ export function canAccessTab(tab: ViewTab, perms: PermissionMap): boolean {
   switch (tab) {
     case 'dashboard':
     case 'reminders':
-      // Every signed-in user sees a tailored dashboard/home view and their reminders/notes
+    case 'user_guide':
+      // Every signed-in user sees a tailored dashboard/home view, reminders/notes, and the visual app guide
       return true;
     case 'sales':
     case 'offline_pos':

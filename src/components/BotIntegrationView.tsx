@@ -23,6 +23,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { PaymentMethod } from '../types/store';
 import {
   BOT_DRAFT_STATUS_LABELS,
@@ -129,6 +130,33 @@ export const BotIntegrationView: React.FC<BotIntegrationViewProps> = ({ isAdmin 
   const [rejectReason, setRejectReason] = useState('');
   const [previewDraft, setPreviewDraft] = useState<BotDraftRecord | null>(null);
   const [processingDraftId, setProcessingDraftId] = useState<string | null>(null);
+
+  const botDraftEditPayload = useMemo(
+    () => ({
+      editingDraftId: editingDraft?.id ?? null,
+      editSummary,
+      editNotes,
+      editContactName,
+      editAmount,
+    }),
+    [editingDraft, editSummary, editNotes, editContactName, editAmount]
+  );
+
+  useFormCrashDraft<typeof botDraftEditPayload>({
+    formId: 'bot_draft_edit_form',
+    view: 'bot_integration',
+    label: 'فرم ویرایش پیش‌نویس ربات',
+    summary: editSummary.trim().slice(0, 32) || editContactName.trim() || undefined,
+    isDirty: Boolean(editingDraft) && (editSummary.trim().length > 0 || editNotes.trim().length > 0 || editAmount.trim().length > 0),
+    data: botDraftEditPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setEditSummary(d.editSummary || '');
+      setEditNotes(d.editNotes || '');
+      setEditContactName(d.editContactName || '');
+      setEditAmount(d.editAmount || '');
+    },
+  });
 
   const loadSummaryAndDrafts = useCallback(async () => {
     setLoading(true);

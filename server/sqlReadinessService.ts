@@ -31,13 +31,15 @@ export interface SqlReadinessReport {
 }
 
 export const REQUIRED_SECURITY_TRIGGERS = [
+  'TR_audit_logs_immutable',
+  'TR_stock_movements_immutable',
   'TR_invoices_no_delete',
   'TR_invoices_immutable',
   'TR_journal_vouchers_no_delete',
   'TR_journal_vouchers_immutable',
-  'TR_stock_movements_append_only',
-  'TR_audit_logs_immutable',
-  'TR_doc_numbers_no_delete',
+  'TR_inventory_vouchers_no_delete',
+  'TR_journal_vouchers_period_lock',
+  'TR_invoices_period_lock',
 ] as const;
 
 export interface SqlReadinessProbe {

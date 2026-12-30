@@ -38,21 +38,23 @@ test('selectPreferredDataDirectory chooses D: over C: even when C: has more spac
   assert.equal(result.reason, 'non_system_drive');
 });
 
-test('selectPreferredDataDirectory falls back to instanceDefaultDataPath or C: when only C: exists', () => {
+test('selectPreferredDataDirectory blocks C: when only C: exists (never falls back to C:)', () => {
   const withDefault = selectPreferredDataDirectory(
     [{ drive: 'C:', freeSpaceMb: 100_000 }],
     { instanceDefaultDataPath: 'C:\\SQLData\\' }
   );
-  assert.equal(withDefault.directory, 'C:\\SQLData');
+  assert.equal(withDefault.directory, null);
   assert.equal(withDefault.driveLetter, 'C');
   assert.equal(withDefault.isNonSystemDrive, false);
-  assert.equal(withDefault.reason, 'system_drive_fallback');
+  assert.equal(withDefault.reason, 'blocked_system_drive');
+  assert.ok(withDefault.error && withDefault.error.includes('C:'));
 
   const withoutDefault = selectPreferredDataDirectory([{ drive: 'C:', freeSpaceMb: 100_000 }]);
-  assert.equal(withoutDefault.directory, 'C:\\MizanData');
+  assert.equal(withoutDefault.directory, null);
   assert.equal(withoutDefault.driveLetter, 'C');
   assert.equal(withoutDefault.isNonSystemDrive, false);
-  assert.equal(withoutDefault.reason, 'system_drive_fallback');
+  assert.equal(withoutDefault.reason, 'blocked_system_drive');
+  assert.ok(withoutDefault.error && withoutDefault.error.includes('C:'));
 });
 
 test('validateCustomDataDirectory accepts safe Windows paths and rejects unsafe ones', () => {
@@ -108,7 +110,7 @@ test('buildStorageLocationMessage creates clear Persian notices for non-C and C 
   );
   assert.equal(sysC.isNonSystemDrive, false);
   assert.equal(sysC.driveLetter, 'C');
-  assert.match(sysC.message, /توجه:/);
+  assert.match(sysC.message, /هشدار مهم:/);
   assert.match(sysC.message, /درایو ویندوز \(C:\)/);
-  assert.match(sysC.message, /درایو دیگری غیر از C:/);
+  assert.match(sysC.message, /غیر از C:/);
 });

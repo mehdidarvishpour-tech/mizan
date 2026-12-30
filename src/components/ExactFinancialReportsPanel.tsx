@@ -38,6 +38,12 @@ interface VatRateBreakdownRow {
   netVat: string;
 }
 
+interface BalanceSheetRow {
+  accountCode: string;
+  accountName: string;
+  balance: string;
+}
+
 interface ExactFinancialSummary {
   ok: true;
   dateFrom: string | null;
@@ -47,6 +53,7 @@ interface ExactFinancialSummary {
   excludedDraftJournalCount: number;
   postedInvoiceCount: number;
   excludedDraftInvoiceCount: number;
+  classificationSource?: 'chart_of_accounts' | 'prefix_fallback' | 'mixed';
   trialBalance: {
     rows: TrialBalanceRow[];
     grandTotalDebit: string;
@@ -60,6 +67,18 @@ interface ExactFinancialSummary {
     totalRevenue: string;
     totalExpense: string;
     netProfit: string;
+  };
+  balanceSheet?: {
+    assetRows: BalanceSheetRow[];
+    liabilityRows: BalanceSheetRow[];
+    equityRows: BalanceSheetRow[];
+    totalAssets: string;
+    totalLiabilities: string;
+    totalEquity: string;
+    currentPeriodNetProfit: string;
+    totalLiabilitiesAndEquity: string;
+    difference: string;
+    isBalanced: boolean;
   };
   vatReport: {
     taxableSales: string;
@@ -186,6 +205,18 @@ export const ExactFinancialReportsPanel: React.FC<ExactFinancialReportsPanelProp
       'ارزش افزوده قفل‌شده'
     );
 
+    if (report.balanceSheet) {
+      const bsRows = [
+        ...report.balanceSheet.assetRows.map((r) => ({ 'بخش': 'دارایی', 'کد حساب': r.accountCode, 'نام حساب': r.accountName, 'مانده دقیق': r.balance })),
+        ...report.balanceSheet.liabilityRows.map((r) => ({ 'بخش': 'بدهی', 'کد حساب': r.accountCode, 'نام حساب': r.accountName, 'مانده دقیق': r.balance })),
+        ...report.balanceSheet.equityRows.map((r) => ({ 'بخش': 'حقوق صاحبان سهام', 'کد حساب': r.accountCode, 'نام حساب': r.accountName, 'مانده دقیق': r.balance })),
+        { 'بخش': 'جمع', 'کد حساب': 'ASSETS', 'نام حساب': 'جمع دارایی‌ها', 'مانده دقیق': report.balanceSheet.totalAssets },
+        { 'بخش': 'جمع', 'کد حساب': 'NET_PROFIT', 'نام حساب': 'سود (زیان) دوره جاری', 'مانده دقیق': report.balanceSheet.currentPeriodNetProfit },
+        { 'بخش': 'جمع', 'کد حساب': 'L+E', 'نام حساب': 'جمع بدهی و حقوق مالکانه', 'مانده دقیق': report.balanceSheet.totalLiabilitiesAndEquity },
+      ];
+      XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(bsRows), 'ترازنامه');
+    }
+
     const fileSuffix = `${report.dateFrom || 'all'}_${report.dateTo || 'all'}`;
     XLSX.writeFile(wb, `mizan-exact-financial-report-${fileSuffix}.xlsx`);
   };
@@ -248,6 +279,19 @@ export const ExactFinancialReportsPanel: React.FC<ExactFinancialReportsPanelProp
                   <span className="text-slate-300">·</span>
                   <span className="text-amber-800 tabular-nums">
                     پیش‌نویس مستثنی‌شده: {toPersianDigits(report.excludedDraftJournalCount + report.excludedDraftInvoiceCount)}
+                  </span>
+                </>
+              )}
+              {report.classificationSource && (
+                <>
+                  <span className="text-slate-300">·</span>
+                  <span className="text-teal-800">
+                    طبقه‌بندی حساب‌ها:{' '}
+                    {report.classificationSource === 'chart_of_accounts'
+                      ? 'کدینگ حسابداری'
+                      : report.classificationSource === 'mixed'
+                        ? 'کدینگ + پیشوند استاندارد'
+                        : 'پیشوند استاندارد'}
                   </span>
                 </>
               )}
@@ -416,6 +460,69 @@ export const ExactFinancialReportsPanel: React.FC<ExactFinancialReportsPanelProp
               </div>
             )}
           </div>
+
+          {/* Exact Balance Sheet */}
+          {report.balanceSheet && (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-slate-900">ترازنامه دقیق (اسناد قطعی)</h3>
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-bold ${
+                    report.balanceSheet.isBalanced
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-rose-50 text-rose-800 border-rose-200'
+                  }`}
+                >
+                  {report.balanceSheet.isBalanced ? (
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {report.balanceSheet.isBalanced
+                      ? 'معادله ترازنامه برقرار است'
+                      : `اختلاف ترازنامه: ${formatExactDecimalFa(report.balanceSheet.difference)}`}
+                  </span>
+                </span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x md:divide-x-reverse divide-slate-200 text-xs">
+                <div className="p-4 space-y-2">
+                  <div className="flex justify-between font-bold text-slate-900 pb-2 border-b border-slate-100">
+                    <span>دارایی‌ها</span>
+                    <span className="tabular-nums text-teal-800">{formatExactDecimalFa(report.balanceSheet.totalAssets)}</span>
+                  </div>
+                  {report.balanceSheet.assetRows.length === 0 ? (
+                    <p className="text-slate-400 text-[11px] py-2">ردیف دارایی ثبت نشده است.</p>
+                  ) : (
+                    report.balanceSheet.assetRows.map((r) => (
+                      <div key={r.accountCode} className="flex justify-between py-1 text-slate-700">
+                        <span>{r.accountCode} · {r.accountName}</span>
+                        <span className="tabular-nums font-medium">{formatExactDecimalFa(r.balance)}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <div className="p-4 space-y-2">
+                  <div className="flex justify-between font-bold text-slate-900 pb-2 border-b border-slate-100">
+                    <span>بدهی‌ها و حقوق صاحبان سهام</span>
+                    <span className="tabular-nums text-teal-800">{formatExactDecimalFa(report.balanceSheet.totalLiabilitiesAndEquity)}</span>
+                  </div>
+                  <div className="flex justify-between py-1 text-slate-700">
+                    <span>جمع بدهی‌ها</span>
+                    <span className="tabular-nums font-semibold">{formatExactDecimalFa(report.balanceSheet.totalLiabilities)}</span>
+                  </div>
+                  <div className="flex justify-between py-1 text-slate-700">
+                    <span>جمع حقوق صاحبان سهام</span>
+                    <span className="tabular-nums font-semibold">{formatExactDecimalFa(report.balanceSheet.totalEquity)}</span>
+                  </div>
+                  <div className="flex justify-between py-1 text-emerald-800 font-bold border-t border-slate-100 pt-2">
+                    <span>سود (زیان) دوره جاری</span>
+                    <span className="tabular-nums">{formatExactDecimalFa(report.balanceSheet.currentPeriodNetProfit)}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </>
       )}
     </div>

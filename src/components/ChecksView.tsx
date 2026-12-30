@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { CheckRecord, CheckStatus, CheckType, Invoice, JournalVoucher } from '../types/store';
 import {
   formatJalaliDate,
@@ -20,6 +21,12 @@ import {
   toPersianDigits,
 } from '../utils/format';
 import { getPendingDeleteIdSet } from '../utils/pendingDeletions';
+import {
+  CHECK_TYPE_LABELS,
+  CHECK_STATUS_LABELS,
+  getCheckStatusLabel,
+  getCheckStatusTextClass,
+} from '../utils/checkLabels';
 import { Modal } from './Modal';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
@@ -31,43 +38,12 @@ type SortOption = 'due_asc' | 'due_desc' | 'amount_desc' | 'amount_asc' | 'newes
 
 export type CheckTabFilter = 'all' | 'received' | 'paid' | 'in_transit';
 
-export const CHECK_TYPE_LABELS: Record<CheckType, string> = {
-  received: 'چک دریافتی',
-  paid: 'چک پرداختی',
+export {
+  CHECK_TYPE_LABELS,
+  CHECK_STATUS_LABELS,
+  getCheckStatusLabel,
+  getCheckStatusTextClass,
 };
-
-export const CHECK_STATUS_LABELS: Record<CheckStatus, string> = {
-  in_hand: 'نزد صندوق / صادرشده',
-  in_transit: 'بین راهی (در جریان وصول)',
-  cleared: 'وصول‌شده / پاس‌شده',
-  bounced: 'برگشتی',
-  endorsed: 'خرج‌شده به غیر',
-  cancelled: 'باطل‌شده',
-};
-
-export function getCheckStatusLabel(type: CheckType, status: CheckStatus): string {
-  if (status === 'in_hand') return type === 'received' ? 'نزد صندوق' : 'صادرشده (سررسید نشده)';
-  if (status === 'in_transit') return type === 'received' ? 'بین راهی (در جریان وصول)' : 'بین راهی (در راه پاس)';
-  if (status === 'cleared') return type === 'received' ? 'وصول‌شده' : 'پاس‌شده';
-  return CHECK_STATUS_LABELS[status];
-}
-
-export function getCheckStatusTextClass(status: CheckStatus): string {
-  switch (status) {
-    case 'cleared':
-      return 'text-emerald-700';
-    case 'in_transit':
-      return 'text-amber-700';
-    case 'bounced':
-      return 'text-red-700';
-    case 'in_hand':
-      return 'text-teal-700';
-    case 'endorsed':
-      return 'text-slate-700';
-    case 'cancelled':
-      return 'text-slate-400';
-  }
-}
 
 interface ChecksViewProps {
   externalOpenCreate?: boolean;
@@ -404,6 +380,97 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
     if (found) setContactName(found.name);
   };
 
+  const isCheckDraftDirty =
+    modalOpen &&
+    (serialNumber.trim().length > 0 ||
+      sayadId.trim().length > 0 ||
+      Number(amount) > 0 ||
+      bankName.trim().length > 0 ||
+      description.trim().length > 0 ||
+      Boolean(editingCheck));
+
+  const checkDraftPayload = useMemo(
+    () => ({
+      editingCheckId: editingCheck?.id ?? null,
+      type,
+      checkFormat,
+      digitalAuthCode,
+      status,
+      serialNumber,
+      sayadId,
+      bankName,
+      branchName,
+      accountNumber,
+      amount,
+      issueDate,
+      dueDate,
+      contactId,
+      contactName,
+      endorsedTo,
+      isOpening,
+      description,
+    }),
+    [
+      editingCheck,
+      type,
+      checkFormat,
+      digitalAuthCode,
+      status,
+      serialNumber,
+      sayadId,
+      bankName,
+      branchName,
+      accountNumber,
+      amount,
+      issueDate,
+      dueDate,
+      contactId,
+      contactName,
+      endorsedTo,
+      isOpening,
+      description,
+    ]
+  );
+
+  const { clearSavedDraft: clearCheckSavedDraft } = useFormCrashDraft<typeof checkDraftPayload>({
+    formId: 'check_form',
+    view: 'checks',
+    label: 'فرم ثبت چک',
+    summary: serialNumber.trim()
+      ? `سریال ${toPersianDigits(serialNumber.trim())}`
+      : amount
+        ? `${toPersianDigits(amount)} تومان`
+        : undefined,
+    isDirty: isCheckDraftDirty,
+    data: checkDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      const existing = d.editingCheckId
+        ? (state.checks ?? []).find((c) => c.id === d.editingCheckId) ?? null
+        : null;
+      setEditingCheck(existing);
+      setType(d.type ?? 'received');
+      setCheckFormat(d.checkFormat === 'digital' ? 'digital' : 'paper');
+      setDigitalAuthCode(d.digitalAuthCode || '');
+      setStatus(d.status ?? 'in_hand');
+      setSerialNumber(d.serialNumber || '');
+      setSayadId(d.sayadId || '');
+      setBankName(d.bankName || '');
+      setBranchName(d.branchName || '');
+      setAccountNumber(d.accountNumber || '');
+      setAmount(d.amount || '');
+      setIssueDate(d.issueDate || todayISODate());
+      setDueDate(d.dueDate || todayISODate());
+      setContactId(d.contactId || '');
+      setContactName(d.contactName || '');
+      setEndorsedTo(d.endorsedTo || '');
+      setIsOpening(Boolean(d.isOpening));
+      setDescription(d.description || '');
+      setFormError('');
+      setModalOpen(true);
+    },
+  });
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
@@ -436,6 +503,7 @@ export const ChecksView: React.FC<ChecksViewProps> = ({
       setFormError(result.error ?? 'خطا در ثبت اطلاعات چک.');
       return;
     }
+    clearCheckSavedDraft();
     setModalOpen(false);
   };
 

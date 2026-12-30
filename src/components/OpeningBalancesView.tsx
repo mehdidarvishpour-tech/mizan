@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FileSpreadsheet, Save } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import { formatJalaliDate, formatToman, getRoleLabel, toPersianDigits } from '../utils/format';
 import {
   downloadOpeningCashTemplate,
@@ -132,12 +133,65 @@ export const OpeningBalancesView: React.FC = () => {
     } as const;
   };
 
+  const isOpeningDraftDirty =
+    openingCash !== String(state.settings.openingCash) ||
+    openingBank !== String(state.settings.openingBank) ||
+    Object.keys(contactDrafts).length > 0 ||
+    Object.keys(productDrafts).length > 0;
+
+  const openingDraftPayload = useMemo(
+    () => ({
+      tab,
+      openingCash,
+      openingBank,
+      contactDrafts,
+      productDrafts,
+    }),
+    [tab, openingCash, openingBank, contactDrafts, productDrafts]
+  );
+
+  useFormCrashDraft<typeof openingDraftPayload>({
+    formId: 'opening_balances_draft',
+    view: 'opening_balances',
+    label: 'فرم موجودی‌های اول دوره',
+    summary: [
+      openingCash !== String(state.settings.openingCash) ||
+      openingBank !== String(state.settings.openingBank)
+        ? 'نقد و بانک'
+        : '',
+      Object.keys(contactDrafts).length > 0
+        ? `${toPersianDigits(Object.keys(contactDrafts).length)} طرف‌حساب`
+        : '',
+      Object.keys(productDrafts).length > 0
+        ? `${toPersianDigits(Object.keys(productDrafts).length)} کالا`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' • '),
+    isDirty: isOpeningDraftDirty,
+    data: openingDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.tab) setTab(d.tab);
+      if (typeof d.openingCash === 'string') setOpeningCash(d.openingCash);
+      if (typeof d.openingBank === 'string') setOpeningBank(d.openingBank);
+      if (d.contactDrafts && typeof d.contactDrafts === 'object') setContactDrafts(d.contactDrafts);
+      if (d.productDrafts && typeof d.productDrafts === 'object') setProductDrafts(d.productDrafts);
+    },
+  });
+
   const handleSaveContactRow = (contactId: string, current: number) => {
     const draft = getContactDraft(contactId, current);
     const num = Math.max(0, Math.floor(Number(draft.amount) || 0));
     const finalBalance =
       draft.type === 'debtor' ? num : draft.type === 'creditor' ? -num : 0;
     updateOpeningContactBalance(contactId, finalBalance);
+    setContactDrafts((prev) => {
+      if (!(contactId in prev)) return prev;
+      const next = { ...prev };
+      delete next[contactId];
+      return next;
+    });
   };
 
   const getProductDraft = (productId: string, currentQty: number, currentCost: number) => {
@@ -159,6 +213,12 @@ export const OpeningBalancesView: React.FC = () => {
       Math.max(0, Math.floor(Number(draft.qty) || 0)),
       Math.max(0, Math.floor(Number(draft.cost) || 0))
     );
+    setProductDrafts((prev) => {
+      if (!(productId in prev)) return prev;
+      const next = { ...prev };
+      delete next[productId];
+      return next;
+    });
   };
 
   return (

@@ -11,6 +11,7 @@ import {
   ArrowUpRight,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { Contact, ContactRole, Invoice, JournalVoucher, TransactionType } from '../types/store';
 import {
   computeContactBalance,
@@ -168,6 +169,37 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
     setFormModalOpen(true);
   };
 
+  const isContactDraftDirty =
+    formModalOpen &&
+    (form.name.trim().length > 0 ||
+      form.phone.trim().length > 0 ||
+      form.nationalId.trim().length > 0 ||
+      form.address.trim().length > 0 ||
+      form.openingAmount.trim().length > 0 ||
+      form.notes.trim().length > 0 ||
+      Boolean(editingId));
+
+  const contactDraftPayload = useMemo(
+    () => ({ editingId, form }),
+    [editingId, form]
+  );
+
+  const { clearSavedDraft: clearContactSavedDraft } = useFormCrashDraft<typeof contactDraftPayload>({
+    formId: 'contact_form',
+    view: 'contacts',
+    label: 'فرم طرف‌حساب',
+    summary: form.name.trim() || form.phone.trim() || undefined,
+    isDirty: isContactDraftDirty,
+    data: contactDraftPayload,
+    onRestore: (d) => {
+      if (!d || !d.form) return;
+      setEditingId(d.editingId ?? null);
+      setForm(d.form);
+      setFormError('');
+      setFormModalOpen(true);
+    },
+  });
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!form.name.trim()) {
@@ -203,6 +235,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       addContact(payload);
     }
 
+    clearContactSavedDraft();
     setFormModalOpen(false);
   };
 

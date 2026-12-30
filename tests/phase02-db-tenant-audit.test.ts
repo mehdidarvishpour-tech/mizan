@@ -39,10 +39,13 @@ after(() => {
 });
 
 describe('فاز ۲-۱. Migration نسخه ۶: تغییرناپذیری، دوره مالی و تریگرهای SQL Server', () => {
-  it('نسخه ۶ اضافه شده، شماره‌های نسخه یکتا هستند و چک‌سام همه migrationها معتبر است', () => {
-    assert.equal(getLatestSchemaVersion(), 6);
+  it('نسخه ۶ و مهاجرت‌های بعدی (شامل نسخه ۷) اضافه شده‌اند، شماره‌های نسخه یکتا هستند و چک‌سام همه migrationها معتبر است', () => {
+    assert.ok(getLatestSchemaVersion() >= 7);
     const versions = SQL_MIGRATIONS.map((m) => m.version);
-    assert.deepEqual(versions, [1, 2, 3, 4, 5, 6]);
+    assert.equal(new Set(versions).size, versions.length);
+    for (let v = 1; v <= 7; v += 1) {
+      assert.ok(versions.includes(v), `Missing migration v${v}`);
+    }
     for (const mig of SQL_MIGRATIONS) {
       assert.match(computeMigrationChecksum(mig), /^[0-9a-f]{64}$/);
     }

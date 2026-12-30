@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import { formatJalaliDate, formatToman, toPersianDigits } from '../utils/format';
 import { loadSecondaryDbState } from '../utils/secondaryDb';
 import { serializeStoreSqlBackup } from '../utils/backupDestinations';
@@ -35,6 +36,27 @@ export const SecondaryDatabaseView: React.FC = () => {
   const [selectedInvoiceIds, setSelectedInvoiceIds] = useState<string[]>([]);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const secondaryDraftPayload = useMemo(
+    () => ({ newName, newDesc, newPurpose, newMode }),
+    [newName, newDesc, newPurpose, newMode]
+  );
+
+  const { clearSavedDraft: clearSecondaryDraft } = useFormCrashDraft<typeof secondaryDraftPayload>({
+    formId: 'secondary_db_create_form',
+    view: 'secondary_db',
+    label: 'فرم ایجاد بانک اطلاعاتی دوم',
+    summary: newName.trim() || undefined,
+    isDirty: newName.trim().length > 0 || newDesc.trim().length > 0,
+    data: secondaryDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setNewName(d.newName || '');
+      setNewDesc(d.newDesc || '');
+      if (d.newPurpose) setNewPurpose(d.newPurpose);
+      if (d.newMode) setNewMode(d.newMode);
+    },
+  });
+
   const handleCreate = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) {
@@ -47,6 +69,7 @@ export const SecondaryDatabaseView: React.FC = () => {
       purpose: newPurpose,
       mode: newMode,
     });
+    clearSecondaryDraft();
     setNewName('');
     setNewDesc('');
     setTransferTargetId(created.id);

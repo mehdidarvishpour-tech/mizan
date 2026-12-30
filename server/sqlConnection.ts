@@ -469,8 +469,11 @@ async function backfillNormalizedMasterTables(pool: sql.ConnectionPool): Promise
   }
 }
 
-export async function ensureMizanMirrorTables(pool: sql.ConnectionPool): Promise<void> {
-  if (ensuredMirrorPools.has(pool)) return;
+export async function ensureMizanMirrorTables(
+  pool: sql.ConnectionPool,
+  options?: { force?: boolean }
+): Promise<void> {
+  if (!options?.force && ensuredMirrorPools.has(pool)) return;
   await pool.request().query(`
     IF OBJECT_ID(N'dbo.mizan_sync_meta', N'U') IS NULL
     CREATE TABLE [dbo].[mizan_sync_meta] (

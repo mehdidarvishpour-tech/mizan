@@ -12,6 +12,7 @@ import {
   Warehouse,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   DocumentAttachment,
   InventoryValuationMethod,
@@ -161,6 +162,57 @@ export const StocktakingAndVouchersView: React.FC<StocktakingAndVouchersViewProp
       });
   }, [state.products, warehouses, branches, branchFilter, warehouseFilter, valuationReport, activeMethod]);
 
+  const stkDraftPayload = useMemo(
+    () => ({ stkTitle, stkDate, stkWarehouseId, stkCounter, stkSupervisor, stkNotes }),
+    [stkTitle, stkDate, stkWarehouseId, stkCounter, stkSupervisor, stkNotes]
+  );
+
+  const { clearSavedDraft: clearStkDraft } = useFormCrashDraft<typeof stkDraftPayload>({
+    formId: 'stocktaking_session_form',
+    view: 'stocktaking',
+    label: 'فرم شروع انبارگردانی',
+    summary: stkTitle.trim() || undefined,
+    isDirty: newStkOpen && (stkTitle.trim().length > 0 || stkCounter.trim().length > 0 || stkSupervisor.trim().length > 0 || stkNotes.trim().length > 0),
+    data: stkDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setStkTitle(d.stkTitle || '');
+      setStkDate(d.stkDate || todayISODate());
+      setStkWarehouseId(d.stkWarehouseId || '');
+      setStkCounter(d.stkCounter || '');
+      setStkSupervisor(d.stkSupervisor || '');
+      setStkNotes(d.stkNotes || '');
+      setSubTab('stocktaking');
+      setNewStkOpen(true);
+    },
+  });
+
+  const voucherDraftPayload = useMemo(
+    () => ({ vKind, vDate, vWarehouseId, vReference, vNotes, vAttachments, vLines }),
+    [vKind, vDate, vWarehouseId, vReference, vNotes, vAttachments, vLines]
+  );
+
+  const { clearSavedDraft: clearInvVoucherDraft } = useFormCrashDraft<typeof voucherDraftPayload>({
+    formId: 'inventory_voucher_form',
+    view: 'stocktaking',
+    label: 'فرم رسید/حواله انبار',
+    summary: vReference.trim() || (vLines.length > 0 ? `${toPersianDigits(vLines.length)} قلم کالا` : undefined),
+    isDirty: newVoucherOpen && (vReference.trim().length > 0 || vNotes.trim().length > 0 || vLines.some((l) => Number(l.unitCost) > 0 || Number(l.quantity) > 1)),
+    data: voucherDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.vKind) setVKind(d.vKind);
+      setVDate(d.vDate || todayISODate());
+      setVWarehouseId(d.vWarehouseId || '');
+      setVReference(d.vReference || '');
+      setVNotes(d.vNotes || '');
+      setVAttachments(Array.isArray(d.vAttachments) ? d.vAttachments : []);
+      if (Array.isArray(d.vLines) && d.vLines.length > 0) setVLines(d.vLines);
+      setSubTab('vouchers');
+      setNewVoucherOpen(true);
+    },
+  });
+
   const handleCreateSession = () => {
     const res = createStocktakingSession({
       title: stkTitle,
@@ -171,6 +223,7 @@ export const StocktakingAndVouchersView: React.FC<StocktakingAndVouchersViewProp
       notes: stkNotes,
     });
     if (res.ok && res.session) {
+      clearStkDraft();
       setActiveSessionId(res.session.id);
       setNewStkOpen(false);
       setStkTitle('');
@@ -210,6 +263,7 @@ export const StocktakingAndVouchersView: React.FC<StocktakingAndVouchersViewProp
       attachments: vAttachments,
     });
     if (res.ok) {
+      clearInvVoucherDraft();
       setNewVoucherOpen(false);
       setVReference('');
       setVNotes('');

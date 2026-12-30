@@ -1522,7 +1522,8 @@ export type ViewTab =
   | 'user_audit'
   | 'deletion_approvals'
   | 'document_cartable'
-  | 'system_control';
+  | 'system_control'
+  | 'user_guide';
 
 export interface NetworkAuditLogItem {
   id: string;

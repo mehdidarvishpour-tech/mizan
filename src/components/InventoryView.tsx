@@ -465,6 +465,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         editingProduct={editingProduct}
         suggestedSku={`P-${1001 + state.products.length}`}
         onSave={handleSaveFromEditor}
+        onRequestReopen={() => setEditorOpen(true)}
       />
 
       {/* Stock Adjustment Modal */}

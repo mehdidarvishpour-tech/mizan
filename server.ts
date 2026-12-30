@@ -66,6 +66,7 @@ import {
   createNativeSqlBackup,
   deleteSqlVerifyTestRows,
   discoverSqlServerDatabases,
+  ensureMizanMirrorTables,
   getActiveAuthService,
   getActiveClientRegistry,
   getActiveDocumentCommitService,
@@ -1458,6 +1459,15 @@ app.post('/api/governance/companies/:companyId/status', requireMizanAdmin, async
   }
 });
 
+function canAccessExactReports(user: PublicUserDto): boolean {
+  return (
+    user.isAdmin ||
+    hasPermission(user, 'reports_profit') ||
+    hasPermission(user, 'accounting_coding') ||
+    hasPermission(user, 'settings_manage')
+  );
+}
+
 app.get('/api/reports/exact-financial-summary', requireMizanAuth, async (req: AuthedRequest, res) => {
   const svc = getActiveExactReportsService();
   if (!svc || !req.mizanUser) {
@@ -1465,6 +1475,14 @@ app.get('/api/reports/exact-financial-summary', requireMizanAuth, async (req: Au
       ok: false,
       code: 'SQL_UNAVAILABLE',
       error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  if (!canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: 'شما مجوز دسترسی به گزارش‌های دقیق حسابداری و مالی را ندارید.',
     });
     return;
   }
@@ -1478,6 +1496,156 @@ app.get('/api/reports/exact-financial-summary', requireMizanAuth, async (req: Au
     res.status(400).json({
       ok: false,
       error: err instanceof Error ? err.message : 'خطا در محاسبه گزارش‌های دقیق مالی.',
+    });
+  }
+});
+
+// ==================== Shared Report Builder Templates (SQL-backed) ====================
+
+app.get('/api/reports/templates', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده قالب‌های گزارش‌ساز را ندارید.', templates: [] });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.', templates: [] });
+    return;
+  }
+  try {
+    const check = await pool.request().query(
+      `SELECT CASE WHEN OBJECT_ID(N'dbo.report_templates', N'U') IS NOT NULL THEN 1 ELSE 0 END AS ok;`
+    );
+    if (Number(check.recordset?.[0]?.ok) !== 1) {
+      res.json({ ok: true, templates: [], migrationPending: true });
+      return;
+    }
+    const r = await pool.request().query(`
+      SELECT id, title, description, data_source, config_json, owner_user_id, owner_name, is_shared, created_at, updated_at
+      FROM dbo.report_templates
+      ORDER BY updated_at DESC;
+    `);
+    const templates = (r.recordset as Array<Record<string, unknown>>)
+      .map((row) => {
+        try {
+          const parsed = JSON.parse(String(row.config_json || '{}')) as Record<string, unknown>;
+          return {
+            ...parsed,
+            id: String(row.id),
+            title: String(row.title),
+            description: String(row.description ?? ''),
+            dataSource: String(row.data_source),
+            ownerName: row.owner_name ? String(row.owner_name) : undefined,
+            isShared: Boolean(row.is_shared),
+          };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    res.json({ ok: true, templates });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در خواندن قالب‌های گزارش‌ساز.',
+      templates: [],
+    });
+  }
+});
+
+app.post('/api/reports/templates', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ذخیره قالب گزارش‌ساز را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const id = String(body.id || '').trim();
+  const title = String(body.title || '').trim();
+  const description = String(body.description || '').trim();
+  const dataSource = String(body.dataSource || '').trim();
+  if (!id || !title || !dataSource) {
+    res.status(400).json({ ok: false, error: 'شناسه، عنوان و منبع داده قالب گزارش الزامی است.' });
+    return;
+  }
+  try {
+    const configJson = JSON.stringify(body);
+    const q = pool.request();
+    q.input('id', sql.NVarChar(64), id.slice(0, 64));
+    q.input('title', sql.NVarChar(200), title.slice(0, 200));
+    q.input('description', sql.NVarChar(500), description.slice(0, 500));
+    q.input('dataSource', sql.NVarChar(64), dataSource.slice(0, 64));
+    q.input('configJson', sql.NVarChar(sql.MAX), configJson);
+    q.input('ownerUserId', sql.NVarChar(64), req.mizanUser.id);
+    q.input('ownerName', sql.NVarChar(160), req.mizanUser.fullName);
+    await q.query(`
+      IF EXISTS (SELECT 1 FROM dbo.report_templates WHERE id = @id)
+        UPDATE dbo.report_templates
+        SET title = @title,
+            description = @description,
+            data_source = @dataSource,
+            config_json = @configJson,
+            updated_at = SYSUTCDATETIME()
+        WHERE id = @id;
+      ELSE
+        INSERT INTO dbo.report_templates (id, title, description, data_source, config_json, owner_user_id, owner_name, is_shared)
+        VALUES (@id, @title, @description, @dataSource, @configJson, @ownerUserId, @ownerName, 1);
+    `);
+    const auditReq = pool.request();
+    auditReq.input('actor', sql.NVarChar(64), req.mizanUser.id);
+    auditReq.input('entityId', sql.NVarChar(128), id.slice(0, 128));
+    auditReq.input('summary', sql.NVarChar(500), `ذخیره قالب گزارش‌ساز: ${title}`.slice(0, 500));
+    await auditReq.query(`
+      IF OBJECT_ID(N'dbo.audit_logs', N'U') IS NOT NULL
+        INSERT INTO dbo.audit_logs (actor_user_id, action, entity_type, entity_id, summary)
+        VALUES (@actor, N'report_template_upsert', N'report_template', @entityId, @summary);
+    `).catch(() => {});
+    res.json({ ok: true, id });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در ذخیره قالب گزارش‌ساز.',
+    });
+  }
+});
+
+app.delete('/api/reports/templates/:id', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز حذف قالب گزارش‌ساز را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  const id = String(req.params.id || '').trim();
+  if (!id) {
+    res.status(400).json({ ok: false, error: 'شناسه قالب نامعتبر است.' });
+    return;
+  }
+  try {
+    const q = pool.request();
+    q.input('id', sql.NVarChar(64), id.slice(0, 64));
+    await q.query(`DELETE FROM dbo.report_templates WHERE id = @id;`);
+    const auditReq = pool.request();
+    auditReq.input('actor', sql.NVarChar(64), req.mizanUser.id);
+    auditReq.input('entityId', sql.NVarChar(128), id.slice(0, 128));
+    auditReq.input('summary', sql.NVarChar(500), `حذف قالب گزارش‌ساز: ${id}`.slice(0, 500));
+    await auditReq.query(`
+      IF OBJECT_ID(N'dbo.audit_logs', N'U') IS NOT NULL
+        INSERT INTO dbo.audit_logs (actor_user_id, action, entity_type, entity_id, summary)
+        VALUES (@actor, N'report_template_delete', N'report_template', @entityId, @summary);
+    `).catch(() => {});
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در حذف قالب گزارش‌ساز.',
     });
   }
 });
@@ -1689,6 +1857,88 @@ app.get('/api/governance/sql-readiness', requireMizanAdmin, async (_req: AuthedR
   const pool = getActiveSqlPool();
   const report = await runSqlReadinessDiagnostics(pool ? new MssqlReadinessProbe(pool) : null);
   res.json(report);
+});
+
+// ==================== In-App Live SQL Diagnostics & Approval-Gated Safe Repair ====================
+
+app.get('/api/db-diagnostics/report', allowIfUnconfiguredOrAdmin, async (_req: AuthedRequest, res) => {
+  try {
+    const { MssqlDbDiagnosticsProbe, runLiveDbDiagnostics } = await import(
+      './server/dbDiagnosticsRepairService.ts'
+    );
+    const pool = getActiveSqlPool();
+    const status = await getSqlServerStatus();
+    const probe = pool
+      ? new MssqlDbDiagnosticsProbe(pool, {
+          databaseName: status.config?.database,
+          serverName: status.config?.server,
+        })
+      : null;
+    const report = await runLiveDbDiagnostics(probe);
+    res.json(report);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      connected: false,
+      error: err instanceof Error ? err.message : 'خطا در اجرای آزمایش سلامت دیتابیس.',
+    });
+  }
+});
+
+app.post('/api/db-diagnostics/repair', allowIfUnconfiguredOrAdmin, async (req: AuthedRequest, res) => {
+  if (!isAllowedSqlOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
+    return;
+  }
+  try {
+    const sqlLib = (await import('mssql')).default;
+    const {
+      MssqlDbDiagnosticsProbe,
+      MssqlDbRepairExecutor,
+      executeApprovedDbRepairs,
+    } = await import('./server/dbDiagnosticsRepairService.ts');
+    const pool = getActiveSqlPool();
+    const status = await getSqlServerStatus();
+    const databaseName = status.config?.database || '';
+    const body = (req.body || {}) as Record<string, unknown>;
+
+    const probe = pool
+      ? new MssqlDbDiagnosticsProbe(pool, {
+          databaseName,
+          serverName: status.config?.server,
+        })
+      : null;
+    const executor = pool
+      ? new MssqlDbRepairExecutor({
+          pool,
+          sqlLib,
+          databaseName,
+          ensureMirrorTablesFn: (p) => ensureMizanMirrorTables(p, { force: true }),
+          verifyWriteFn: () =>
+            verifySqlDatabaseWrite({
+              keepRow: false,
+              note: 'تست زنده از بخش آزمایش و اصلاح دیتابیس',
+              actor: req.mizanUser?.fullName || 'admin',
+            }),
+        })
+      : null;
+
+    const result = await executeApprovedDbRepairs(probe, executor, {
+      confirmed: body.confirmed === true,
+      actionIds: body.actionIds,
+      actorUserId: req.mizanUser?.id ?? null,
+      actorName: req.mizanUser?.fullName || 'مدیر سیستم',
+      clientId: String(req.headers['x-mizan-client-id'] || '').trim() || undefined,
+      ipAddress: extractClientIpFromReq(req),
+    });
+
+    res.status(result.status).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'خطا در اجرای اصلاحات تأییدشده دیتابیس.',
+    });
+  }
 });
 
 // ==================== Unified Error Management & Fallback File Logs ====================

@@ -7,6 +7,7 @@ import {
   todayISODate,
 } from './format';
 import { getEffectiveLocationStocks } from './warehouse';
+import { getReportableStoreState } from './reportDataFilter';
 
 const DAY_MS = 86_400_000;
 
@@ -39,7 +40,8 @@ function uniqueOpts(values: string[]) {
     .map((v) => ({ value: v, label: v }));
 }
 
-export function buildExtendedReports(state: StoreState): BuiltInReportDef[] {
+export function buildExtendedReports(rawState: StoreState): BuiltInReportDef[] {
+  const { state } = getReportableStoreState(rawState);
   const today = todayISODate();
   const salesInvoices = state.invoices.filter((i) => i.type === 'sale');
   const purchaseInvoices = state.invoices.filter((i) => i.type === 'purchase');

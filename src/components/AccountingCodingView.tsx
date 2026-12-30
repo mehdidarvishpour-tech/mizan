@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { AccountCategory, AccountLevel, AccountNode } from '../types/store';
 import { toPersianDigits } from '../utils/format';
 import { Modal } from './Modal';
@@ -219,6 +220,34 @@ export const AccountingCodingView: React.FC<AccountingCodingViewProps> = ({
     });
   }
 
+  const isAccountDraftDirty =
+    modalOpen &&
+    (form.code.trim().length > 0 ||
+      form.name.trim().length > 0 ||
+      form.description.trim().length > 0 ||
+      Boolean(editingId));
+
+  const accountDraftPayload = useMemo(
+    () => ({ editingId, form }),
+    [editingId, form]
+  );
+
+  const { clearSavedDraft: clearAccountSavedDraft } = useFormCrashDraft<typeof accountDraftPayload>({
+    formId: 'accounting_code_form',
+    view: 'accounting_coding',
+    label: 'فرم کدینگ حسابداری',
+    summary: form.name.trim() || form.code.trim() || undefined,
+    isDirty: isAccountDraftDirty,
+    data: accountDraftPayload,
+    onRestore: (d) => {
+      if (!d || !d.form) return;
+      setEditingId(d.editingId ?? null);
+      setForm(d.form);
+      setFormError('');
+      setModalOpen(true);
+    },
+  });
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setFormError('');
@@ -238,6 +267,7 @@ export const AccountingCodingView: React.FC<AccountingCodingViewProps> = ({
       setFormError(res.error ?? 'خطا در ذخیره حساب.');
       return;
     }
+    clearAccountSavedDraft();
     setModalOpen(false);
   }
 

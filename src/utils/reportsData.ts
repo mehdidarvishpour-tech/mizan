@@ -22,9 +22,16 @@ import {
   getRoleLabel,
   todayISODate,
 } from './format';
-import { getCheckStatusLabel } from '../components/ChecksView';
+import { getCheckStatusLabel } from './checkLabels';
 import { buildProductControlReports } from './productControlReports';
 import { buildExtendedReports } from './extendedReports';
+import { getReportableStoreState, subtractExactMoney, sumExactMoney } from './reportDataFilter';
+import {
+  computeProductUnitCostByMethod,
+  resolveWarehouseValuationMethod,
+  VALUATION_METHOD_META,
+} from './inventoryValuation';
+import { resolveProductWarehouse } from './warehouse';
 
 export const REPORT_CATEGORY_META: Record<
   ReportCategory,
@@ -181,7 +188,8 @@ function uniqueOptions(values: (string | undefined | null)[]) {
   return out.sort((a, b) => a.label.localeCompare(b.label, 'fa'));
 }
 
-export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
+export function buildAllBuiltInReports(rawState: StoreState): BuiltInReportDef[] {
+  const { state } = getReportableStoreState(rawState);
   const today = todayISODate();
   const productById = new Map(state.products.map((p) => [p.id, p]));
   const contactById = new Map(state.contacts.map((c) => [c.id, c]));
@@ -888,26 +896,47 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
     };
   });
 
-  // KPI summary rows
-  const totalSales = salesInvoices.reduce((s, i) => s + i.totalAmount, 0);
-  const totalPurchases = purchaseInvoices.reduce((s, i) => s + i.totalAmount, 0);
-  const totalCOGS = salesInvoices.reduce(
-    (s, i) => s + i.items.reduce((a, it) => a + it.unitCost * it.quantity, 0),
-    0
+  // KPI summary rows (exact Decimal summation + per-warehouse inventory valuation)
+  const totalSales = sumExactMoney(salesInvoices.map((i) => i.totalAmount));
+  const totalPurchases = sumExactMoney(purchaseInvoices.map((i) => i.totalAmount));
+  const totalCOGS = sumExactMoney(
+    salesInvoices.map((i) =>
+      sumExactMoney(i.items.map((it) => it.unitCost * it.quantity))
+    )
   );
-  const grossProfitTotal = totalSales - totalCOGS;
+  const grossProfitTotal = subtractExactMoney(totalSales, totalCOGS);
   const treasury = computeTreasurySummary(state);
-  const invValueBuy = state.products.reduce((s, p) => s + Math.max(0, p.stock) * p.purchasePrice, 0);
-  const invValueSell = state.products.reduce((s, p) => s + Math.max(0, p.stock) * p.salePrice, 0);
-  const totalReceivables = debtorsRows.reduce((s, r) => s + Number(r.debtAmount || 0), 0);
-  const totalPayables = creditorsRows.reduce((s, r) => s + Number(r.creditAmount || 0), 0);
-  const activeChecksRec = state.checks
-    .filter((c) => c.type === 'received' && (c.status === 'in_hand' || c.status === 'in_transit'))
-    .reduce((s, c) => s + c.amount, 0);
-  const activeChecksPaid = state.checks
-    .filter((c) => c.type === 'paid' && (c.status === 'in_hand' || c.status === 'in_transit'))
-    .reduce((s, c) => s + c.amount, 0);
+  const invValueBuy = sumExactMoney(
+    state.products.map((p) => {
+      const wh = resolveProductWarehouse(p, state.warehouses);
+      const method = resolveWarehouseValuationMethod(state.settings.inventoryConfig, wh?.id);
+      const unitCost = computeProductUnitCostByMethod(
+        p,
+        method,
+        state.invoices,
+        state.stockMovements
+      );
+      return Math.max(0, p.stock) * unitCost;
+    })
+  );
+  const invValueSell = sumExactMoney(
+    state.products.map((p) => Math.max(0, p.stock) * p.salePrice)
+  );
+  const totalReceivables = sumExactMoney(debtorsRows.map((r) => Number(r.debtAmount || 0)));
+  const totalPayables = sumExactMoney(creditorsRows.map((r) => Number(r.creditAmount || 0)));
+  const activeChecksRec = sumExactMoney(
+    state.checks
+      .filter((c) => c.type === 'received' && (c.status === 'in_hand' || c.status === 'in_transit'))
+      .map((c) => c.amount)
+  );
+  const activeChecksPaid = sumExactMoney(
+    state.checks
+      .filter((c) => c.type === 'paid' && (c.status === 'in_hand' || c.status === 'in_transit'))
+      .map((c) => c.amount)
+  );
   const lowStockCount = state.products.filter((p) => p.stock <= p.minStock).length;
+  const defaultValMethod =
+    VALUATION_METHOD_META[resolveWarehouseValuationMethod(state.settings.inventoryConfig)].shortLabel;
 
   const kpiRows: ReportRow[] = [
     { __id: 'k1', group: 'فروش و سودآوری', metric: 'جمع کل فروش', value: totalSales, note: `${salesInvoices.length} فاکتور فروش` },
@@ -922,8 +951,8 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
     { __id: 'k10', group: 'اشخاص و اعتبارات', metric: 'کل بدهی به بستانکاران', value: totalPayables, note: `${creditorsRows.length} شخص بستانکار` },
     { __id: 'k11', group: 'اسناد و چک‌ها', metric: 'چک‌های دریافتی در جریان', value: activeChecksRec, note: 'نزد صندوق و بین راهی' },
     { __id: 'k12', group: 'اسناد و چک‌ها', metric: 'چک‌های پرداختی در جریان', value: activeChecksPaid, note: 'صادرشده و در راه پاس' },
-    { __id: 'k13', group: 'انبار و کالا', metric: 'ارزش موجودی انبار (بهای خرید)', value: invValueBuy, note: `${state.products.length} قلم کالا تعریف‌شده` },
-    { __id: 'k14', group: 'انبار و کالا', metric: 'ارزش موجودی انبار (قیمت فروش)', value: invValueSell, note: `سود بالقوه: ${(invValueSell - invValueBuy).toLocaleString('fa-IR')} تومان` },
+    { __id: 'k13', group: 'انبار و کالا', metric: 'ارزش موجودی انبار (بر اساس روش انبار)', value: invValueBuy, note: `${state.products.length} قلم · پیش‌فرض: ${defaultValMethod}` },
+    { __id: 'k14', group: 'انبار و کالا', metric: 'ارزش موجودی انبار (قیمت فروش)', value: invValueSell, note: `سود بالقوه: ${subtractExactMoney(invValueSell, invValueBuy).toLocaleString('fa-IR')} تومان` },
     { __id: 'k15', group: 'انبار و کالا', metric: 'تعداد کالاهای کمبود / بحرانی', value: lowStockCount, note: 'موجودی کمتر یا مساوی حداقل مجاز' },
   ];
 
@@ -994,9 +1023,17 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
 
   // ==================== 6. OTHER REPORTS ====================
   const inventoryRows: ReportRow[] = state.products.map((p) => {
+    const wh = resolveProductWarehouse(p, state.warehouses);
+    const method = resolveWarehouseValuationMethod(state.settings.inventoryConfig, wh?.id);
+    const valuedUnitCost = computeProductUnitCostByMethod(
+      p,
+      method,
+      state.invoices,
+      state.stockMovements
+    );
     const stockStatus =
       p.stock <= 0 ? 'ناموجود' : p.stock <= p.minStock ? 'کمبود موجودی' : 'موجودی کافی';
-    const buyVal = Math.max(0, p.stock) * p.purchasePrice;
+    const buyVal = Math.max(0, p.stock) * valuedUnitCost;
     const sellVal = Math.max(0, p.stock) * p.salePrice;
     return {
       __id: p.id,
@@ -1005,15 +1042,16 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
       barcode: p.barcode || '—',
       name: p.name,
       category: p.category || 'بدون دسته‌بندی',
+      valuationMethod: VALUATION_METHOD_META[method].shortLabel,
       unit: p.unit,
       stock: p.stock,
       minStock: p.minStock,
       status: stockStatus,
-      purchasePrice: p.purchasePrice,
+      purchasePrice: valuedUnitCost,
       salePrice: p.salePrice,
       buyValue: buyVal,
       sellValue: sellVal,
-      potentialProfit: sellVal - buyVal,
+      potentialProfit: subtractExactMoney(sellVal, buyVal),
     };
   });
 
@@ -1815,7 +1853,8 @@ export function buildAllBuiltInReports(state: StoreState): BuiltInReportDef[] {
           type: 'status',
           statusTones: { 'موجودی کافی': 'emerald', 'کمبود موجودی': 'amber', 'ناموجود': 'red' },
         },
-        { key: 'purchasePrice', label: 'فی خرید', type: 'currency' },
+        { key: 'purchasePrice', label: 'فی تمام‌شده (روش انبار)', type: 'currency' },
+        { key: 'valuationMethod', label: 'روش قیمت‌گذاری', type: 'text' },
         { key: 'salePrice', label: 'فی فروش', type: 'currency' },
         { key: 'buyValue', label: 'ارزش خرید موجودی', type: 'currency', summable: true },
         { key: 'sellValue', label: 'ارزش فروش موجودی', type: 'currency', summable: true },
@@ -2022,8 +2061,9 @@ export interface BuilderDataSourceMeta {
   rows: ReportRow[];
 }
 
-export function getBuilderDataSources(state: StoreState): BuilderDataSourceMeta[] {
-  const builtIn = buildAllBuiltInReports(state);
+export function getBuilderDataSources(rawState: StoreState): BuilderDataSourceMeta[] {
+  const { state } = getReportableStoreState(rawState);
+  const builtIn = buildAllBuiltInReports(rawState);
   const byId = new Map(builtIn.map((r) => [r.id, r]));
 
   const allInvoicesRows: ReportRow[] = state.invoices.map((inv) => {

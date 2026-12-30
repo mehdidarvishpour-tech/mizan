@@ -13,6 +13,7 @@ import {
   UtensilsCrossed,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   IndustryModuleId,
   IndustryModulesConfig,
@@ -147,6 +148,93 @@ export const IndustryModulesView: React.FC<IndustryModulesViewProps> = ({ onNavi
   const [poRawWh, setPoRawWh] = useState(state.warehouses[0]?.id ?? '');
   const [poFinWh, setPoFinWh] = useState(state.warehouses[0]?.id ?? '');
   const [poBatch, setPoBatch] = useState('');
+
+  const industryDraftPayload = useMemo(
+    () => ({
+      activeModule,
+      promoName,
+      promoPercent,
+      promoMinCart,
+      expProductId,
+      expBatchNo,
+      expDate,
+      expQty,
+      expShelf,
+      newTableNo,
+      newTableZone,
+      bomModalOpen,
+      bomName,
+      bomOutputId,
+      bomOutputQty,
+      bomLabor,
+      bomOverhead,
+      bomMaterials,
+      poBomId,
+      poQty,
+      poBatch,
+    }),
+    [
+      activeModule,
+      promoName,
+      promoPercent,
+      promoMinCart,
+      expProductId,
+      expBatchNo,
+      expDate,
+      expQty,
+      expShelf,
+      newTableNo,
+      newTableZone,
+      bomModalOpen,
+      bomName,
+      bomOutputId,
+      bomOutputQty,
+      bomLabor,
+      bomOverhead,
+      bomMaterials,
+      poBomId,
+      poQty,
+      poBatch,
+    ]
+  );
+
+  useFormCrashDraft<typeof industryDraftPayload>({
+    formId: 'industry_modules_forms',
+    view: 'industry_modules',
+    label: 'فرم‌های ماژول صنفی',
+    summary: promoName.trim() || expBatchNo.trim() || bomName.trim() || poBatch.trim() || undefined,
+    isDirty:
+      promoName.trim().length > 0 ||
+      expBatchNo.trim().length > 0 ||
+      newTableNo.trim().length > 0 ||
+      (bomModalOpen && bomName.trim().length > 0) ||
+      poBatch.trim().length > 0,
+    data: industryDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.activeModule) setActiveModule(d.activeModule);
+      setPromoName(d.promoName || '');
+      setPromoPercent(d.promoPercent || '10');
+      setPromoMinCart(d.promoMinCart || '500000');
+      if (d.expProductId) setExpProductId(d.expProductId);
+      setExpBatchNo(d.expBatchNo || '');
+      setExpDate(d.expDate || todayISODate());
+      setExpQty(d.expQty || '10');
+      setExpShelf(d.expShelf || '');
+      setNewTableNo(d.newTableNo || '');
+      if (d.newTableZone) setNewTableZone(d.newTableZone);
+      setBomName(d.bomName || '');
+      if (d.bomOutputId) setBomOutputId(d.bomOutputId);
+      setBomOutputQty(d.bomOutputQty || '1');
+      setBomLabor(d.bomLabor || '50000');
+      setBomOverhead(d.bomOverhead || '30000');
+      if (Array.isArray(d.bomMaterials) && d.bomMaterials.length > 0) setBomMaterials(d.bomMaterials);
+      if (d.bomModalOpen) setBomModalOpen(true);
+      if (d.poBomId) setPoBomId(d.poBomId);
+      setPoQty(d.poQty || '10');
+      setPoBatch(d.poBatch || '');
+    },
+  });
 
   const saveCfg = (patch: Partial<IndustryModulesConfig>) => {
     updateSettings({ industryConfig: { ...cfg, ...patch } });

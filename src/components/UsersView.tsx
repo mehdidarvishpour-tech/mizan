@@ -17,6 +17,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   AppUser,
   FinancialAccount,
@@ -265,6 +266,182 @@ export const UsersView: React.FC<UsersViewProps> = ({
     }
   };
 
+  // NOTE: Intentionally excludes uPasswordInput so passwords are NEVER persisted to localStorage.
+  const userDraftPayload = useMemo(
+    () => ({
+      editingUserId: editingUser?.id ?? null,
+      userModalTab,
+      uFullName,
+      uUsername,
+      uPhone,
+      uEmail,
+      uGroupId,
+      uDeviceMode,
+      uIsActive,
+      uNotes,
+      uCashIds,
+      uPosIds,
+      uC2cIds,
+      uDefaultCash,
+      uDefaultPos,
+      uDefaultC2c,
+      uPermMode,
+      uCustomPerms,
+    }),
+    [
+      editingUser,
+      userModalTab,
+      uFullName,
+      uUsername,
+      uPhone,
+      uEmail,
+      uGroupId,
+      uDeviceMode,
+      uIsActive,
+      uNotes,
+      uCashIds,
+      uPosIds,
+      uC2cIds,
+      uDefaultCash,
+      uDefaultPos,
+      uDefaultC2c,
+      uPermMode,
+      uCustomPerms,
+    ]
+  );
+
+  const { clearSavedDraft: clearUserSavedDraft } = useFormCrashDraft<typeof userDraftPayload>({
+    formId: 'user_form',
+    view: 'users',
+    label: 'فرم تعریف/ویرایش کاربر',
+    summary: uFullName.trim() || uUsername.trim() || undefined,
+    isDirty:
+      userModalOpen &&
+      (uFullName.trim().length > 0 ||
+        uUsername.trim().length > 0 ||
+        uPhone.trim().length > 0 ||
+        uEmail.trim().length > 0 ||
+        uNotes.trim().length > 0 ||
+        Boolean(editingUser)),
+    data: userDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      const existing = d.editingUserId
+        ? state.users.find((u) => u.id === d.editingUserId) ?? null
+        : null;
+      setEditingUser(existing);
+      setUserModalTab(d.userModalTab ?? 'info');
+      setUFullName(d.uFullName || '');
+      setUUsername(d.uUsername || '');
+      setUPhone(d.uPhone || '');
+      setUEmail(d.uEmail || '');
+      setUGroupId(d.uGroupId || '');
+      setUDeviceMode(d.uDeviceMode ?? 'desktop');
+      setUIsActive(d.uIsActive ?? true);
+      setUNotes(d.uNotes || '');
+      setUCashIds(Array.isArray(d.uCashIds) ? d.uCashIds : []);
+      setUPosIds(Array.isArray(d.uPosIds) ? d.uPosIds : []);
+      setUC2cIds(Array.isArray(d.uC2cIds) ? d.uC2cIds : []);
+      setUDefaultCash(d.uDefaultCash || '');
+      setUDefaultPos(d.uDefaultPos || '');
+      setUDefaultC2c(d.uDefaultC2c || '');
+      setUPermMode(d.uPermMode ?? 'group');
+      if (d.uCustomPerms) setUCustomPerms(d.uCustomPerms);
+      setUPasswordInput('');
+      setUHasExistingPassword(existing ? hasUserPassword(existing.id) : false);
+      setUserError('');
+      setSubTab('users');
+      setUserModalOpen(true);
+    },
+  });
+
+  const newGroupDraftPayload = useMemo(
+    () => ({ newGroupName, newGroupDesc }),
+    [newGroupName, newGroupDesc]
+  );
+
+  const { clearSavedDraft: clearNewGroupSavedDraft } = useFormCrashDraft<typeof newGroupDraftPayload>({
+    formId: 'user_group_create_form',
+    view: 'users',
+    label: 'فرم ایجاد گروه کاربری',
+    summary: newGroupName.trim() || undefined,
+    isDirty: newGroupModalOpen && (newGroupName.trim().length > 0 || newGroupDesc.trim().length > 0),
+    data: newGroupDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setNewGroupName(d.newGroupName || '');
+      setNewGroupDesc(d.newGroupDesc || '');
+      setNewGroupError('');
+      setSubTab('groups');
+      setNewGroupModalOpen(true);
+    },
+  });
+
+  const faDraftPayload = useMemo(
+    () => ({
+      editingAccountId: editingAccount?.id ?? null,
+      faCode,
+      faName,
+      faType,
+      faBankName,
+      faAccountNumber,
+      faCardNumber,
+      faTerminalId,
+      faIsActive,
+      faIsDefault,
+      faNotes,
+    }),
+    [
+      editingAccount,
+      faCode,
+      faName,
+      faType,
+      faBankName,
+      faAccountNumber,
+      faCardNumber,
+      faTerminalId,
+      faIsActive,
+      faIsDefault,
+      faNotes,
+    ]
+  );
+
+  const { clearSavedDraft: clearFaSavedDraft } = useFormCrashDraft<typeof faDraftPayload>({
+    formId: 'financial_account_form',
+    view: 'users',
+    label: 'فرم حساب بانکی/صندوق',
+    summary: faName.trim() || faCode.trim() || undefined,
+    isDirty:
+      accountModalOpen &&
+      (faName.trim().length > 0 ||
+        faBankName.trim().length > 0 ||
+        faAccountNumber.trim().length > 0 ||
+        faCardNumber.trim().length > 0 ||
+        faNotes.trim().length > 0 ||
+        Boolean(editingAccount)),
+    data: faDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      const existing = d.editingAccountId
+        ? state.financialAccounts.find((a) => a.id === d.editingAccountId) ?? null
+        : null;
+      setEditingAccount(existing);
+      setFaCode(d.faCode || '');
+      setFaName(d.faName || '');
+      setFaType(d.faType ?? 'cash');
+      setFaBankName(d.faBankName || '');
+      setFaAccountNumber(d.faAccountNumber || '');
+      setFaCardNumber(d.faCardNumber || '');
+      setFaTerminalId(d.faTerminalId || '');
+      setFaIsActive(d.faIsActive ?? true);
+      setFaIsDefault(Boolean(d.faIsDefault));
+      setFaNotes(d.faNotes || '');
+      setFaError('');
+      setSubTab('accounts');
+      setAccountModalOpen(true);
+    },
+  });
+
   const handleUserSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setUserError('');
@@ -318,6 +495,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
       await setUserPassword(targetId, cleanPassword);
     }
 
+    clearUserSavedDraft();
     setUPasswordInput('');
     setUserModalOpen(false);
   };
@@ -358,6 +536,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
     if (res.group) {
       setSelectedGroupId(res.group.id);
     }
+    clearNewGroupSavedDraft();
     setNewGroupName('');
     setNewGroupDesc('');
     setNewGroupModalOpen(false);
@@ -423,6 +602,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
       setFaError(res.error ?? 'خطا در ثبت حساب.');
       return;
     }
+    clearFaSavedDraft();
     setAccountModalOpen(false);
   };
 

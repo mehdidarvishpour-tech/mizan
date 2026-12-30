@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   DocumentAttachment,
   Invoice,
@@ -401,6 +402,74 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
     setScanFeedback(null);
     setBuilderOpen(true);
   };
+
+  const isInvoiceDraftDirty =
+    builderOpen &&
+    (lines.length > 0 ||
+      notes.trim().length > 0 ||
+      Number(discount) > 0 ||
+      draftAttachments.length > 0 ||
+      Boolean(editingInvoiceId));
+
+  const invoiceDraftPayload = useMemo(
+    () => ({
+      editingInvoiceId,
+      activeMode,
+      date,
+      contactId,
+      lines,
+      discount,
+      taxPercent,
+      settlementMode,
+      partialPaid,
+      paymentMethod,
+      notes,
+      customerSearch,
+      draftAttachments,
+    }),
+    [
+      editingInvoiceId,
+      activeMode,
+      date,
+      contactId,
+      lines,
+      discount,
+      taxPercent,
+      settlementMode,
+      partialPaid,
+      paymentMethod,
+      notes,
+      customerSearch,
+      draftAttachments,
+    ]
+  );
+
+  const { clearSavedDraft: clearInvoiceSavedDraft } = useFormCrashDraft<typeof invoiceDraftPayload>({
+    formId: 'invoice_builder',
+    view: isSale ? 'sales' : 'purchases',
+    label: isSale ? 'فرم فاکتور فروش' : 'فرم فاکتور خرید',
+    summary: `${toPersianDigits(lines.length)} ردیف کالا${notes.trim() ? ' • یادداشت ثبت شده' : ''}`,
+    isDirty: isInvoiceDraftDirty,
+    data: invoiceDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setEditingInvoiceId(d.editingInvoiceId ?? null);
+      setActiveMode(d.activeMode ?? 'simple');
+      setDate(d.date || todayISODate());
+      setContactId(d.contactId || '');
+      setLines(Array.isArray(d.lines) ? d.lines : []);
+      setDiscount(typeof d.discount === 'string' ? d.discount : '0');
+      setTaxPercent(typeof d.taxPercent === 'number' ? d.taxPercent : 0);
+      setSettlementMode(d.settlementMode ?? 'full');
+      setPartialPaid(typeof d.partialPaid === 'string' ? d.partialPaid : '');
+      setPaymentMethod(d.paymentMethod ?? (isSale ? 'pos' : 'bank_transfer'));
+      setNotes(typeof d.notes === 'string' ? d.notes : '');
+      setCustomerSearch(typeof d.customerSearch === 'string' ? d.customerSearch : '');
+      setDraftAttachments(Array.isArray(d.draftAttachments) ? d.draftAttachments : []);
+      setBuilderError('');
+      setBuilderOpen(true);
+    },
+  });
 
   useEffect(() => {
     if (externalOpenCreate) {
@@ -828,6 +897,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         setBuilderError(res.error ?? 'خطا در ثبت تغییرات فاکتور.');
         return;
       }
+      clearInvoiceSavedDraft();
       setEditingInvoiceId(null);
       setBuilderOpen(false);
       if (res.invoice) {
@@ -913,6 +983,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       attachments: draftAttachments,
     });
     if (result.ok && result.invoice) {
+      clearInvoiceSavedDraft();
       setPendingDraft(null);
       setBuilderOpen(false);
       setPreviewInvoice(result.invoice);
@@ -2458,6 +2529,7 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           handleCommitSucceeded();
         }}
         onQueuedOffline={() => {
+          clearInvoiceSavedDraft();
           setPendingDraft(null);
           setBuilderOpen(false);
         }}

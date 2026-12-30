@@ -17,6 +17,7 @@ import {
   UserPlus,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   Invoice,
   JournalVoucher,
@@ -398,6 +399,86 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
     }
   };
 
+  const isTreasuryDraftDirty =
+    modalOpen &&
+    (Number(amount) > 0 ||
+      description.trim().length > 0 ||
+      referenceNumber.trim().length > 0 ||
+      sayadId.trim().length > 0 ||
+      (entryMode === 'split' &&
+        splitLines.some((l) => Number(l.amount) > 0 || l.referenceNumber.trim().length > 0)));
+
+  const treasuryDraftPayload = useMemo(
+    () => ({
+      entryMode,
+      txType,
+      date,
+      contactId,
+      linkedInvoiceId,
+      description,
+      amount,
+      method,
+      financialAccountId,
+      referenceNumber,
+      dueDate,
+      bankName,
+      branchName,
+      sayadId,
+      splitLines,
+    }),
+    [
+      entryMode,
+      txType,
+      date,
+      contactId,
+      linkedInvoiceId,
+      description,
+      amount,
+      method,
+      financialAccountId,
+      referenceNumber,
+      dueDate,
+      bankName,
+      branchName,
+      sayadId,
+      splitLines,
+    ]
+  );
+
+  const { clearSavedDraft: clearTreasurySavedDraft } = useFormCrashDraft<typeof treasuryDraftPayload>({
+    formId: 'treasury_tx_form',
+    view: 'treasury',
+    label: txType === 'receipt' ? 'فرم دریافت وجه' : 'فرم پرداخت وجه',
+    summary:
+      entryMode === 'split'
+        ? 'ثبت ترکیبی چندردیفه'
+        : amount
+          ? `${toPersianDigits(amount)} تومان`
+          : description.trim().slice(0, 30) || undefined,
+    isDirty: isTreasuryDraftDirty,
+    data: treasuryDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setEntryMode(d.entryMode ?? 'single');
+      setTxType(d.txType ?? 'receipt');
+      setDate(d.date || todayISODate());
+      setContactId(d.contactId || '');
+      setLinkedInvoiceId(d.linkedInvoiceId || '');
+      setDescription(d.description || '');
+      setAmount(d.amount || '');
+      setMethod(d.method ?? 'pos');
+      setFinancialAccountId(d.financialAccountId || '');
+      setReferenceNumber(d.referenceNumber || '');
+      setDueDate(d.dueDate || todayISODate());
+      setBankName(d.bankName || '');
+      setBranchName(d.branchName || '');
+      setSayadId(d.sayadId || '');
+      if (Array.isArray(d.splitLines) && d.splitLines.length > 0) setSplitLines(d.splitLines);
+      setFormError('');
+      setModalOpen(true);
+    },
+  });
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setFormError('');
@@ -436,6 +517,7 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
         description,
         autoRegisterCheck: method === 'check',
       });
+      clearTreasurySavedDraft();
       setModalOpen(false);
       return;
     }
@@ -466,6 +548,7 @@ export const TreasuryView: React.FC<TreasuryViewProps> = ({
       setFormError(res.error ?? 'خطا در ثبت سند ترکیبی');
       return;
     }
+    clearTreasurySavedDraft();
     setModalOpen(false);
   };
 

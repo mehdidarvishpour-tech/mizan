@@ -383,3 +383,96 @@ export function createNativeSqlBackupApi(customDirectory?: string): Promise<{
   });
 }
 
+export type DbCheckStatusDto = 'pass' | 'warn' | 'fail' | 'skipped_offline';
+
+export type DbCheckCategoryDto =
+  | 'connection'
+  | 'schema'
+  | 'security'
+  | 'tables'
+  | 'data_integrity'
+  | 'storage'
+  | 'read_write';
+
+export type DbRepairActionIdDto =
+  | 'run_pending_migrations'
+  | 'reapply_security_triggers'
+  | 'ensure_mirror_tables'
+  | 'ensure_master_registry'
+  | 'seed_core_defaults'
+  | 'ensure_db_metadata'
+  | 'backfill_accounts_and_categories'
+  | 'test_write_read_cleanup';
+
+export interface DbDiagnosticCheckItemDto {
+  id: string;
+  title: string;
+  category: DbCheckCategoryDto;
+  status: DbCheckStatusDto;
+  detail: string;
+  impact?: string;
+  canAutoRepair: boolean;
+  repairActionId?: DbRepairActionIdDto;
+  repairLabel?: string;
+  repairPreview?: string;
+  isDestructive: false;
+  manualGuidance?: string;
+}
+
+export interface DbDiagnosticsReportDto {
+  ok: boolean;
+  connected: boolean;
+  overallStatus: DbCheckStatusDto;
+  databaseName: string | null;
+  serverName: string | null;
+  schemaVersion: number;
+  latestSchemaVersion: number;
+  storageDataFilePath: string | null;
+  storageDriveLetter: string | null;
+  checkedAt: string;
+  summary: {
+    total: number;
+    passed: number;
+    warnings: number;
+    failed: number;
+    repairableCount: number;
+  };
+  repairableActionIds: DbRepairActionIdDto[];
+  checks: DbDiagnosticCheckItemDto[];
+  error?: string;
+}
+
+export interface DbRepairActionResultDto {
+  actionId: DbRepairActionIdDto;
+  title: string;
+  ok: boolean;
+  message: string;
+  durationMs: number;
+}
+
+export interface DbRepairBatchResponseDto {
+  ok: boolean;
+  status: number;
+  error?: string;
+  code?: string;
+  executedAt: string;
+  results: DbRepairActionResultDto[];
+  auditLogged: boolean;
+  report: DbDiagnosticsReportDto;
+}
+
+export function fetchDbDiagnosticsReportApi(): Promise<DbDiagnosticsReportDto> {
+  return apiJson<DbDiagnosticsReportDto>('/api/db-diagnostics/report', {
+    method: 'GET',
+  });
+}
+
+export function runApprovedDbRepairsApi(payload: {
+  confirmed: boolean;
+  actionIds: DbRepairActionIdDto[];
+}): Promise<DbRepairBatchResponseDto> {
+  return apiJson<DbRepairBatchResponseDto>('/api/db-diagnostics/repair', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}

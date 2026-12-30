@@ -21,7 +21,11 @@ import {
   serializeStoreSqlBackup,
 } from '../utils/backupDestinations';
 import {
+  type DbDiagnosticsReportDto,
+  type DbRepairActionIdDto,
+  fetchDbDiagnosticsReportApi,
   fetchSqlSetupStatus,
+  runApprovedDbRepairsApi,
   verifySqlWriteApi,
 } from '../utils/sqlApiClient';
 import { flushSqlOutbox, pullSqlSnapshot } from '../utils/sqlAutoSync';
@@ -38,7 +42,8 @@ type QaSuiteId =
   | 'treasury_accounting'
   | 'reminders'
   | 'backup_sql'
-  | 'sql_live';
+  | 'sql_live'
+  | 'db_audit_schema';
 
 type StepStatus = 'pending' | 'running' | 'passed' | 'failed' | 'skipped';
 
@@ -114,6 +119,11 @@ const SUITE_META: Array<{ id: QaSuiteId; label: string; desc: string }> = [
     id: 'sql_live',
     label: 'تست زنده SQL Server',
     desc: 'بررسی اتصال، تست نوشتن/حذف ایمن، ارسال تغییرات و خواندن مجدد از دیتابیس',
+  },
+  {
+    id: 'db_audit_schema',
+    label: 'آزمون ساختار و ممیزی دیتابیس (PROMPT 02)',
+    desc: 'بررسی خودکار جداول و ستون‌های نسخه ۸ (کدینگ حساب، گروه کالا، چک دیجیتال/صیاد، خزانه، برگشتی، شیفت، انبارگردانی)، تریگرهای قفل دوره، ارجاعات یتیم و اصلاح فقط با تأیید مدیر',
   },
 ];
 
@@ -221,6 +231,7 @@ export const SystemQaBotPanel: React.FC = () => {
     'reminders',
     'backup_sql',
     'sql_live',
+    'db_audit_schema',
   ]);
   const [includeRealSqlCommit, setIncludeRealSqlCommit] = useState(false);
 
@@ -234,6 +245,11 @@ export const SystemQaBotPanel: React.FC = () => {
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const [copiedReport, setCopiedReport] = useState(false);
   const [runFinished, setRunFinished] = useState(false);
+  const [dbAuditReport, setDbAuditReport] = useState<DbDiagnosticsReportDto | null>(null);
+  const [dbRepairModalOpen, setDbRepairModalOpen] = useState(false);
+  const [dbRepairAck, setDbRepairAck] = useState(false);
+  const [dbRepairBusy, setDbRepairBusy] = useState(false);
+  const [dbRepairSummary, setDbRepairSummary] = useState<string | null>(null);
 
   useEffect(() => {
     const saved = loadSavedArtifacts();
@@ -1129,6 +1145,61 @@ export const SystemQaBotPanel: React.FC = () => {
       }
     }
 
+    // ─── Suite 9: Database Structure Audit & Approved Repairs (PROMPT 02) ───
+    if (selectedSuites.includes('db_audit_schema')) {
+      setDbAuditReport(null);
+      setDbRepairSummary(null);
+      const okFetch = await runStep(
+        'db_audit_schema',
+        'db_audit_fetch',
+        'اجرای ممیزی کامل ساختار و سلامت دیتابیس (SQL Server)',
+        async () => {
+          const report = await fetchDbDiagnosticsReportApi();
+          setDbAuditReport(report);
+          if (!report.connected) {
+            return 'SQL Server متصل نیست؛ پس از اتصال، تمام آزمون‌های ساختار نسخه ۸، کدینگ، گروه کالا، چک دیجیتال/صیاد، خزانه و تریگرها به‌صورت خودکار بررسی می‌شوند.';
+          }
+          for (const chk of report.checks) {
+            const mappedStatus: StepStatus =
+              chk.status === 'pass'
+                ? 'passed'
+                : chk.status === 'skipped_offline'
+                  ? 'skipped'
+                  : 'failed';
+            upsertStep({
+              id: `db_chk_${chk.id}`,
+              suiteId: 'db_audit_schema',
+              title: chk.title,
+              status: mappedStatus,
+              detail: chk.status === 'pass' ? chk.detail : undefined,
+              errorCause:
+                chk.status === 'pass'
+                  ? undefined
+                  : `${chk.status === 'warn' ? '[هشدار] ' : ''}${chk.detail}`,
+              technicalDetail:
+                chk.status === 'pass'
+                  ? undefined
+                  : [
+                      chk.impact ? `تأثیر: ${chk.impact}` : '',
+                      chk.canAutoRepair && chk.repairLabel
+                        ? `قابل اصلاح با تأیید مدیر: ${chk.repairLabel}`
+                        : '',
+                      chk.manualGuidance ? `راهنما: ${chk.manualGuidance}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' | ') || chk.detail,
+            });
+            if (chk.status === 'fail' || chk.status === 'warn') {
+              anyFailed = anyFailed || chk.status === 'fail';
+              setExpandedStepIds((prev) => ({ ...prev, [`db_chk_${chk.id}`]: true }));
+            }
+          }
+          return `ممیزی انجام شد: ${toPersianDigits(report.summary.passed)} سالم، ${toPersianDigits(report.summary.warnings)} هشدار، ${toPersianDigits(report.summary.failed)} نیازمند اصلاح (نسخه اسکیما: v${toPersianDigits(report.schemaVersion)} از v${toPersianDigits(report.latestSchemaVersion)}).`;
+        }
+      );
+      if (!okFetch) anyFailed = true;
+    }
+
     tracked.finishedAt = new Date().toISOString();
     persistTracked();
     setRunning(false);
@@ -1220,6 +1291,61 @@ export const SystemQaBotPanel: React.FC = () => {
       }
     } finally {
       setCleanupBusy(false);
+    }
+  };
+
+  const handleApplyApprovedDbRepairsFromBot = async () => {
+    const actionIds: DbRepairActionIdDto[] = dbAuditReport?.repairableActionIds ?? [];
+    if (!dbRepairAck || actionIds.length === 0 || dbRepairBusy) return;
+    setDbRepairBusy(true);
+    setDbRepairSummary(null);
+    try {
+      const res = await runApprovedDbRepairsApi({
+        confirmed: true,
+        actionIds,
+      });
+      setDbAuditReport(res.report);
+      for (const chk of res.report.checks) {
+        const mappedStatus: StepStatus =
+          chk.status === 'pass'
+            ? 'passed'
+            : chk.status === 'skipped_offline'
+              ? 'skipped'
+              : 'failed';
+        upsertStep({
+          id: `db_chk_${chk.id}`,
+          suiteId: 'db_audit_schema',
+          title: chk.title,
+          status: mappedStatus,
+          detail: chk.status === 'pass' ? chk.detail : undefined,
+          errorCause:
+            chk.status === 'pass'
+              ? undefined
+              : `${chk.status === 'warn' ? '[هشدار] ' : ''}${chk.detail}`,
+          technicalDetail:
+            chk.status === 'pass'
+              ? undefined
+              : [
+                  chk.impact ? `تأثیر: ${chk.impact}` : '',
+                  chk.manualGuidance ? `راهنما: ${chk.manualGuidance}` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' | ') || chk.detail,
+        });
+      }
+      setDbRepairModalOpen(false);
+      setDbRepairAck(false);
+      const msg = res.ok
+        ? `تمامی اصلاحات تأییدشده با موفقیت اعمال و مجدداً آزمون شدند (${toPersianDigits(res.results.length)} اقدام${res.auditLogged ? ' · ثبت در زنجیره ممیزی' : ''}).`
+        : res.error || 'برخی اصلاحات با خطا مواجه شدند؛ جزئیات در فهرست آزمون‌ها قابل مشاهده است.';
+      setDbRepairSummary(msg);
+      storeRef.current.notify(msg, res.ok ? 'success' : 'error');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'اجرای اصلاحات تأییدشده دیتابیس ناموفق بود.';
+      setDbRepairSummary(msg);
+      storeRef.current.notify(msg, 'error');
+    } finally {
+      setDbRepairBusy(false);
     }
   };
 
@@ -1383,6 +1509,42 @@ export const SystemQaBotPanel: React.FC = () => {
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-900 flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-emerald-700 shrink-0" />
           <span>{cleanupMessage}</span>
+        </div>
+      )}
+
+      {/* Database Audit Repair Banner inside Test Robot */}
+      {dbAuditReport?.connected && dbAuditReport.repairableActionIds.length > 0 && (
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 flex flex-col md:flex-row md:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 text-xs text-amber-950">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="space-y-0.5 leading-5">
+              <strong className="block font-bold">
+                {toPersianDigits(dbAuditReport.repairableActionIds.length)} مورد مشکل ساختاری دیتابیس با تأیید مدیر قابل اصلاح است
+              </strong>
+              <span>
+                نسخه اسکیما: v{toPersianDigits(dbAuditReport.schemaVersion)} از v{toPersianDigits(dbAuditReport.latestSchemaVersion)} — تمامی اصلاحات غیرمخرب، افزایشی و بدون حذف داده‌های واقعی هستند.
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={dbRepairBusy}
+            onClick={() => {
+              setDbRepairAck(false);
+              setDbRepairModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>بررسی و اصلاح با تأیید مدیر</span>
+          </button>
+        </div>
+      )}
+
+      {dbRepairSummary && (
+        <div className="p-3.5 rounded-xl bg-teal-50 border border-teal-200 text-xs font-semibold text-teal-950 flex items-center gap-2">
+          <ShieldCheck className="w-4 h-4 text-teal-700 shrink-0" />
+          <span>{dbRepairSummary}</span>
         </div>
       )}
 
@@ -1593,6 +1755,74 @@ export const SystemQaBotPanel: React.FC = () => {
                 <Trash2 className="w-4 h-4" />
               )}
               <span>بله، همه تست‌ها حذف شوند</span>
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Explicit Admin Approval Modal for DB Audit Repairs */}
+      <Modal
+        open={dbRepairModalOpen}
+        onClose={() => !dbRepairBusy && setDbRepairModalOpen(false)}
+        title="تأیید نهایی اصلاح مشکلات ساختار دیتابیس (ربات تست)"
+        subtitle="هیچ داده مالی یا رکورد قبلی حذف یا بازنویسی نمی‌شود؛ تمام تغییرات در زنجیره ممیزی ثبت می‌شوند."
+        size="lg"
+      >
+        <div className="space-y-4 text-xs text-slate-700 leading-6">
+          <div className="space-y-2 max-h-60 overflow-y-auto">
+            {(dbAuditReport?.checks ?? [])
+              .filter((c) => c.canAutoRepair && c.status !== 'pass')
+              .map((chk) => (
+                <div
+                  key={chk.id}
+                  className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1"
+                >
+                  <div className="font-bold text-slate-900">
+                    {chk.title}
+                    {chk.repairLabel ? (
+                      <span className="text-[11px] font-semibold text-teal-800">
+                        {' '}— {chk.repairLabel}
+                      </span>
+                    ) : null}
+                  </div>
+                  <p className="text-[11px] text-slate-600">{chk.repairPreview || chk.detail}</p>
+                </div>
+              ))}
+          </div>
+
+          <label className="flex items-start gap-2 cursor-pointer font-bold text-slate-900">
+            <input
+              type="checkbox"
+              checked={dbRepairAck}
+              onChange={(e) => setDbRepairAck(e.target.checked)}
+              className="mt-1 rounded border-slate-300 text-teal-700"
+            />
+            <span>
+              توصیه گرفتن نسخه پشتیبان پیش از اصلاح را مطالعه کردم و اجرای کنترل‌شده این اصلاحات را روی دیتابیس متصل تأیید می‌کنم.
+            </span>
+          </label>
+
+          <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200">
+            <button
+              type="button"
+              disabled={dbRepairBusy}
+              onClick={() => setDbRepairModalOpen(false)}
+              className="px-4 py-2 font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg"
+            >
+              انصراف
+            </button>
+            <button
+              type="button"
+              disabled={!dbRepairAck || dbRepairBusy}
+              onClick={() => void handleApplyApprovedDbRepairsFromBot()}
+              className="inline-flex items-center gap-1.5 px-4 py-2 font-bold text-white bg-teal-700 hover:bg-teal-800 disabled:opacity-50 rounded-lg"
+            >
+              {dbRepairBusy ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <ShieldCheck className="w-4 h-4" />
+              )}
+              <span>تأیید و اصلاح + آزمون مجدد</span>
             </button>
           </div>
         </div>

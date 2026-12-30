@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   Contact,
   Invoice,
@@ -222,6 +223,40 @@ export const HypermarketSaleBuilder: React.FC<HypermarketSaleBuilderProps> = ({
   const [smartMediaMode, setSmartMediaMode] = useState<SmartMediaMode>('voice');
   const [isExpanded, setIsExpanded] = useState(false);
   const [lastInvoice, setLastInvoice] = useState<Invoice | null>(null);
+
+  const hyperDraftPayload = useMemo(
+    () => ({
+      cart,
+      contactId,
+      customerSearch,
+      discountMode,
+      discountValue,
+      paymentMethod,
+      isCredit,
+      cashTendered,
+    }),
+    [cart, contactId, customerSearch, discountMode, discountValue, paymentMethod, isCredit, cashTendered]
+  );
+
+  useFormCrashDraft<typeof hyperDraftPayload>({
+    formId: 'hypermarket_pos_cart',
+    view: 'sales',
+    label: 'سبد فروش سریع هایپرمارکت',
+    summary: cart.length > 0 ? `${toPersianDigits(cart.length)} قلم کالا` : undefined,
+    isDirty: cart.length > 0 || (Number(discountValue) > 0 && discountValue.trim() !== ''),
+    data: hyperDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (Array.isArray(d.cart)) setCart(d.cart);
+      if (typeof d.contactId === 'string') setContactId(d.contactId);
+      if (typeof d.customerSearch === 'string') setCustomerSearch(d.customerSearch);
+      if (d.discountMode) setDiscountMode(d.discountMode);
+      if (typeof d.discountValue === 'string') setDiscountValue(d.discountValue);
+      if (d.paymentMethod) setPaymentMethod(d.paymentMethod);
+      if (typeof d.isCredit === 'boolean') setIsCredit(d.isCredit);
+      if (typeof d.cashTendered === 'string') setCashTendered(d.cashTendered);
+    },
+  });
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {

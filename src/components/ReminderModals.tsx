@@ -13,6 +13,7 @@ import {
   StickyNote,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   ReminderItem,
   ReminderKind,
@@ -102,6 +103,47 @@ export const ReminderEditorModal: React.FC<ReminderEditorModalProps> = ({
     }
   };
 
+  const reminderDraftPayload = useMemo(
+    () => ({
+      editingId: editing?.id ?? null,
+      kind,
+      title,
+      content,
+      date,
+      time,
+      priority,
+      status,
+      showOnDashboard,
+      contactId,
+      recipientPhone,
+      linkedRef,
+    }),
+    [editing, kind, title, content, date, time, priority, status, showOnDashboard, contactId, recipientPhone, linkedRef]
+  );
+
+  const { clearSavedDraft: clearReminderDraft } = useFormCrashDraft<typeof reminderDraftPayload>({
+    formId: 'reminder_editor_form',
+    view: 'reminders',
+    label: kind === 'note' ? 'فرم یادداشت جدید' : 'فرم یادآوری جدید',
+    summary: title.trim() || content.trim().slice(0, 30) || undefined,
+    isDirty: open && (title.trim().length > 0 || content.trim().length > 0),
+    data: reminderDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.kind) setKind(d.kind);
+      setTitle(d.title || '');
+      setContent(d.content || '');
+      if (d.date) setDate(d.date);
+      if (d.time) setTime(d.time);
+      if (d.priority) setPriority(d.priority);
+      if (d.status) setStatus(d.status);
+      setShowOnDashboard(d.showOnDashboard ?? true);
+      setContactId(d.contactId || '');
+      setRecipientPhone(d.recipientPhone || '');
+      setLinkedRef(d.linkedRef || '');
+    },
+  });
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim()) {
@@ -129,6 +171,7 @@ export const ReminderEditorModal: React.FC<ReminderEditorModalProps> = ({
     } else {
       addReminder(payload);
     }
+    clearReminderDraft();
     onClose();
   };
 
@@ -372,6 +415,25 @@ export const ReminderFollowUpModal: React.FC<ReminderFollowUpModalProps> = ({
     }
   }, [item]);
 
+  const followUpDraftPayload = useMemo(
+    () => ({ itemId: item?.id ?? null, note, statusAfter }),
+    [item?.id, note, statusAfter]
+  );
+
+  const { clearSavedDraft: clearFollowUpDraft } = useFormCrashDraft<typeof followUpDraftPayload>({
+    formId: 'reminder_followup_form',
+    view: 'reminders',
+    label: 'فرم ثبت پیگیری یادآوری',
+    summary: note.trim().slice(0, 32) || undefined,
+    isDirty: Boolean(item) && note.trim().length > 0,
+    data: followUpDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setNote(d.note || '');
+      if (d.statusAfter) setStatusAfter(d.statusAfter);
+    },
+  });
+
   if (!item) return null;
 
   const handleSave = (e: React.FormEvent) => {
@@ -381,6 +443,7 @@ export const ReminderFollowUpModal: React.FC<ReminderFollowUpModalProps> = ({
       return;
     }
     addReminderFollowUp(item.id, note.trim(), statusAfter, operatorName);
+    clearFollowUpDraft();
     setNote('');
     onClose();
   };

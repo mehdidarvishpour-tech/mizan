@@ -43,6 +43,7 @@ import {
   runSystemDiagnostics,
   subscribeDiagnostics,
 } from '../utils/systemDiagnostics';
+import { DatabaseDiagnosticsRepairPanel } from './DatabaseDiagnosticsRepairPanel';
 import { Modal } from './Modal';
 import { NetworkClientsControlTab } from './NetworkClientsControlTab';
 
@@ -52,7 +53,7 @@ interface SystemControlRoomViewProps {
   onOpenServerSync?: () => void;
 }
 
-type ControlTab = 'overview' | 'network' | 'tables' | 'storage' | 'integrity' | 'logs';
+type ControlTab = 'overview' | 'db_repair' | 'network' | 'tables' | 'storage' | 'integrity' | 'logs';
 
 const CATEGORY_LABELS: Record<DiagnosticCategory, string> = {
   storage: 'ذخیره‌سازی و عدم ذخیره',
@@ -469,6 +470,14 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('db_repair')}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-teal-800 bg-teal-50 hover:bg-teal-100 border border-teal-200 rounded-lg transition-colors"
+          >
+            <Wrench className="w-3.5 h-3.5 text-teal-700" />
+            <span>تست و اصلاح دیتابیس</span>
+          </button>
+          <button
+            type="button"
             onClick={handleRunBenchmark}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors"
           >
@@ -626,11 +635,12 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
           {(
             [
               ['overview', 'علت خطاها و تحلیل مشکلات', Activity],
+              ['db_repair', 'تست و اصلاح دیتابیس', Wrench],
               ['network', 'شبکه، کلاینت‌ها و صف آفلاین', Wifi],
               ['tables', 'جداول ذخیره‌سازی و ساعت ثبت', Database],
               ['storage', 'ذخیره‌سازی و عملکرد', HardDrive],
               ['integrity', 'سلامت و یکپارچگی داده‌ها', ShieldCheck],
-              ['logs', 'گزارش خطاها و راهنما', Wrench],
+              ['logs', 'گزارش خطاها و راهنما', TerminalSquare],
             ] as const
           ).map(([id, label, Icon]) => (
             <button
@@ -1521,6 +1531,17 @@ export const SystemControlRoomView: React.FC<SystemControlRoomViewProps> = ({
                 })}
               </div>
             </div>
+          </div>
+        )}
+
+        {/* TAB: LIVE DATABASE DIAGNOSTICS & APPROVAL-GATED REPAIR */}
+        {activeTab === 'db_repair' && (
+          <div className="p-4 sm:p-5">
+            <DatabaseDiagnosticsRepairPanel
+              onOpenServerSync={onOpenServerSync}
+              onOpenBackup={onOpenBackup}
+              onRepairCompleted={() => setScanTick((t) => t + 1)}
+            />
           </div>
         )}
 

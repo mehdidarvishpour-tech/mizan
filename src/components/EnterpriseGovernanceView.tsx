@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
@@ -18,6 +18,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import { getAuthHeaders } from '../utils/sqlApiClient';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import { formatJalaliDate, toPersianDigits } from '../utils/format';
 import { JalaliDatePicker } from './JalaliDatePicker';
 import { Modal } from './Modal';
@@ -198,6 +199,52 @@ export const EnterpriseGovernanceView: React.FC<EnterpriseGovernanceViewProps> =
   const [coTrustCert, setCoTrustCert] = useState(false);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewResult, setPreviewResult] = useState<CompanyPreviewResult | null>(null);
+
+  const periodDraftPayload = useMemo(
+    () => ({ periodCode, periodTitle, periodStart, periodEnd }),
+    [periodCode, periodTitle, periodStart, periodEnd]
+  );
+
+  useFormCrashDraft<typeof periodDraftPayload>({
+    formId: 'fiscal_period_create_form',
+    view: 'enterprise_governance',
+    label: 'فرم تعریف دوره مالی',
+    summary: periodTitle.trim() || periodCode.trim() || undefined,
+    isDirty: showCreatePeriod && (periodCode.trim().length > 0 || periodTitle.trim().length > 0),
+    data: periodDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setPeriodCode(d.periodCode || '');
+      setPeriodTitle(d.periodTitle || '');
+      setPeriodStart(d.periodStart || todayIso());
+      setPeriodEnd(d.periodEnd || todayIso());
+      setShowCreatePeriod(true);
+    },
+  });
+
+  const taxRuleDraftPayload = useMemo(
+    () => ({ ruleCode, effectiveFrom, effectiveTo, vatPercent, referenceNote, verifiedByAdmin }),
+    [ruleCode, effectiveFrom, effectiveTo, vatPercent, referenceNote, verifiedByAdmin]
+  );
+
+  useFormCrashDraft<typeof taxRuleDraftPayload>({
+    formId: 'tax_rule_create_form',
+    view: 'enterprise_governance',
+    label: 'فرم تعریف قاعده مالیاتی',
+    summary: referenceNote.trim().slice(0, 32) || ruleCode || undefined,
+    isDirty: showCreateTax && (referenceNote.trim().length > 0 || effectiveTo.trim().length > 0),
+    data: taxRuleDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.ruleCode) setRuleCode(d.ruleCode);
+      if (d.effectiveFrom) setEffectiveFrom(d.effectiveFrom);
+      setEffectiveTo(d.effectiveTo || '');
+      if (d.vatPercent) setVatPercent(d.vatPercent);
+      setReferenceNote(d.referenceNote || '');
+      setVerifiedByAdmin(Boolean(d.verifiedByAdmin));
+      setShowCreateTax(true);
+    },
+  });
 
   const loadOverview = useCallback(async () => {
     setLoading(true);

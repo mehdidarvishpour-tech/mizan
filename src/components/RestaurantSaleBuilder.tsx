@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   Contact,
   Invoice,
@@ -259,6 +260,76 @@ export const RestaurantSaleBuilder: React.FC<RestaurantSaleBuilderProps> = ({
   const [orderNote, setOrderNote] = useState('');
   const [cart, setCart] = useState<RestaurantCartItem[]>([]);
   const [error, setError] = useState('');
+
+  const restaurantDraftPayload = useMemo(
+    () => ({
+      orderType,
+      tableNumber,
+      guestCount,
+      waiterName,
+      orderDate,
+      contactId,
+      customerSearch,
+      deliveryPhone,
+      deliveryAddress,
+      courierName,
+      discountMode,
+      discountValue,
+      servicePercentOverride,
+      packagingFee,
+      deliveryFee,
+      orderNote,
+      cart,
+    }),
+    [
+      orderType,
+      tableNumber,
+      guestCount,
+      waiterName,
+      orderDate,
+      contactId,
+      customerSearch,
+      deliveryPhone,
+      deliveryAddress,
+      courierName,
+      discountMode,
+      discountValue,
+      servicePercentOverride,
+      packagingFee,
+      deliveryFee,
+      orderNote,
+      cart,
+    ]
+  );
+
+  useFormCrashDraft<typeof restaurantDraftPayload>({
+    formId: 'restaurant_pos_ticket',
+    view: 'sales',
+    label: 'سفارش باز رستوران/کافه',
+    summary: cart.length > 0 ? `میز ${toPersianDigits(tableNumber)} • ${toPersianDigits(cart.length)} قلم` : orderNote.trim().slice(0, 30) || undefined,
+    isDirty: cart.length > 0 || orderNote.trim().length > 0 || deliveryAddress.trim().length > 0,
+    data: restaurantDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.orderType) setOrderType(d.orderType);
+      if (typeof d.tableNumber === 'number') setTableNumber(d.tableNumber);
+      if (typeof d.guestCount === 'number') setGuestCount(d.guestCount);
+      if (typeof d.waiterName === 'string') setWaiterName(d.waiterName);
+      if (typeof d.orderDate === 'string') setOrderDate(d.orderDate);
+      if (typeof d.contactId === 'string') setContactId(d.contactId);
+      if (typeof d.customerSearch === 'string') setCustomerSearch(d.customerSearch);
+      if (typeof d.deliveryPhone === 'string') setDeliveryPhone(d.deliveryPhone);
+      if (typeof d.deliveryAddress === 'string') setDeliveryAddress(d.deliveryAddress);
+      if (typeof d.courierName === 'string') setCourierName(d.courierName);
+      if (d.discountMode) setDiscountMode(d.discountMode);
+      if (typeof d.discountValue === 'string') setDiscountValue(d.discountValue);
+      if (typeof d.servicePercentOverride === 'string') setServicePercentOverride(d.servicePercentOverride);
+      if (typeof d.packagingFee === 'string') setPackagingFee(d.packagingFee);
+      if (typeof d.deliveryFee === 'string') setDeliveryFee(d.deliveryFee);
+      if (typeof d.orderNote === 'string') setOrderNote(d.orderNote);
+      if (Array.isArray(d.cart)) setCart(d.cart);
+    },
+  });
 
   // Modals
   const [slipModalOpen, setSlipModalOpen] = useState(false);

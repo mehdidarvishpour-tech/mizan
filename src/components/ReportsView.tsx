@@ -22,7 +22,8 @@ import { ReportBuilderPanel } from './ReportBuilderPanel';
 import { TaxBooksPanel } from './TaxBooksPanel';
 import { InvoicePreviewModal } from './InvoicePreviewModal';
 import { JournalVoucherPreviewModal } from './JournalVoucherPreviewModal';
-import { getCheckStatusLabel } from './ChecksView';
+import { getCheckStatusLabel } from '../utils/checkLabels';
+import { ExactFinancialReportsPanel } from './ExactFinancialReportsPanel';
 import { Modal } from './Modal';
 
 export const REPORT_CATEGORY_ORDER: ReportCategory[] = [
@@ -315,6 +316,11 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         />
       ) : (
         <div className="space-y-4">
+          {activeCategory === 'accounting' && (
+            <div className="no-print">
+              <ExactFinancialReportsPanel />
+            </div>
+          )}
           {/* Sub-report Selector Grid */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5 no-print">
             {categoryReports.map((rep) => {

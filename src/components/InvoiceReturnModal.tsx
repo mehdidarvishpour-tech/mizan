@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertCircle, CheckCircle2, RotateCcw, X } from 'lucide-react';
 import type { FinancialAccount, Invoice, InvoiceReturn, PaymentMethod } from '../types/store';
 import { formatToman, todayISODate, toPersianDigits } from '../utils/format';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 
 interface InvoiceReturnModalProps {
   open: boolean;
@@ -99,6 +100,46 @@ export const InvoiceReturnModal: React.FC<InvoiceReturnModalProps> = ({
     setQtyMap(init);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, invoice?.id]);
+
+  const returnDraftPayload = useMemo(
+    () => ({
+      invoiceId: invoice?.id ?? null,
+      mode,
+      date,
+      qtyMap,
+      settlementMode,
+      refundMethod,
+      financialAccountId,
+      reason,
+    }),
+    [invoice?.id, mode, date, qtyMap, settlementMode, refundMethod, financialAccountId, reason]
+  );
+
+  const hasReturnInput =
+    open &&
+    Boolean(invoice) &&
+    (reason.trim().length > 0 ||
+      mode === 'full' ||
+      Object.values(qtyMap).some((v) => Number(v) > 0));
+
+  useFormCrashDraft<typeof returnDraftPayload>({
+    formId: 'invoice_return_form',
+    view: invoice?.type === 'purchase' ? 'purchases' : 'sales',
+    label: invoice ? `فرم برگشت فاکتور ${invoice.invoiceNumber}` : 'فرم برگشت فاکتور',
+    summary: reason.trim().slice(0, 30) || undefined,
+    isDirty: hasReturnInput,
+    data: returnDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.mode) setMode(d.mode);
+      if (typeof d.date === 'string') setDate(d.date);
+      if (d.qtyMap && typeof d.qtyMap === 'object') setQtyMap(d.qtyMap);
+      if (d.settlementMode) setSettlementMode(d.settlementMode);
+      if (d.refundMethod) setRefundMethod(d.refundMethod);
+      if (typeof d.financialAccountId === 'string') setFinancialAccountId(d.financialAccountId);
+      if (typeof d.reason === 'string') setReason(d.reason);
+    },
+  });
 
   const previewTotals = useMemo(() => {
     if (!invoice) return { subtotal: 0, discount: 0, tax: 0, total: 0, count: 0 };

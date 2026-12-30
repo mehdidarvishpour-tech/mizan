@@ -30,6 +30,7 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { Invoice, PaymentMethod } from '../types/store';
 import {
   formatJalaliDate,
@@ -166,6 +167,41 @@ export const OfflineSalesView: React.FC<OfflineSalesViewProps> = ({ offlineCoord
   const [draftRestored, setDraftRestored] = useState(false);
   const draftLoadedRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  const offlineCartDraftPayload = useMemo(
+    () => ({
+      date,
+      cart,
+      orderDiscount,
+      payOption,
+      notes,
+      selectedContactId,
+      customContactName,
+      customContactPhone,
+    }),
+    [date, cart, orderDiscount, payOption, notes, selectedContactId, customContactName, customContactPhone]
+  );
+
+  useFormCrashDraft<typeof offlineCartDraftPayload>({
+    formId: 'offline_pos_cart',
+    view: 'offline_pos',
+    label: 'سبد فروش آفلاین',
+    summary: cart.length > 0 ? `${toPersianDigits(cart.length)} قلم کالا` : notes.trim().slice(0, 30) || undefined,
+    isDirty: cart.length > 0 || notes.trim().length > 0,
+    data: offlineCartDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (typeof d.date === 'string') setDate(d.date);
+      if (Array.isArray(d.cart)) setCart(d.cart);
+      if (typeof d.orderDiscount === 'string') setOrderDiscount(d.orderDiscount);
+      if (d.payOption) setPayOption(d.payOption);
+      if (typeof d.notes === 'string') setNotes(d.notes);
+      if (typeof d.selectedContactId === 'string') setSelectedContactId(d.selectedContactId);
+      if (typeof d.customContactName === 'string') setCustomContactName(d.customContactName);
+      if (typeof d.customContactPhone === 'string') setCustomContactPhone(d.customContactPhone);
+      setDraftRestored(true);
+    },
+  });
 
   // Queue / Sync state
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);

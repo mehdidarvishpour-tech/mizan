@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { BookOpenCheck, Check, Eye, RotateCcw, Save } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { AccountingCodingRule, AccountingCodingSettings } from '../types/store';
 import {
   CODING_CATEGORY_LABELS,
@@ -41,8 +42,27 @@ export const VoucherCodingSettingsView: React.FC = () => {
     }));
   };
 
+  const savedSnapshotJson = useMemo(
+    () => JSON.stringify(resolveAccountingCodingSettings(state.settings)),
+    [state.settings]
+  );
+  const currentDraftJson = useMemo(() => JSON.stringify(draft), [draft]);
+
+  const { clearSavedDraft: clearVoucherCodingDraft } = useFormCrashDraft<AccountingCodingSettings>({
+    formId: 'voucher_coding_settings_form',
+    view: 'voucher_coding',
+    label: 'تنظیمات اتصال کدینگ اسناد',
+    summary: 'تغییرات ذخیره‌نشده قواعد صدور سند',
+    isDirty: currentDraftJson !== savedSnapshotJson,
+    data: draft,
+    onRestore: (d) => {
+      if (d && Array.isArray(d.rules)) setDraft(d);
+    },
+  });
+
   const handleSave = () => {
     updateSettings({ accountingCodingConfig: draft });
+    clearVoucherCodingDraft();
     notify('تنظیمات اتصال کدینگ به عملیات و صدور خودکار سند ذخیره شد.');
   };
 

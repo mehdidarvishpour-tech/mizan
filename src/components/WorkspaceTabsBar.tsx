@@ -30,6 +30,7 @@ interface WorkspaceTabsBarProps {
   onCloseOthers: () => void;
   onReorder?: (fromKey: string, toKey: string) => void;
   isMobileLayout?: boolean;
+  dirtyTabKeys?: Set<string>;
 }
 
 export const WorkspaceTabsBar: React.FC<WorkspaceTabsBarProps> = ({
@@ -41,6 +42,7 @@ export const WorkspaceTabsBar: React.FC<WorkspaceTabsBarProps> = ({
   onCloseOthers,
   onReorder,
   isMobileLayout = false,
+  dirtyTabKeys,
 }) => {
   const activeRef = useRef<HTMLDivElement | null>(null);
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
@@ -73,8 +75,10 @@ export const WorkspaceTabsBar: React.FC<WorkspaceTabsBarProps> = ({
           if (!meta) return null;
           const Icon = meta.icon;
           const isActive = tab.key === activeTabKey;
+          const isDirty = Boolean(dirtyTabKeys?.has(tab.key));
           const isDragOver = dragOverKey === tab.key && draggingKey !== null && draggingKey !== tab.key;
           const displayLabel = tab.label || meta.label;
+          const tabTitle = isDirty ? `${displayLabel} (دارای تغییرات ذخیره‌نشده)` : displayLabel;
 
           return (
             <div
@@ -133,7 +137,7 @@ export const WorkspaceTabsBar: React.FC<WorkspaceTabsBarProps> = ({
                 } text-xs whitespace-nowrap focus:outline-none focus-visible:bg-teal-50 ${
                   isActive ? 'font-bold' : 'font-medium'
                 }`}
-                title={displayLabel}
+                title={tabTitle}
               >
                 <Icon
                   className={`w-3.5 h-3.5 shrink-0 ${
@@ -141,6 +145,13 @@ export const WorkspaceTabsBar: React.FC<WorkspaceTabsBarProps> = ({
                   }`}
                 />
                 <span className="max-w-[165px] truncate">{displayLabel}</span>
+                {isDirty && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-amber-500 shrink-0"
+                    title="دارای تغییرات ذخیره‌نشده"
+                    aria-label="دارای تغییرات ذخیره‌نشده"
+                  />
+                )}
               </button>
 
               {canClose && (
@@ -150,8 +161,8 @@ export const WorkspaceTabsBar: React.FC<WorkspaceTabsBarProps> = ({
                     e.stopPropagation();
                     onClose(tab.key);
                   }}
-                  aria-label={`بستن تب ${displayLabel}`}
-                  title={`بستن ${displayLabel}`}
+                  aria-label={`بستن تب ${tabTitle}`}
+                  title={`بستن ${tabTitle}`}
                   className={`ml-1.5 p-1 rounded transition-colors ${
                     isActive
                       ? 'text-teal-700/70 hover:text-teal-950 hover:bg-teal-100/80'

@@ -865,6 +865,495 @@ export const SQL_MIGRATIONS: SqlMigrationDefinition[] = [
       END;');`,
     ],
   },
+  {
+    version: 7,
+    name: '007_audit_deletions_returns_and_reports',
+    description:
+      'افزودن جداول کنترل‌شده حذف دو‌مرحله‌ای، مانیتورینگ کاربران قبل/بعد، برگشت از فاکتورها و قالب‌های گزارش‌ساز سفارشی',
+    statements: [
+      `IF OBJECT_ID(N'dbo.pending_deletions', N'U') IS NULL
+      CREATE TABLE dbo.pending_deletions (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        entity_type NVARCHAR(40) NOT NULL,
+        entity_id NVARCHAR(64) NOT NULL,
+        entity_label NVARCHAR(260) NOT NULL,
+        reason NVARCHAR(500) NULL,
+        status NVARCHAR(24) NOT NULL DEFAULT N'pending_approval',
+        requested_by_user_id NVARCHAR(64) NULL,
+        requested_by_name NVARCHAR(160) NOT NULL,
+        requested_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        reviewed_by_user_id NVARCHAR(64) NULL,
+        reviewed_by_name NVARCHAR(160) NULL,
+        reviewed_at DATETIME2 NULL,
+        review_note NVARCHAR(500) NULL,
+        snapshot_json NVARCHAR(MAX) NULL,
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT CK_pending_deletions_status CHECK (status IN (N'pending_approval', N'approved_deleted', N'rejected'))
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_pending_deletions_status' AND object_id = OBJECT_ID(N'dbo.pending_deletions'))
+      CREATE INDEX IX_pending_deletions_status ON dbo.pending_deletions(status, entity_type, entity_id);`,
+
+      `IF OBJECT_ID(N'dbo.user_activity_logs', N'U') IS NULL
+      CREATE TABLE dbo.user_activity_logs (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        user_id NVARCHAR(64) NULL,
+        user_name NVARCHAR(160) NOT NULL,
+        module NVARCHAR(64) NOT NULL,
+        action NVARCHAR(64) NOT NULL,
+        entity_type NVARCHAR(64) NULL,
+        entity_id NVARCHAR(64) NULL,
+        summary NVARCHAR(500) NOT NULL,
+        before_json NVARCHAR(MAX) NULL,
+        after_json NVARCHAR(MAX) NULL,
+        is_sensitive BIT NOT NULL DEFAULT 0,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_user_activity_logs_created' AND object_id = OBJECT_ID(N'dbo.user_activity_logs'))
+      CREATE INDEX IX_user_activity_logs_created ON dbo.user_activity_logs(created_at DESC, user_id);`,
+
+      `IF OBJECT_ID(N'dbo.invoice_returns', N'U') IS NULL
+      CREATE TABLE dbo.invoice_returns (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        return_number NVARCHAR(48) NOT NULL,
+        return_type NVARCHAR(24) NOT NULL,
+        original_invoice_id NVARCHAR(64) NOT NULL,
+        original_invoice_number NVARCHAR(48) NOT NULL,
+        return_date DATE NOT NULL,
+        contact_id NVARCHAR(64) NULL,
+        contact_name NVARCHAR(200) NOT NULL,
+        total_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        tax_amount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        reason NVARCHAR(500) NULL,
+        items_json NVARCHAR(MAX) NOT NULL,
+        journal_voucher_id NVARCHAR(64) NULL,
+        inventory_voucher_id NVARCHAR(64) NULL,
+        created_by NVARCHAR(160) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_invoice_returns_number UNIQUE (return_number),
+        CONSTRAINT CK_invoice_returns_type CHECK (return_type IN (N'sale_return', N'purchase_return'))
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_invoice_returns_orig' AND object_id = OBJECT_ID(N'dbo.invoice_returns'))
+      CREATE INDEX IX_invoice_returns_orig ON dbo.invoice_returns(original_invoice_id, return_date DESC);`,
+
+      `IF OBJECT_ID(N'dbo.report_templates', N'U') IS NULL
+      CREATE TABLE dbo.report_templates (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        title NVARCHAR(200) NOT NULL,
+        description NVARCHAR(500) NULL,
+        data_source NVARCHAR(64) NOT NULL,
+        config_json NVARCHAR(MAX) NOT NULL,
+        owner_user_id NVARCHAR(64) NULL,
+        owner_name NVARCHAR(160) NULL,
+        is_shared BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_report_templates_source' AND object_id = OBJECT_ID(N'dbo.report_templates'))
+      CREATE INDEX IX_report_templates_source ON dbo.report_templates(data_source, is_shared);`,
+    ],
+  },
+  {
+    version: 8,
+    name: '008_audit_gaps_reporting_schema',
+    description:
+      'تکمیل جداول و ستون‌های رابطه‌ای گزارش‌گیری (کدینگ حساب‌ها، گروه کالا، لوکیشن انبار، اقلام برگشتی، جزئیات چک دیجیتال/صیاد و خزانه‌داری، شیفت صندوقدار، انبارگردانی، لاگ فاکتور، تولید و قفل دوره مالی انبار و خزانه)',
+    statements: [
+      // 1. Relational Chart of Accounts (group / general / subsidiary / detail1..3)
+      `IF OBJECT_ID(N'dbo.accounts', N'U') IS NULL
+      CREATE TABLE dbo.accounts (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(40) NOT NULL,
+        name NVARCHAR(200) NOT NULL,
+        level NVARCHAR(24) NOT NULL,
+        category NVARCHAR(24) NOT NULL,
+        nature NVARCHAR(16) NOT NULL DEFAULT N'both',
+        parent_id NVARCHAR(64) NULL,
+        is_system BIT NOT NULL DEFAULT 0,
+        is_active BIT NOT NULL DEFAULT 1,
+        description NVARCHAR(500) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_accounts_code UNIQUE (code),
+        CONSTRAINT CK_accounts_level CHECK (level IN (N'group', N'general', N'subsidiary', N'detail1', N'detail2', N'detail3')),
+        CONSTRAINT CK_accounts_category CHECK (category IN (N'asset', N'liability', N'equity', N'revenue', N'expense')),
+        CONSTRAINT CK_accounts_nature CHECK (nature IN (N'debit', N'credit', N'both')),
+        CONSTRAINT FK_accounts_parent FOREIGN KEY (parent_id) REFERENCES dbo.accounts(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_accounts_parent_level' AND object_id = OBJECT_ID(N'dbo.accounts'))
+      CREATE INDEX IX_accounts_parent_level ON dbo.accounts(parent_id, level, category);`,
+
+      // 2. Relational Product Categories
+      `IF OBJECT_ID(N'dbo.product_categories', N'U') IS NULL
+      CREATE TABLE dbo.product_categories (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(48) NOT NULL,
+        name NVARCHAR(160) NOT NULL,
+        parent_id NVARCHAR(64) NULL,
+        is_active BIT NOT NULL DEFAULT 1,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_product_categories_code UNIQUE (code),
+        CONSTRAINT FK_product_categories_parent FOREIGN KEY (parent_id) REFERENCES dbo.product_categories(id)
+      );`,
+
+      `IF COL_LENGTH(N'dbo.products', N'category_id') IS NULL
+      ALTER TABLE dbo.products ADD category_id NVARCHAR(64) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_products_category')
+      ALTER TABLE dbo.products ADD CONSTRAINT FK_products_category FOREIGN KEY (category_id) REFERENCES dbo.product_categories(id);`,
+
+      // 3. Warehouse locations & per-warehouse valuation method
+      `IF COL_LENGTH(N'dbo.warehouses', N'valuation_method') IS NULL
+      ALTER TABLE dbo.warehouses ADD valuation_method NVARCHAR(32) NULL;`,
+
+      `IF OBJECT_ID(N'dbo.warehouse_locations', N'U') IS NULL
+      CREATE TABLE dbo.warehouse_locations (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        warehouse_id NVARCHAR(64) NOT NULL,
+        code NVARCHAR(48) NOT NULL,
+        name NVARCHAR(160) NOT NULL,
+        location_type NVARCHAR(32) NOT NULL DEFAULT N'storage',
+        is_active BIT NOT NULL DEFAULT 1,
+        notes NVARCHAR(400) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_warehouse_locations_code UNIQUE (warehouse_id, code),
+        CONSTRAINT FK_warehouse_locations_wh FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id)
+      );`,
+
+      // 4. Branches & Contacts analytical fields
+      `IF COL_LENGTH(N'dbo.branches', N'manager_name') IS NULL
+      ALTER TABLE dbo.branches ADD manager_name NVARCHAR(160) NULL;`,
+
+      `IF COL_LENGTH(N'dbo.contacts', N'detail_account_code') IS NULL
+      ALTER TABLE dbo.contacts ADD detail_account_code NVARCHAR(40) NULL;`,
+      `IF COL_LENGTH(N'dbo.contacts', N'customer_tier') IS NULL
+      ALTER TABLE dbo.contacts ADD customer_tier NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.contacts', N'notes') IS NULL
+      ALTER TABLE dbo.contacts ADD notes NVARCHAR(500) NULL;`,
+
+      // 5. Financial Accounts (card, terminal, branch, GL account link)
+      `IF COL_LENGTH(N'dbo.financial_accounts', N'card_number') IS NULL
+      ALTER TABLE dbo.financial_accounts ADD card_number NVARCHAR(32) NULL;`,
+      `IF COL_LENGTH(N'dbo.financial_accounts', N'terminal_id') IS NULL
+      ALTER TABLE dbo.financial_accounts ADD terminal_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.financial_accounts', N'branch_id') IS NULL
+      ALTER TABLE dbo.financial_accounts ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.financial_accounts', N'account_code') IS NULL
+      ALTER TABLE dbo.financial_accounts ADD account_code NVARCHAR(40) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_financial_accounts_branch')
+      ALTER TABLE dbo.financial_accounts ADD CONSTRAINT FK_financial_accounts_branch FOREIGN KEY (branch_id) REFERENCES dbo.branches(id);`,
+
+      // 6. Invoices analytical fields
+      `IF COL_LENGTH(N'dbo.invoices', N'payment_method') IS NULL
+      ALTER TABLE dbo.invoices ADD payment_method NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'financial_account_id') IS NULL
+      ALTER TABLE dbo.invoices ADD financial_account_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'cashier_id') IS NULL
+      ALTER TABLE dbo.invoices ADD cashier_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'screen_mode') IS NULL
+      ALTER TABLE dbo.invoices ADD screen_mode NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoices', N'table_number') IS NULL
+      ALTER TABLE dbo.invoices ADD table_number INT NULL;`,
+
+      // 7. Normalized Invoice Return items & analytical header fields
+      `IF COL_LENGTH(N'dbo.invoice_returns', N'branch_id') IS NULL
+      ALTER TABLE dbo.invoice_returns ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoice_returns', N'fiscal_period_id') IS NULL
+      ALTER TABLE dbo.invoice_returns ADD fiscal_period_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoice_returns', N'settlement_mode') IS NULL
+      ALTER TABLE dbo.invoice_returns ADD settlement_mode NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoice_returns', N'refund_method') IS NULL
+      ALTER TABLE dbo.invoice_returns ADD refund_method NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoice_returns', N'financial_account_id') IS NULL
+      ALTER TABLE dbo.invoice_returns ADD financial_account_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.invoice_returns', N'refund_transaction_id') IS NULL
+      ALTER TABLE dbo.invoice_returns ADD refund_transaction_id NVARCHAR(64) NULL;`,
+
+      `IF OBJECT_ID(N'dbo.invoice_return_items', N'U') IS NULL
+      CREATE TABLE dbo.invoice_return_items (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        return_id NVARCHAR(64) NOT NULL,
+        product_id NVARCHAR(64) NOT NULL,
+        warehouse_id NVARCHAR(64) NULL,
+        quantity DECIMAL(19,4) NOT NULL,
+        unit_price DECIMAL(19,0) NOT NULL,
+        line_discount DECIMAL(19,0) NOT NULL DEFAULT 0,
+        line_total DECIMAL(19,0) NOT NULL,
+        CONSTRAINT FK_iri_return FOREIGN KEY (return_id) REFERENCES dbo.invoice_returns(id) ON DELETE CASCADE,
+        CONSTRAINT FK_iri_product FOREIGN KEY (product_id) REFERENCES dbo.products(id),
+        CONSTRAINT FK_iri_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_iri_return' AND object_id = OBJECT_ID(N'dbo.invoice_return_items'))
+      CREATE INDEX IX_iri_return ON dbo.invoice_return_items(return_id);`,
+
+      // 8. Treasury Transactions completeness
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'payment_method') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD payment_method NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'reference_number') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD reference_number NVARCHAR(80) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'bank_name') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD bank_name NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'branch_name') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD branch_name NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'sayad_id') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD sayad_id NVARCHAR(32) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'linked_check_id') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD linked_check_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'journal_voucher_id') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD journal_voucher_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'branch_id') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'fiscal_period_id') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD fiscal_period_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.treasury_transactions', N'cashier_id') IS NULL
+      ALTER TABLE dbo.treasury_transactions ADD cashier_id NVARCHAR(64) NULL;`,
+
+      // 9. Checks completeness (paper & digital Sayad)
+      `IF COL_LENGTH(N'dbo.checks', N'sayad_id') IS NULL
+      ALTER TABLE dbo.checks ADD sayad_id NVARCHAR(32) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'check_format') IS NULL
+      ALTER TABLE dbo.checks ADD check_format NVARCHAR(16) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_checks_format')
+      ALTER TABLE dbo.checks ADD CONSTRAINT CK_checks_format CHECK (check_format IS NULL OR check_format IN (N'paper', N'digital'));`,
+      `IF COL_LENGTH(N'dbo.checks', N'digital_auth_code') IS NULL
+      ALTER TABLE dbo.checks ADD digital_auth_code NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'account_number') IS NULL
+      ALTER TABLE dbo.checks ADD account_number NVARCHAR(80) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'endorsed_to') IS NULL
+      ALTER TABLE dbo.checks ADD endorsed_to NVARCHAR(200) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'financial_account_id') IS NULL
+      ALTER TABLE dbo.checks ADD financial_account_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'linked_transaction_id') IS NULL
+      ALTER TABLE dbo.checks ADD linked_transaction_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'linked_invoice_id') IS NULL
+      ALTER TABLE dbo.checks ADD linked_invoice_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'journal_voucher_id') IS NULL
+      ALTER TABLE dbo.checks ADD journal_voucher_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'branch_id') IS NULL
+      ALTER TABLE dbo.checks ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'fiscal_period_id') IS NULL
+      ALTER TABLE dbo.checks ADD fiscal_period_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'is_opening') IS NULL
+      ALTER TABLE dbo.checks ADD is_opening BIT NOT NULL CONSTRAINT DF_checks_is_opening DEFAULT 0;`,
+      `IF COL_LENGTH(N'dbo.checks', N'approval_status') IS NULL
+      ALTER TABLE dbo.checks ADD approval_status NVARCHAR(24) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'approved_by') IS NULL
+      ALTER TABLE dbo.checks ADD approved_by NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.checks', N'approved_at') IS NULL
+      ALTER TABLE dbo.checks ADD approved_at DATETIME2 NULL;`,
+
+      // 10. Journal Vouchers / Lines / Inventory Vouchers analytical dimensions
+      `IF COL_LENGTH(N'dbo.journal_vouchers', N'branch_id') IS NULL
+      ALTER TABLE dbo.journal_vouchers ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_voucher_lines', N'account_id') IS NULL
+      ALTER TABLE dbo.journal_voucher_lines ADD account_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_voucher_lines', N'contact_id') IS NULL
+      ALTER TABLE dbo.journal_voucher_lines ADD contact_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_voucher_lines', N'branch_id') IS NULL
+      ALTER TABLE dbo.journal_voucher_lines ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.journal_voucher_lines', N'warehouse_id') IS NULL
+      ALTER TABLE dbo.journal_voucher_lines ADD warehouse_id NVARCHAR(64) NULL;`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_jvl_account')
+      ALTER TABLE dbo.journal_voucher_lines ADD CONSTRAINT FK_jvl_account FOREIGN KEY (account_id) REFERENCES dbo.accounts(id);`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_jvl_contact')
+      ALTER TABLE dbo.journal_voucher_lines ADD CONSTRAINT FK_jvl_contact FOREIGN KEY (contact_id) REFERENCES dbo.contacts(id);`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_jvl_branch')
+      ALTER TABLE dbo.journal_voucher_lines ADD CONSTRAINT FK_jvl_branch FOREIGN KEY (branch_id) REFERENCES dbo.branches(id);`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name = N'FK_jvl_warehouse')
+      ALTER TABLE dbo.journal_voucher_lines ADD CONSTRAINT FK_jvl_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id);`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_jvl_account_code' AND object_id = OBJECT_ID(N'dbo.journal_voucher_lines'))
+      CREATE INDEX IX_jvl_account_code ON dbo.journal_voucher_lines(account_code, voucher_id);`,
+
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'branch_id') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD branch_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.inventory_vouchers', N'fiscal_period_id') IS NULL
+      ALTER TABLE dbo.inventory_vouchers ADD fiscal_period_id NVARCHAR(64) NULL;`,
+
+      // 11. Operational relational tables for full reporting coverage
+      `IF OBJECT_ID(N'dbo.cashier_shifts', N'U') IS NULL
+      CREATE TABLE dbo.cashier_shifts (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        shift_number NVARCHAR(48) NOT NULL,
+        cashier_id NVARCHAR(64) NULL,
+        cashier_name NVARCHAR(160) NOT NULL,
+        register_account_id NVARCHAR(64) NULL,
+        shift_date DATE NOT NULL,
+        opened_at DATETIME2 NOT NULL,
+        closed_at DATETIME2 NULL,
+        status NVARCHAR(24) NOT NULL DEFAULT N'open',
+        opening_float DECIMAL(19,0) NOT NULL DEFAULT 0,
+        expected_cash DECIMAL(19,0) NOT NULL DEFAULT 0,
+        counted_cash DECIMAL(19,0) NULL,
+        total_sales DECIMAL(19,0) NOT NULL DEFAULT 0,
+        invoice_count INT NOT NULL DEFAULT 0,
+        total_difference DECIMAL(19,0) NULL,
+        approved_by_admin BIT NOT NULL DEFAULT 0,
+        notes NVARCHAR(500) NULL,
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_cashier_shifts_number UNIQUE (shift_number),
+        CONSTRAINT CK_cashier_shifts_status CHECK (status IN (N'open', N'closed')),
+        CONSTRAINT FK_cs_cashier FOREIGN KEY (cashier_id) REFERENCES dbo.users(id),
+        CONSTRAINT FK_cs_register FOREIGN KEY (register_account_id) REFERENCES dbo.financial_accounts(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.stocktaking_sessions', N'U') IS NULL
+      CREATE TABLE dbo.stocktaking_sessions (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        session_number NVARCHAR(48) NOT NULL,
+        title NVARCHAR(220) NOT NULL,
+        session_date DATE NOT NULL,
+        branch_id NVARCHAR(64) NULL,
+        warehouse_id NVARCHAR(64) NOT NULL,
+        valuation_method NVARCHAR(32) NULL,
+        status NVARCHAR(24) NOT NULL DEFAULT N'draft',
+        surplus_qty_total DECIMAL(19,4) NOT NULL DEFAULT 0,
+        shortage_qty_total DECIMAL(19,4) NOT NULL DEFAULT 0,
+        surplus_value_total DECIMAL(19,0) NOT NULL DEFAULT 0,
+        shortage_value_total DECIMAL(19,0) NOT NULL DEFAULT 0,
+        journal_voucher_id NVARCHAR(64) NULL,
+        notes NVARCHAR(500) NULL,
+        created_by NVARCHAR(64) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        reconciled_at DATETIME2 NULL,
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_stocktaking_sessions_number UNIQUE (session_number),
+        CONSTRAINT CK_stocktaking_status CHECK (status IN (N'draft', N'counting', N'reconciled', N'closed')),
+        CONSTRAINT FK_ss_warehouse FOREIGN KEY (warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_ss_branch FOREIGN KEY (branch_id) REFERENCES dbo.branches(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.stocktaking_lines', N'U') IS NULL
+      CREATE TABLE dbo.stocktaking_lines (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        session_id NVARCHAR(64) NOT NULL,
+        product_id NVARCHAR(64) NOT NULL,
+        tag_number NVARCHAR(48) NULL,
+        system_qty DECIMAL(19,4) NOT NULL DEFAULT 0,
+        counted_qty DECIMAL(19,4) NULL,
+        variance_qty DECIMAL(19,4) NOT NULL DEFAULT 0,
+        unit_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        variance_value DECIMAL(19,0) NOT NULL DEFAULT 0,
+        note NVARCHAR(300) NULL,
+        CONSTRAINT FK_sl_session FOREIGN KEY (session_id) REFERENCES dbo.stocktaking_sessions(id) ON DELETE CASCADE,
+        CONSTRAINT FK_sl_product FOREIGN KEY (product_id) REFERENCES dbo.products(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.invoice_audit_logs', N'U') IS NULL
+      CREATE TABLE dbo.invoice_audit_logs (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        invoice_id NVARCHAR(64) NOT NULL,
+        invoice_number NVARCHAR(64) NOT NULL,
+        invoice_type NVARCHAR(16) NOT NULL,
+        action NVARCHAR(24) NOT NULL,
+        changed_by NVARCHAR(160) NOT NULL,
+        client_id NVARCHAR(100) NULL,
+        station_name NVARCHAR(160) NULL,
+        summary NVARCHAR(500) NOT NULL,
+        diffs_json NVARCHAR(MAX) NULL,
+        changed_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME()
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_invoice_audit_logs_inv' AND object_id = OBJECT_ID(N'dbo.invoice_audit_logs'))
+      CREATE INDEX IX_invoice_audit_logs_inv ON dbo.invoice_audit_logs(invoice_id, changed_at DESC);`,
+
+      `IF OBJECT_ID(N'dbo.production_boms', N'U') IS NULL
+      CREATE TABLE dbo.production_boms (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        code NVARCHAR(48) NOT NULL,
+        name NVARCHAR(200) NOT NULL,
+        output_product_id NVARCHAR(64) NOT NULL,
+        output_qty DECIMAL(19,4) NOT NULL DEFAULT 1,
+        labor_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        overhead_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        materials_json NVARCHAR(MAX) NOT NULL,
+        notes NVARCHAR(500) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_production_boms_code UNIQUE (code),
+        CONSTRAINT FK_pbom_output_product FOREIGN KEY (output_product_id) REFERENCES dbo.products(id)
+      );`,
+
+      `IF OBJECT_ID(N'dbo.production_orders', N'U') IS NULL
+      CREATE TABLE dbo.production_orders (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        order_number NVARCHAR(48) NOT NULL,
+        order_date DATE NOT NULL,
+        bom_id NVARCHAR(64) NOT NULL,
+        output_product_id NVARCHAR(64) NOT NULL,
+        planned_qty DECIMAL(19,4) NOT NULL,
+        actual_qty DECIMAL(19,4) NOT NULL DEFAULT 0,
+        waste_qty DECIMAL(19,4) NOT NULL DEFAULT 0,
+        raw_warehouse_id NVARCHAR(64) NOT NULL,
+        finished_warehouse_id NVARCHAR(64) NOT NULL,
+        status NVARCHAR(24) NOT NULL DEFAULT N'planned',
+        material_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        labor_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        overhead_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        total_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        unit_cost DECIMAL(19,0) NOT NULL DEFAULT 0,
+        journal_voucher_id NVARCHAR(64) NULL,
+        notes NVARCHAR(500) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        completed_at DATETIME2 NULL,
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_production_orders_number UNIQUE (order_number),
+        CONSTRAINT CK_production_orders_status CHECK (status IN (N'planned', N'in_progress', N'completed', N'cancelled')),
+        CONSTRAINT FK_po_bom FOREIGN KEY (bom_id) REFERENCES dbo.production_boms(id),
+        CONSTRAINT FK_po_output_product FOREIGN KEY (output_product_id) REFERENCES dbo.products(id),
+        CONSTRAINT FK_po_raw_wh FOREIGN KEY (raw_warehouse_id) REFERENCES dbo.warehouses(id),
+        CONSTRAINT FK_po_fin_wh FOREIGN KEY (finished_warehouse_id) REFERENCES dbo.warehouses(id)
+      );`,
+
+      // 12. Period-lock triggers for inventory_vouchers & treasury_transactions
+      `IF OBJECT_ID(N'dbo.TR_inventory_vouchers_period_lock', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_inventory_vouchers_period_lock ON dbo.inventory_vouchers
+      AFTER INSERT AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (
+          SELECT 1
+          FROM inserted i
+          INNER JOIN dbo.fiscal_periods fp
+            ON (i.fiscal_period_id = fp.id OR (i.voucher_date BETWEEN fp.start_date AND fp.end_date))
+          WHERE fp.status = N''closed''
+        )
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51010, N''دوره مالی به‌صورت قطعی بسته شده و ثبت سند انبار در آن مجاز نیست.'', 1;
+        END
+      END;');`,
+
+      `IF OBJECT_ID(N'dbo.TR_treasury_transactions_period_lock', N'TR') IS NULL
+      EXEC(N'CREATE TRIGGER dbo.TR_treasury_transactions_period_lock ON dbo.treasury_transactions
+      AFTER INSERT AS
+      BEGIN
+        SET NOCOUNT ON;
+        IF EXISTS (
+          SELECT 1
+          FROM inserted i
+          INNER JOIN dbo.fiscal_periods fp
+            ON (i.fiscal_period_id = fp.id OR (i.tx_date BETWEEN fp.start_date AND fp.end_date))
+          WHERE fp.status = N''closed''
+        )
+        BEGIN
+          ROLLBACK TRANSACTION;
+          THROW 51011, N''دوره مالی به‌صورت قطعی بسته شده و ثبت تراکنش خزانه‌داری در آن مجاز نیست.'', 1;
+        END
+      END;');`,
+    ],
+  },
 ];
 
 export function computeMigrationChecksum(migration: SqlMigrationDefinition): string {
@@ -975,7 +1464,7 @@ export async function runSqlMigrations(
   return { currentVersion, appliedNow, allApplied };
 }
 
-async function seedCoreDefaultsIfEmpty(pool: sql.ConnectionPool, sqlLib: typeof sql): Promise<void> {
+export async function seedCoreDefaultsIfEmpty(pool: sql.ConnectionPool, sqlLib: typeof sql): Promise<void> {
   await pool.request().query(`
     IF NOT EXISTS (SELECT 1 FROM dbo.branches WHERE id = N'br-main')
       INSERT INTO dbo.branches (id, code, name, is_default, is_active)

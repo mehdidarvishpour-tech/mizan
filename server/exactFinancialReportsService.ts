@@ -36,9 +36,12 @@ export interface RawInvoiceForVatReport {
   settingsSnapshotJson: string | null;
 }
 
+export type ReportAccountCategory = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
+
 export interface ExactReportDataSource {
   loadJournalLines(dateFrom?: string, dateTo?: string): Promise<RawJournalLineForReport[]>;
   loadInvoices(dateFrom?: string, dateTo?: string): Promise<RawInvoiceForVatReport[]>;
+  loadAccountCategories?(): Promise<Map<string, ReportAccountCategory>>;
 }
 
 export interface TrialBalanceRow {
@@ -68,6 +71,12 @@ export interface VatRateBreakdownRow {
   netVat: string;
 }
 
+export interface BalanceSheetRow {
+  accountCode: string;
+  accountName: string;
+  balance: string;
+}
+
 export interface ExactFinancialSummaryReport {
   ok: true;
   dateFrom: string | null;
@@ -77,6 +86,7 @@ export interface ExactFinancialSummaryReport {
   excludedDraftJournalCount: number;
   postedInvoiceCount: number;
   excludedDraftInvoiceCount: number;
+  classificationSource: 'chart_of_accounts' | 'prefix_fallback' | 'mixed';
   trialBalance: {
     rows: TrialBalanceRow[];
     grandTotalDebit: string;
@@ -90,6 +100,18 @@ export interface ExactFinancialSummaryReport {
     totalRevenue: string;
     totalExpense: string;
     netProfit: string;
+  };
+  balanceSheet: {
+    assetRows: BalanceSheetRow[];
+    liabilityRows: BalanceSheetRow[];
+    equityRows: BalanceSheetRow[];
+    totalAssets: string;
+    totalLiabilities: string;
+    totalEquity: string;
+    currentPeriodNetProfit: string;
+    totalLiabilitiesAndEquity: string;
+    difference: string;
+    isBalanced: boolean;
   };
   vatReport: {
     taxableSales: string;
@@ -149,9 +171,12 @@ export class ExactFinancialReportsService {
       throw new Error('تاریخ پایان گزارش نمی‌تواند قبل از تاریخ شروع باشد.');
     }
 
-    const [allJournalLines, allInvoices] = await Promise.all([
+    const [allJournalLines, allInvoices, accountCategories] = await Promise.all([
       this.source.loadJournalLines(dateFrom, dateTo),
       this.source.loadInvoices(dateFrom, dateTo),
+      this.source.loadAccountCategories
+        ? this.source.loadAccountCategories().catch(() => new Map<string, ReportAccountCategory>())
+        : Promise.resolve(new Map<string, ReportAccountCategory>()),
     ]);
 
     // 1. Trial Balance & P&L strictly from non-draft journals
@@ -192,6 +217,31 @@ export class ExactFinancialReportsService {
     const expenseRows: ProfitLossRow[] = [];
     const revenueTotals: Decimal[] = [];
     const expenseTotals: Decimal[] = [];
+    const assetRows: BalanceSheetRow[] = [];
+    const liabilityRows: BalanceSheetRow[] = [];
+    const equityRows: BalanceSheetRow[] = [];
+    const assetTotals: Decimal[] = [];
+    const liabilityTotals: Decimal[] = [];
+    const equityTotals: Decimal[] = [];
+    let coaHits = 0;
+    let prefixHits = 0;
+
+    const resolveCategory = (code: string): ReportAccountCategory | null => {
+      const normalized = code.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776)).trim();
+      const fromCoa = accountCategories.get(code) ?? accountCategories.get(normalized);
+      if (fromCoa) {
+        coaHits += 1;
+        return fromCoa;
+      }
+      // Prefix fallback (standard Iranian chart of accounts)
+      const first = normalized[0];
+      if (first === '1') { prefixHits += 1; return 'asset'; }
+      if (first === '2') { prefixHits += 1; return 'liability'; }
+      if (first === '3') { prefixHits += 1; return 'equity'; }
+      if (first === '4') { prefixHits += 1; return 'revenue'; }
+      if (first === '5' || first === '6') { prefixHits += 1; return 'expense'; }
+      return null;
+    };
 
     const sortedCodes = Array.from(accountMap.keys()).sort((a, b) => a.localeCompare(b));
     for (const code of sortedCodes) {
@@ -214,9 +264,20 @@ export class ExactFinancialReportsService {
         creditBalance: creditBalance.toString(),
       });
 
-      // Standard Iranian accounting code conventions:
-      // 4xxx = Revenue / Sales, 5xxx/6xxx = COGS & Operating Expenses
-      if (code.startsWith('4')) {
+      const cat = resolveCategory(b.accountCode);
+      if (cat === 'asset') {
+        const netAsset = totalDebit.sub(totalCredit);
+        assetRows.push({ accountCode: b.accountCode, accountName: b.accountName, balance: netAsset.toString() });
+        assetTotals.push(netAsset);
+      } else if (cat === 'liability') {
+        const netLiab = totalCredit.sub(totalDebit);
+        liabilityRows.push({ accountCode: b.accountCode, accountName: b.accountName, balance: netLiab.toString() });
+        liabilityTotals.push(netLiab);
+      } else if (cat === 'equity') {
+        const netEq = totalCredit.sub(totalDebit);
+        equityRows.push({ accountCode: b.accountCode, accountName: b.accountName, balance: netEq.toString() });
+        equityTotals.push(netEq);
+      } else if (cat === 'revenue') {
         const netRevenue = totalCredit.sub(totalDebit);
         revenueRows.push({
           accountCode: b.accountCode,
@@ -224,7 +285,7 @@ export class ExactFinancialReportsService {
           amount: netRevenue.toString(),
         });
         revenueTotals.push(netRevenue);
-      } else if (code.startsWith('5') || code.startsWith('6')) {
+      } else if (cat === 'expense') {
         const netExpense = totalDebit.sub(totalCredit);
         expenseRows.push({
           accountCode: b.accountCode,
@@ -242,6 +303,18 @@ export class ExactFinancialReportsService {
     const totalRevenue = sumDecimals(revenueTotals);
     const totalExpense = sumDecimals(expenseTotals);
     const netProfit = totalRevenue.sub(totalExpense);
+
+    const totalAssets = sumDecimals(assetTotals);
+    const totalLiabilities = sumDecimals(liabilityTotals);
+    const totalEquity = sumDecimals(equityTotals);
+    const totalLiabilitiesAndEquity = totalLiabilities.add(totalEquity).add(netProfit);
+    const balanceSheetDiff = totalAssets.sub(totalLiabilitiesAndEquity);
+    const classificationSource: ExactFinancialSummaryReport['classificationSource'] =
+      coaHits > 0 && prefixHits === 0
+        ? 'chart_of_accounts'
+        : coaHits > 0 && prefixHits > 0
+          ? 'mixed'
+          : 'prefix_fallback';
 
     // 2. VAT / Tax Report strictly from posted invoices & locked settings_snapshot_json
     let postedInvoiceCount = 0;
@@ -347,6 +420,7 @@ export class ExactFinancialReportsService {
       excludedDraftJournalCount: draftVoucherIds.size,
       postedInvoiceCount,
       excludedDraftInvoiceCount,
+      classificationSource,
       trialBalance: {
         rows: trialRows,
         grandTotalDebit: grandTotalDebit.toString(),
@@ -360,6 +434,18 @@ export class ExactFinancialReportsService {
         totalRevenue: totalRevenue.toString(),
         totalExpense: totalExpense.toString(),
         netProfit: netProfit.toString(),
+      },
+      balanceSheet: {
+        assetRows,
+        liabilityRows,
+        equityRows,
+        totalAssets: totalAssets.toString(),
+        totalLiabilities: totalLiabilities.toString(),
+        totalEquity: totalEquity.toString(),
+        currentPeriodNetProfit: netProfit.toString(),
+        totalLiabilitiesAndEquity: totalLiabilitiesAndEquity.toString(),
+        difference: balanceSheetDiff.toString(),
+        isBalanced: balanceSheetDiff.isZero(),
       },
       vatReport: {
         taxableSales: totalTaxableSales.toString(),
@@ -463,5 +549,37 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
       totalAmount: String(r.total_amount ?? '0'),
       settingsSnapshotJson: r.settings_snapshot_json ? String(r.settings_snapshot_json) : null,
     }));
+  }
+
+  async loadAccountCategories(): Promise<Map<string, ReportAccountCategory>> {
+    const map = new Map<string, ReportAccountCategory>();
+    try {
+      const checkRes = await this.pool.request().query(`
+        SELECT CASE WHEN OBJECT_ID(N'dbo.mizan_accounts', N'U') IS NOT NULL THEN 1 ELSE 0 END AS has_tbl;
+      `);
+      if (Number(checkRes.recordset?.[0]?.has_tbl) !== 1) return map;
+
+      const res = await this.pool.request().query(`
+        SELECT payload FROM dbo.mizan_accounts;
+      `);
+      const valid = new Set<ReportAccountCategory>(['asset', 'liability', 'equity', 'revenue', 'expense']);
+      for (const row of res.recordset as Array<{ payload?: string }>) {
+        if (!row.payload) continue;
+        try {
+          const acc = JSON.parse(row.payload) as { code?: string; category?: string };
+          const code = String(acc.code ?? '').trim();
+          const cat = String(acc.category ?? '').trim() as ReportAccountCategory;
+          if (code && valid.has(cat)) {
+            map.set(code, cat);
+            map.set(code.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776)), cat);
+          }
+        } catch {
+          // ignore malformed row
+        }
+      }
+    } catch {
+      // safe fallback to prefix convention if table or column unavailable
+    }
+    return map;
   }
 }

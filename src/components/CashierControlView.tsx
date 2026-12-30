@@ -16,6 +16,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   AppUser,
   CashierShift,
@@ -281,6 +282,71 @@ export const CashierControlView: React.FC<CashierControlViewProps> = ({
     setOpenModalVisible(true);
   };
 
+  const openShiftDraftPayload = useMemo(
+    () => ({
+      newShiftCashierId,
+      newShiftAccountId,
+      newShiftFloat,
+      newShiftScope,
+      newShiftNotes,
+    }),
+    [newShiftCashierId, newShiftAccountId, newShiftFloat, newShiftScope, newShiftNotes]
+  );
+
+  const { clearSavedDraft: clearOpenShiftDraft } = useFormCrashDraft<typeof openShiftDraftPayload>({
+    formId: 'cashier_open_shift_form',
+    view: 'cashier_control',
+    label: 'فرم افتتاح شیفت صندوق',
+    summary: newShiftNotes.trim().slice(0, 30) || undefined,
+    isDirty: openModalVisible && (newShiftNotes.trim().length > 0 || newShiftFloat !== '1000000'),
+    data: openShiftDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setNewShiftCashierId(d.newShiftCashierId || currentUser.id);
+      setNewShiftAccountId(d.newShiftAccountId || '');
+      setNewShiftFloat(d.newShiftFloat || '1000000');
+      setNewShiftScope(d.newShiftScope ?? 'cashier_only');
+      setNewShiftNotes(d.newShiftNotes || '');
+      setOpenError('');
+      setOpenModalVisible(true);
+    },
+  });
+
+  const closeShiftDraftPayload = useMemo(
+    () => ({
+      closingShiftId: closingShift?.id ?? null,
+      countedCashInput,
+      countedPosInput,
+      countedC2cInput,
+      countedBankInput,
+      handoverToName,
+      closeNotes,
+    }),
+    [closingShift, countedCashInput, countedPosInput, countedC2cInput, countedBankInput, handoverToName, closeNotes]
+  );
+
+  const { clearSavedDraft: clearCloseShiftDraft } = useFormCrashDraft<typeof closeShiftDraftPayload>({
+    formId: 'cashier_close_shift_form',
+    view: 'cashier_control',
+    label: 'فرم بستن و تحویل صندوق',
+    summary: handoverToName.trim() || closeNotes.trim().slice(0, 30) || undefined,
+    isDirty: Boolean(closingShift) && (handoverToName.trim().length > 0 || closeNotes.trim().length > 0 || countedCashInput.trim().length > 0),
+    data: closeShiftDraftPayload,
+    onRestore: (d) => {
+      if (!d || !d.closingShiftId) return;
+      const found = (state.cashierShifts ?? []).find((s) => s.id === d.closingShiftId);
+      if (!found) return;
+      setClosingShift(found);
+      setCountedCashInput(d.countedCashInput || '');
+      setCountedPosInput(d.countedPosInput || '');
+      setCountedC2cInput(d.countedC2cInput || '');
+      setCountedBankInput(d.countedBankInput || '');
+      setHandoverToName(d.handoverToName || '');
+      setCloseNotes(d.closeNotes || '');
+      setCloseError('');
+    },
+  });
+
   const handleOpenShiftSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setOpenError('');
@@ -304,6 +370,7 @@ export const CashierControlView: React.FC<CashierControlViewProps> = ({
       setOpenError(res.error ?? 'خطا در افتتاح شیفت صندوقدار.');
       return;
     }
+    clearOpenShiftDraft();
     setOpenModalVisible(false);
   };
 
@@ -338,6 +405,7 @@ export const CashierControlView: React.FC<CashierControlViewProps> = ({
       return;
     }
     const completed = res.shift ?? null;
+    clearCloseShiftDraft();
     setClosingShift(null);
     if (completed) setDetailShift(completed);
   };

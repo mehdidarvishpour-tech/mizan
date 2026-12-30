@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { LabelPrintKind, LabelTemplateConfig, Product } from '../types/store';
 import {
   formatJalaliDate,
@@ -92,6 +93,31 @@ export const LabelsAndTagsStudioView: React.FC = () => {
     }));
   };
 
+  const labelDraftPayload = useMemo(
+    () => ({ kind, templates, newPresetName }),
+    [kind, templates, newPresetName]
+  );
+  const savedTemplatesJson = useMemo(
+    () => JSON.stringify(resolveLabelPrintSettings(state.settings).templates),
+    [state.settings]
+  );
+  const currentTemplatesJson = useMemo(() => JSON.stringify(templates), [templates]);
+
+  const { clearSavedDraft: clearLabelDraft } = useFormCrashDraft<typeof labelDraftPayload>({
+    formId: 'label_studio_form',
+    view: 'labels_studio',
+    label: 'طراحی برچسب و اتیکت کالا',
+    summary: newPresetName.trim() || undefined,
+    isDirty: currentTemplatesJson !== savedTemplatesJson || newPresetName.trim().length > 0,
+    data: labelDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      if (d.kind) setKind(d.kind);
+      if (d.templates) setTemplates(d.templates);
+      if (typeof d.newPresetName === 'string') setNewPresetName(d.newPresetName);
+    },
+  });
+
   const handleSaveSettings = () => {
     updateSettings({
       labelPrintConfig: {
@@ -100,6 +126,7 @@ export const LabelsAndTagsStudioView: React.FC = () => {
         savedPresets: presets,
       },
     });
+    clearLabelDraft();
     notify(`قالب چاپی «${LABEL_KIND_META[kind].label}» ذخیره شد.`);
   };
 
@@ -116,6 +143,7 @@ export const LabelsAndTagsStudioView: React.FC = () => {
     setPresets(next);
     setNewPresetName('');
     updateSettings({ labelPrintConfig: { activeKind: kind, templates, savedPresets: next } });
+    clearLabelDraft();
     notify(`قالب سفارشی «${trimmed}» ذخیره شد.`);
   };
 

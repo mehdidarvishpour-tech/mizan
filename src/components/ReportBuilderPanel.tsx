@@ -29,8 +29,10 @@ import {
   OPERATOR_LABELS,
 } from '../utils/reportEngine';
 import { todayISODate, toPersianDigits } from '../utils/format';
+import { getAuthHeaders } from '../utils/sqlApiClient';
 import { ReportDataTable } from './ReportDataTable';
 import { JalaliDatePicker } from './JalaliDatePicker';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 
 const STORAGE_KEY = 'mizan_custom_reports_v1';
 
@@ -163,6 +165,59 @@ export const ReportBuilderPanel: React.FC<ReportBuilderPanelProps> = ({
     }
   }, [templates]);
 
+  // Load shared templates from SQL Server when connected (gracefully falls back to localStorage)
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/reports/templates', {
+      headers: getAuthHeaders(),
+      credentials: 'include',
+    })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json().catch(() => null);
+      })
+      .then((data: { ok?: boolean; templates?: CustomReportTemplate[] } | null) => {
+        if (cancelled || !data?.ok || !Array.isArray(data.templates) || data.templates.length === 0) {
+          return;
+        }
+        setTemplates((prev) => {
+          const map = new Map<string, CustomReportTemplate>();
+          for (const t of prev) map.set(t.id, t);
+          for (const remote of data.templates!) {
+            if (remote?.id && remote?.title) map.set(remote.id, remote);
+          }
+          return Array.from(map.values());
+        });
+      })
+      .catch(() => {
+        // Offline / SQL not connected: keep local templates intact
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const syncTemplateToServer = (tpl: CustomReportTemplate) => {
+    fetch('/api/reports/templates', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+      credentials: 'include',
+      body: JSON.stringify(tpl),
+    }).catch(() => {
+      // Best-effort sync; local copy already saved
+    });
+  };
+
+  const deleteTemplateFromServer = (id: string) => {
+    fetch(`/api/reports/templates/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: getAuthHeaders(),
+      credentials: 'include',
+    }).catch(() => {
+      // Best-effort sync; local copy already removed
+    });
+  };
+
   const currentSource = useMemo(
     () => dataSources.find((ds) => ds.id === draft.dataSource) ?? dataSources[0],
     [dataSources, draft.dataSource]
@@ -208,6 +263,7 @@ export const ReportBuilderPanel: React.FC<ReportBuilderPanelProps> = ({
     setActiveTemplateId(copy.id);
     setDraft(copy);
     setIsEditing(true);
+    syncTemplateToServer(copy);
     onToast?.('کپی گزارش سفارشی ایجاد شد.', 'info');
   };
 
@@ -227,8 +283,27 @@ export const ReportBuilderPanel: React.FC<ReportBuilderPanelProps> = ({
       }
       return next;
     });
+    deleteTemplateFromServer(id);
     onToast?.('الگوی گزارش حذف شد.', 'info');
   };
+
+  const isReportDraftDirty =
+    isEditing && (draft.title.trim().length > 0 || draft.filters.length > 0);
+
+  const { clearSavedDraft: clearReportSavedDraft } = useFormCrashDraft<CustomReportTemplate>({
+    formId: 'report_builder_draft',
+    view: 'reports',
+    label: 'فرم گزارش‌ساز سفارشی',
+    summary: draft.title.trim() || 'گزارش سفارشی بدون عنوان',
+    isDirty: isReportDraftDirty,
+    data: draft,
+    onRestore: (d) => {
+      if (!d || typeof d !== 'object') return;
+      setDraft(d);
+      setActiveTemplateId(d.id || '');
+      setIsEditing(true);
+    },
+  });
 
   const handleSaveDraft = () => {
     if (!draft.title.trim()) {
@@ -247,6 +322,7 @@ export const ReportBuilderPanel: React.FC<ReportBuilderPanelProps> = ({
       setTemplates((prev) => [created, ...prev]);
       setActiveTemplateId(created.id);
       setDraft(created);
+      syncTemplateToServer(created);
       onToast?.('گزارش سفارشی جدید ذخیره شد.', 'success');
     } else {
       const updated: CustomReportTemplate = {
@@ -256,8 +332,10 @@ export const ReportBuilderPanel: React.FC<ReportBuilderPanelProps> = ({
       };
       setTemplates((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       setDraft(updated);
+      syncTemplateToServer(updated);
       onToast?.('تغییرات گزارش ذخیره شد.', 'success');
     }
+    clearReportSavedDraft();
     setIsEditing(false);
   };
 

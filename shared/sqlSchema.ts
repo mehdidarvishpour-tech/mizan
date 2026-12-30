@@ -26,7 +26,11 @@ export interface SqlCollectionTableDef {
     | 'networkEvents'
     | 'wordpressOrders'
     | 'reminders'
-    | 'documentCounters';
+    | 'documentCounters'
+    | 'pendingDeletions'
+    | 'userActivityLogs'
+    | 'invoiceReturns'
+    | 'reportTemplates';
   tableName: string;
   labelFa: string;
 }
@@ -47,6 +51,7 @@ export const SQL_COLLECTION_TABLES: readonly SqlCollectionTableDef[] = [
   { collectionKey: 'contacts', tableName: 'mizan_contacts', labelFa: 'اشخاص (مشتریان و تأمین‌کنندگان)' },
   { collectionKey: 'products', tableName: 'mizan_products', labelFa: 'کالاها و خدمات' },
   { collectionKey: 'invoices', tableName: 'mizan_invoices', labelFa: 'فاکتورهای فروش و خرید' },
+  { collectionKey: 'invoiceReturns', tableName: 'mizan_invoice_returns', labelFa: 'برگشت از فروش و خرید' },
   { collectionKey: 'transactions', tableName: 'mizan_transactions', labelFa: 'تراکنش‌های خزانه‌داری' },
   { collectionKey: 'stockMovements', tableName: 'mizan_stock_movements', labelFa: 'گردش انبار' },
   { collectionKey: 'cashierShifts', tableName: 'mizan_cashier_shifts', labelFa: 'شیفت‌های صندوقدار' },
@@ -55,6 +60,9 @@ export const SQL_COLLECTION_TABLES: readonly SqlCollectionTableDef[] = [
   { collectionKey: 'productionBoms', tableName: 'mizan_production_boms', labelFa: 'فرمول‌های ساخت (BOM)' },
   { collectionKey: 'productionOrders', tableName: 'mizan_production_orders', labelFa: 'دستورهای تولید صنعتی' },
   { collectionKey: 'invoiceAuditLogs', tableName: 'mizan_invoice_audit_logs', labelFa: 'لاگ تغییرات فاکتورها' },
+  { collectionKey: 'userActivityLogs', tableName: 'mizan_user_activity_logs', labelFa: 'مانیتورینگ عملکرد کاربران' },
+  { collectionKey: 'pendingDeletions', tableName: 'mizan_pending_deletions', labelFa: 'صف تأیید حذف دو‌مرحله‌ای' },
+  { collectionKey: 'reportTemplates', tableName: 'mizan_report_templates', labelFa: 'قالب‌های گزارش‌ساز سفارشی' },
   { collectionKey: 'networkEvents', tableName: 'mizan_network_events', labelFa: 'رویدادهای شبکه و کلاینت‌ها' },
   { collectionKey: 'wordpressOrders', tableName: 'mizan_wordpress_orders', labelFa: 'سفارشات فروشگاه وردپرس' },
   { collectionKey: 'reminders', tableName: 'mizan_reminders', labelFa: 'یادآوری‌ها و یادداشت‌ها' },

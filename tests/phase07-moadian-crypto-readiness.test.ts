@@ -15,6 +15,7 @@ import {
   runSqlReadinessDiagnostics,
   type SqlReadinessProbe,
 } from '../server/sqlReadinessService.ts';
+import { getLatestSchemaVersion } from '../server/sqlMigrations.ts';
 import {
   GENESIS_AUDIT_HASH,
   buildChainedAuditRecord,
@@ -105,7 +106,7 @@ test('runSqlReadinessDiagnostics reports offline, healthy v6 pass, and security 
     GENESIS_AUDIT_HASH
   );
   const healthyProbe: SqlReadinessProbe = {
-    async getSchemaVersion() { return 6; },
+    async getSchemaVersion() { return getLatestSchemaVersion(); },
     async getCurrentSqlLogin() { return 'mizan_app'; },
     async getEnabledTriggers() { return [...REQUIRED_SECURITY_TRIGGERS]; },
     async getMasterTables() { return ['companies', 'company_databases', 'master_audit_logs']; },

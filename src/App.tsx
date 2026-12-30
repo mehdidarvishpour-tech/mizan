@@ -23,6 +23,7 @@ import {
   GitBranch,
   Globe,
   GripVertical,
+  HelpCircle,
   Landmark,
   Layers,
   ListOrdered,
@@ -122,6 +123,7 @@ import { SecondaryDatabaseView } from './components/SecondaryDatabaseView';
 import { UserAuditMonitorView } from './components/UserAuditMonitorView';
 import { DeletionApprovalsView } from './components/DeletionApprovalsView';
 import { DocumentCartableView } from './components/DocumentCartableView';
+import { AppUserGuideView } from './components/AppUserGuideView';
 import {
   type AdminCommandEvent,
   type NetworkControlClientState,
@@ -135,6 +137,20 @@ import {
   WorkspaceTabsBar,
   type WorkspaceTabMeta,
 } from './components/WorkspaceTabsBar';
+import {
+  CrashRecoveryProvider,
+  TabKeyContext,
+  useCrashRecovery,
+} from './context/CrashRecoveryContext';
+import {
+  CrashRecoveryBanner,
+  CrashRecoveryModal,
+  TabCloseConfirmModal,
+} from './components/CrashRecoveryModal';
+import type {
+  RecoveredFormDraft,
+  RecoveredTabDescriptor,
+} from './utils/crashRecovery';
 
 interface NavItem {
   id: ViewTab;
@@ -151,6 +167,7 @@ const PRIMARY_NAV_ITEMS: NavItem[] = [
   { id: 'industry_modules', label: 'ماژول‌های تخصصی اصناف', icon: Store },
   { id: 'wordpress_store', label: 'فروشگاه اینترنتی وردپرس', icon: Globe },
   { id: 'bot_integration', label: 'ربات بله و تلگرام', icon: Bot },
+  { id: 'user_guide', label: 'راهنمای تصویری برنامه', icon: HelpCircle },
 ];
 
 const MASTER_DATA_ITEMS: NavItem[] = [
@@ -283,6 +300,7 @@ const PAGE_TITLES: Record<ViewTab, string> = {
   secondary_db: 'مدیریت بانک اطلاعاتی دوم (مالیاتی / اصلاحی) کاملاً مجزا از بانک اصلی',
   user_audit: 'مانیتورینگ عملکرد کاربران، ثبت عملیات و مقایسه تغییرات قبل و بعد',
   deletion_approvals: 'صف تأیید حذف دو‌مرحله‌ای (مرحله اول: حذف اولیه · مرحله دوم: حذف نهایی با تأیید مدیریت)',
+  user_guide: 'راهنمای تصویری و آموزش جامع تمام بخش‌های برنامه میزان',
 };
 
 const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
@@ -317,6 +335,7 @@ const TAB_META: Record<ViewTab, WorkspaceTabMeta> = {
   secondary_db: { label: 'بانک دوم', icon: Database },
   user_audit: { label: 'مانیتورینگ کاربران', icon: Eye },
   deletion_approvals: { label: 'تأیید حذف‌ها', icon: ShieldAlert },
+  user_guide: { label: 'راهنمای تصویری', icon: HelpCircle },
 };
 
 const OPEN_TABS_STORAGE_PREFIX = 'mizan_open_tabs_v2_';
@@ -385,6 +404,25 @@ const StoreWorkspace: React.FC = () => {
     activeDbMeta,
     switchToDatabase,
   } = useStore();
+  const {
+    dirtyTabKeys,
+    dirtyForms,
+    pendingRecovery,
+    savedDraftsCount,
+    recoveryModalOpen,
+    setRecoveryModalOpen,
+    syncSessionContext,
+    flushTabDrafts,
+    clearTabDrafts,
+    activateDraftRecoveryForSession,
+    dismissRecovery,
+    openRecoveryModalFromStoredDrafts,
+    markCleanExit,
+  } = useCrashRecovery();
+  const [tabCloseConfirm, setTabCloseConfirm] = useState<{
+    mode: 'single' | 'others';
+    tabsToClose: OpenWorkspaceTab[];
+  } | null>(null);
   const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
     loadActiveSession()
   );
@@ -618,27 +656,130 @@ const StoreWorkspace: React.FC = () => {
     [openTabEntry]
   );
 
+  const executeTabClose = useCallback(
+    (tabsToClose: OpenWorkspaceTab[], saveToTemp: boolean) => {
+      if (tabsToClose.length === 0) return;
+      const closeKeys = new Set(tabsToClose.map((t) => t.key));
+      let savedCount = 0;
+      for (const tab of tabsToClose) {
+        if (saveToTemp) {
+          savedCount += flushTabDrafts(tab.key);
+        } else {
+          clearTabDrafts(tab.key);
+        }
+      }
+      setOpenTabs((prev) => {
+        const remaining = prev.filter((t) => !closeKeys.has(t.key));
+        const next = remaining.length > 0 ? remaining : [prev[0] ?? makeDefaultTab('dashboard')];
+        if (closeKeys.has(activeTabKey)) {
+          const fallback = next[next.length - 1] ?? next[0];
+          if (fallback) setActiveTabKey(fallback.key);
+        }
+        return next;
+      });
+      if (savedCount > 0) {
+        notify(
+          `${toPersianDigits(savedCount)} فرم دارای تغییرات در حافظه موقت ذخیره شد و از نوار بازیابی قابل بازگشت است.`,
+          'info'
+        );
+      }
+    },
+    [activeTabKey, flushTabDrafts, clearTabDrafts, notify]
+  );
+
   const handleCloseTab = useCallback(
     (keyToClose: string) => {
       if (openTabs.length <= 1) return;
-      const idx = openTabs.findIndex((t) => t.key === keyToClose);
-      if (idx === -1) return;
-      const next = openTabs.filter((t) => t.key !== keyToClose);
-      setOpenTabs(next);
-      if (activeTabKey === keyToClose) {
-        const fallback = next[Math.min(idx, next.length - 1)] ?? next[0];
-        if (fallback) setActiveTabKey(fallback.key);
-      }
+      const target = openTabs.find((t) => t.key === keyToClose);
+      if (!target) return;
+      setTabCloseConfirm({
+        mode: 'single',
+        tabsToClose: [target],
+      });
     },
-    [openTabs, activeTabKey]
+    [openTabs]
   );
 
   const handleCloseOtherTabs = useCallback(() => {
-    setOpenTabs((prev) => {
-      const active = prev.find((t) => t.key === activeTabKey) ?? prev[0] ?? makeDefaultTab('dashboard');
-      return [active];
+    const others = openTabs.filter((t) => t.key !== activeTabEntry.key);
+    if (others.length === 0) return;
+    setTabCloseConfirm({
+      mode: 'others',
+      tabsToClose: others,
     });
-  }, [activeTabKey]);
+  }, [openTabs, activeTabEntry.key]);
+
+  const handleRestoreFromRecovery = useCallback(
+    (selectedDrafts: RecoveredFormDraft[], reopenTabs: RecoveredTabDescriptor[]) => {
+      if (!effectivePermissions) {
+        dismissRecovery(false);
+        return;
+      }
+      const tabMap = new Map<string, OpenWorkspaceTab>();
+      for (const existing of openTabs) {
+        tabMap.set(existing.key, existing);
+      }
+      for (const rt of reopenTabs) {
+        const view = rt.view as ViewTab;
+        if (!TAB_META[view] || !canAccessTab(view, effectivePermissions)) continue;
+        if (!tabMap.has(rt.key)) {
+          tabMap.set(rt.key, {
+            key: rt.key,
+            view,
+            label: rt.label || TAB_META[view].label,
+            reportCategory: rt.reportCategory as ReportCategory | undefined,
+            reportId: rt.reportId,
+            checkTab: rt.checkTab as CheckTabFilter | undefined,
+            settingsTab: rt.settingsTab as SettingsTab | undefined,
+            settingsJumpKey: rt.settingsJumpKey,
+          });
+        }
+      }
+      for (const d of selectedDrafts) {
+        const view = d.view as ViewTab;
+        if (!TAB_META[view] || !canAccessTab(view, effectivePermissions)) continue;
+        if (!tabMap.has(d.tabKey)) {
+          tabMap.set(d.tabKey, {
+            key: d.tabKey,
+            view,
+            label: TAB_META[view].label,
+          });
+        }
+      }
+      const nextTabs = Array.from(tabMap.values());
+      if (nextTabs.length > 0) {
+        setOpenTabs(nextTabs);
+        const focusKey =
+          selectedDrafts[0]?.tabKey && tabMap.has(selectedDrafts[0].tabKey)
+            ? selectedDrafts[0].tabKey
+            : pendingRecovery?.activeTabKey && tabMap.has(pendingRecovery.activeTabKey)
+              ? pendingRecovery.activeTabKey
+              : nextTabs[0].key;
+        setActiveTabKey(focusKey);
+      }
+      if (selectedDrafts.length > 0) {
+        // Activate draft hydration on the next tick so newly mounted tab views receive their snapshot
+        window.setTimeout(() => {
+          activateDraftRecoveryForSession(selectedDrafts);
+        }, 60);
+        notify(
+          `${toPersianDigits(selectedDrafts.length)} فرم ذخیره‌نشده از حافظه موقت بازیابی و باز شد.`,
+          'success'
+        );
+      } else if (reopenTabs.length > 0) {
+        notify('تب‌های باز نشست قبلی مجدداً بازگردانی شدند.', 'info');
+      }
+      dismissRecovery(false);
+    },
+    [
+      effectivePermissions,
+      openTabs,
+      pendingRecovery,
+      activateDraftRecoveryForSession,
+      dismissRecovery,
+      notify,
+    ]
+  );
 
   const handleReorderTabs = useCallback((fromKey: string, toKey: string) => {
     setOpenTabs((prev) => {
@@ -762,6 +903,37 @@ const StoreWorkspace: React.FC = () => {
       // ignore sessionStorage quota errors
     }
   }, [effectiveUser, hydratedTabsUserId, openTabs, activeTabKey]);
+
+  // Sync active user & open tabs to crash-recovery engine for sudden shutdown / freeze protection
+  useEffect(() => {
+    if (!effectiveUser) {
+      syncSessionContext(null, activeDbId, [], 'dashboard');
+      return;
+    }
+    if (hydratedTabsUserId !== effectiveUser.id) return;
+    syncSessionContext(
+      effectiveUser.id,
+      activeDbId,
+      openTabs.map((t) => ({
+        key: t.key,
+        view: t.view,
+        label: t.label,
+        reportCategory: t.reportCategory,
+        reportId: t.reportId,
+        checkTab: t.checkTab,
+        settingsTab: t.settingsTab,
+        settingsJumpKey: t.settingsJumpKey,
+      })),
+      activeTabEntry.key
+    );
+  }, [
+    effectiveUser,
+    activeDbId,
+    hydratedTabsUserId,
+    openTabs,
+    activeTabEntry.key,
+    syncSessionContext,
+  ]);
 
   // Ensure openTabs, activeTab and activeReportCategory remain inside allowed set when role changes
   useEffect(() => {
@@ -914,6 +1086,7 @@ const StoreWorkspace: React.FC = () => {
   };
 
   const handleLogout = useCallback(async () => {
+    markCleanExit();
     setLogoutWarning({ open: false, pendingCount: 0, rejectedCount: 0 });
     clearActiveSession();
     setAuthSession(null);
@@ -929,7 +1102,7 @@ const StoreWorkspace: React.FC = () => {
     } catch {
       // Ignore if not signed into Google
     }
-  }, []);
+  }, [markCleanExit]);
 
   const requestLogout = useCallback(async () => {
     try {
@@ -1998,6 +2171,20 @@ const StoreWorkspace: React.FC = () => {
             <LiveClockBadge variant="header" showDate />
             <button
               type="button"
+              onClick={() => navigateToTab('user_guide')}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                activeTab === 'user_guide'
+                  ? 'bg-teal-700 text-white border-teal-700'
+                  : 'bg-teal-50/80 text-teal-800 border-teal-200 hover:bg-teal-100'
+              }`}
+              title="راهنمای تصویری و آموزش تمام بخش‌های برنامه"
+              aria-label="راهنمای تصویری برنامه"
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">راهنمای تصویری</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setLayoutOverride(isMobileUserLayout ? 'desktop' : 'mobile')}
               className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg transition-colors whitespace-nowrap shrink-0"
               title={isMobileUserLayout ? 'تغییر به نمای سیستم (ویندوز)' : 'تغییر به نمای موبایل'}
@@ -2212,7 +2399,18 @@ const StoreWorkspace: React.FC = () => {
           onCloseOthers={handleCloseOtherTabs}
           onReorder={handleReorderTabs}
           isMobileLayout={isMobileUserLayout}
+          dirtyTabKeys={dirtyTabKeys}
         />
+
+        {!recoveryModalOpen && savedDraftsCount > 0 && (
+          <CrashRecoveryBanner
+            count={savedDraftsCount}
+            onOpenModal={() => {
+              if (pendingRecovery) setRecoveryModalOpen(true);
+              else openRecoveryModalFromStoredDrafts();
+            }}
+          />
+        )}
 
         {(() => {
           const pendingDelCount = pendingDeletions.filter((r) => r.status === 'pending_approval').length;
@@ -2342,6 +2540,14 @@ const StoreWorkspace: React.FC = () => {
                   <DocumentCartableView
                     onNavigate={navigateToTab}
                     isAdmin={effectiveIsAdmin}
+                  />
+                );
+                break;
+              case 'user_guide':
+                content = (
+                  <AppUserGuideView
+                    onNavigate={navigateToTab}
+                    permissions={effectivePermissions}
                   />
                 );
                 break;
@@ -2498,7 +2704,9 @@ const StoreWorkspace: React.FC = () => {
                 aria-hidden={!isTabVisible}
                 className={isTabVisible ? 'block' : 'hidden'}
               >
-                {content}
+                <TabKeyContext.Provider value={tabItem.key}>
+                  {content}
+                </TabKeyContext.Provider>
               </div>
             );
           })}
@@ -2909,6 +3117,35 @@ const StoreWorkspace: React.FC = () => {
           </div>
         </div>
       )}
+
+      {/* Confirm Save Before Closing Tab(s) when multiple tabs are open */}
+      <TabCloseConfirmModal
+        open={Boolean(tabCloseConfirm)}
+        mode={tabCloseConfirm?.mode ?? 'single'}
+        tabsToClose={tabCloseConfirm?.tabsToClose ?? []}
+        dirtyForms={dirtyForms}
+        onSaveAndClose={() => {
+          if (tabCloseConfirm) executeTabClose(tabCloseConfirm.tabsToClose, true);
+          setTabCloseConfirm(null);
+        }}
+        onDiscardAndClose={() => {
+          if (tabCloseConfirm) executeTabClose(tabCloseConfirm.tabsToClose, false);
+          setTabCloseConfirm(null);
+        }}
+        onCancel={() => setTabCloseConfirm(null)}
+      />
+
+      {/* Sudden Shutdown / Unsaved Drafts Crash Recovery Modal */}
+      <CrashRecoveryModal
+        open={recoveryModalOpen}
+        recovery={pendingRecovery}
+        onRestore={handleRestoreFromRecovery}
+        onKeepForLater={() => setRecoveryModalOpen(false)}
+        onDiscardAll={() => {
+          dismissRecovery(true);
+          notify('پیش‌نویس‌های حافظه موقت پاک‌سازی شدند.', 'info');
+        }}
+      />
     </div>
   );
 };
@@ -2916,7 +3153,9 @@ const StoreWorkspace: React.FC = () => {
 export function App() {
   return (
     <StoreProvider>
-      <StoreWorkspace />
+      <CrashRecoveryProvider>
+        <StoreWorkspace />
+      </CrashRecoveryProvider>
     </StoreProvider>
   );
 }

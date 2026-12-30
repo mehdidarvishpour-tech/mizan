@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { StoreState } from '../types/store';
 import { formatJalaliDate, formatNumber, formatToman, toPersianDigits } from '../utils/format';
+import { buildReportableTaxState } from '../utils/taxBooksEngine';
 import { JalaliDatePicker } from './JalaliDatePicker';
 
 type TaxTab =
@@ -100,11 +101,15 @@ const SEASON_LABELS: Record<SeasonKey, string> = {
 };
 
 export const TaxBooksPanel: React.FC<TaxBooksPanelProps> = ({
-  state,
+  state: rawState,
   onOpenInvoice,
   onOpenVoucher,
   onNotify,
 }) => {
+  const { state, stats: excludedStats } = useMemo(
+    () => buildReportableTaxState(rawState),
+    [rawState]
+  );
   const [activeTab, setActiveTab] = useState<TaxTab>('journal_book');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
@@ -115,6 +120,7 @@ export const TaxBooksPanel: React.FC<TaxBooksPanelProps> = ({
   const [expandedGeneralCode, setExpandedGeneralCode] = useState<string | null>(null);
 
   const settings = state.settings;
+  void excludedStats;
   const accountByCode = useMemo(() => {
     const m = new Map<string, { name: string; level: string }>();
     for (const acc of state.accounts) {

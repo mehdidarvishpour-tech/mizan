@@ -9,6 +9,12 @@ import {
   WAREHOUSE_TRANSFER_STATUS_LABELS,
   WAREHOUSE_TYPE_LABELS,
 } from './warehouse';
+import {
+  computeProductUnitCostByMethod,
+  resolveWarehouseValuationMethod,
+  VALUATION_METHOD_META,
+} from './inventoryValuation';
+import { getReportableStoreState, sumExactMoney } from './reportDataFilter';
 
 function diffDaysISO(fromISO: string, toISO: string): number {
   const a = new Date(`${fromISO.slice(0, 10)}T12:00:00Z`).getTime();
@@ -29,7 +35,8 @@ function uniqueOpts(values: (string | undefined | null)[]) {
   return out.sort((a, b) => a.label.localeCompare(b.label, 'fa'));
 }
 
-export function buildProductControlReports(state: StoreState): BuiltInReportDef[] {
+export function buildProductControlReports(rawState: StoreState): BuiltInReportDef[] {
+  const { state } = getReportableStoreState(rawState);
   const today = todayISODate();
   const branches = state.branches ?? [];
   const branchMap = new Map(branches.map((b) => [b.id, b]));
@@ -185,43 +192,54 @@ export function buildProductControlReports(state: StoreState): BuiltInReportDef[
     }
   }
 
-  const totalBuyCapital = state.products.reduce(
-    (s, p) => s + Math.max(0, p.stock) * p.purchasePrice,
-    0
-  );
+  const valuedByProduct = state.products.map((p) => {
+    const wh = resolveProductWarehouse(p, state.warehouses);
+    const br = wh?.branchId ? branchMap.get(wh.branchId) : undefined;
+    const method = resolveWarehouseValuationMethod(state.settings.inventoryConfig, wh?.id);
+    const valuedUnitCost = computeProductUnitCostByMethod(
+      p,
+      method,
+      state.invoices,
+      state.stockMovements
+    );
+    const buyValue = Math.max(0, p.stock) * valuedUnitCost;
+    const sellValue = Math.max(0, p.stock) * p.salePrice;
+    return { p, wh, br, method, valuedUnitCost, buyValue, sellValue };
+  });
+
+  const totalBuyCapital = sumExactMoney(valuedByProduct.map((x) => x.buyValue));
   const categories = uniqueOpts(state.products.map((p) => p.category || 'بدون دسته‌بندی'));
   const warehouseNames = uniqueOpts(state.warehouses.map((w) => w.name));
   const branchNames = uniqueOpts(branches.map((b) => b.name));
 
-  // 1. Valuation & Capital Share
-  const valuationRows: ReportRow[] = state.products.map((p) => {
-    const wh = resolveProductWarehouse(p, state.warehouses);
-    const br = wh?.branchId ? branchMap.get(wh.branchId) : undefined;
-    const buyValue = Math.max(0, p.stock) * p.purchasePrice;
-    const sellValue = Math.max(0, p.stock) * p.salePrice;
-    const expectedProfit = sellValue - buyValue;
-    const expectedMargin = sellValue > 0 ? (expectedProfit / sellValue) * 100 : 0;
-    const capitalShare = totalBuyCapital > 0 ? (buyValue / totalBuyCapital) * 100 : 0;
-    return {
-      __id: p.id,
-      __productId: p.id,
-      sku: p.sku,
-      barcode: p.barcode || '—',
-      name: p.name,
-      category: p.category || 'بدون دسته‌بندی',
-      branchName: br?.name ?? 'شعبه مرکزی',
-      warehouseName: wh?.name ?? '—',
-      unit: p.unit,
-      stock: p.stock,
-      purchasePrice: p.purchasePrice,
-      salePrice: p.salePrice,
-      buyValue,
-      sellValue,
-      expectedProfit,
-      expectedMargin,
-      capitalShare,
-    };
-  });
+  // 1. Valuation & Capital Share (honoring per-warehouse valuation method)
+  const valuationRows: ReportRow[] = valuedByProduct.map(
+    ({ p, wh, br, method, valuedUnitCost, buyValue, sellValue }) => {
+      const expectedProfit = sellValue - buyValue;
+      const expectedMargin = sellValue > 0 ? (expectedProfit / sellValue) * 100 : 0;
+      const capitalShare = totalBuyCapital > 0 ? (buyValue / totalBuyCapital) * 100 : 0;
+      return {
+        __id: p.id,
+        __productId: p.id,
+        sku: p.sku,
+        barcode: p.barcode || '—',
+        name: p.name,
+        category: p.category || 'بدون دسته‌بندی',
+        branchName: br?.name ?? 'شعبه مرکزی',
+        warehouseName: wh?.name ?? '—',
+        valuationMethod: VALUATION_METHOD_META[method].shortLabel,
+        unit: p.unit,
+        stock: p.stock,
+        purchasePrice: valuedUnitCost,
+        salePrice: p.salePrice,
+        buyValue,
+        sellValue,
+        expectedProfit,
+        expectedMargin,
+        capitalShare,
+      };
+    }
+  );
 
   // 2. Reorder, Shortage & Overstock Control
   const reorderRows: ReportRow[] = state.products.map((p) => {
@@ -475,9 +493,10 @@ export function buildProductControlReports(state: StoreState): BuiltInReportDef[
         { key: 'category', label: 'دسته‌بندی', type: 'text' },
         { key: 'branchName', label: 'شعبه', type: 'text' },
         { key: 'warehouseName', label: 'انبار', type: 'text' },
+        { key: 'valuationMethod', label: 'روش قیمت‌گذاری', type: 'text' },
         { key: 'stock', label: 'موجودی', type: 'number', summable: true },
         { key: 'unit', label: 'واحد', type: 'text' },
-        { key: 'purchasePrice', label: 'فی خرید', type: 'currency' },
+        { key: 'purchasePrice', label: 'فی تمام‌شده (روش انبار)', type: 'currency' },
         { key: 'salePrice', label: 'فی فروش', type: 'currency' },
         { key: 'buyValue', label: 'ارزش خرید', type: 'currency', summable: true },
         { key: 'sellValue', label: 'ارزش فروش', type: 'currency', summable: true },

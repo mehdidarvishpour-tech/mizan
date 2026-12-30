@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Barcode, Layers, ImagePlus, Plus, Trash2, X } from 'lucide-react';
 import type {
   CustomerTier,
@@ -20,6 +20,7 @@ import {
 import { compressImageToDataUrl } from '../utils/restaurant';
 import { Modal } from './Modal';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 
 type EditorTab = 'general' | 'units_location' | 'variants' | 'barcodes' | 'pricing' | 'tax';
 
@@ -58,6 +59,7 @@ interface ProductEditorModalProps {
   suggestedSku: string;
   initialBarcode?: string;
   onSave: (data: Omit<Product, 'id' | 'createdAt'>, existingId: string | null) => void;
+  onRequestReopen?: () => void;
 }
 
 const SwitchRow: React.FC<{
@@ -96,6 +98,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
   suggestedSku,
   initialBarcode,
   onSave,
+  onRequestReopen,
 }) => {
   const { state } = useStore();
   const [tab, setTab] = useState<EditorTab>('general');
@@ -369,6 +372,132 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
     setRuleNote('');
   };
 
+  const productDraftPayload = useMemo(
+    () => ({
+      editingProductId: editingProduct?.id ?? null,
+      tab,
+      sku,
+      barcode,
+      name,
+      category,
+      subCategory,
+      isActive,
+      isWeighted,
+      pluCode,
+      imageUrl,
+      notes,
+      unit,
+      majorUnit,
+      unitConversionRatio,
+      stock,
+      minStock,
+      warehouseNumber,
+      aisleNumber,
+      shelfNumber,
+      trackSerial,
+      trackSizeColor,
+      sizes,
+      colors,
+      variantStocks,
+      serialNumbers,
+      alternateBarcodes,
+      purchasePrice,
+      salePrice,
+      priceRules,
+      isTaxable,
+      taxRate,
+      taxProductId,
+    }),
+    [
+      editingProduct,
+      tab,
+      sku,
+      barcode,
+      name,
+      category,
+      subCategory,
+      isActive,
+      isWeighted,
+      pluCode,
+      imageUrl,
+      notes,
+      unit,
+      majorUnit,
+      unitConversionRatio,
+      stock,
+      minStock,
+      warehouseNumber,
+      aisleNumber,
+      shelfNumber,
+      trackSerial,
+      trackSizeColor,
+      sizes,
+      colors,
+      variantStocks,
+      serialNumbers,
+      alternateBarcodes,
+      purchasePrice,
+      salePrice,
+      priceRules,
+      isTaxable,
+      taxRate,
+      taxProductId,
+    ]
+  );
+
+  const { clearSavedDraft: clearProductSavedDraft } = useFormCrashDraft<typeof productDraftPayload>({
+    formId: 'product_editor_form',
+    view: 'inventory',
+    label: 'فرم تعریف/ویرایش کالا',
+    summary: name.trim() || sku.trim() || barcode.trim() || undefined,
+    isDirty:
+      open &&
+      (name.trim().length > 0 ||
+        barcode.trim().length > 0 ||
+        salePrice.trim().length > 0 ||
+        purchasePrice.trim().length > 0 ||
+        notes.trim().length > 0 ||
+        Boolean(editingProduct)),
+    data: productDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setTab(d.tab ?? 'general');
+      setSku(d.sku || '');
+      setBarcode(d.barcode || '');
+      setName(d.name || '');
+      setCategory(d.category || 'عمومی');
+      setSubCategory(d.subCategory || '');
+      setIsActive(d.isActive ?? true);
+      setIsWeighted(Boolean(d.isWeighted));
+      setPluCode(d.pluCode || '');
+      setImageUrl(d.imageUrl || '');
+      setNotes(d.notes || '');
+      setUnit(d.unit ?? 'عدد');
+      setMajorUnit(d.majorUnit ?? 'کارتن');
+      setUnitConversionRatio(d.unitConversionRatio || '1');
+      setStock(d.stock || '0');
+      setMinStock(d.minStock || '5');
+      setWarehouseNumber(d.warehouseNumber || 'انبار ۱');
+      setAisleNumber(d.aisleNumber || '');
+      setShelfNumber(d.shelfNumber || '');
+      setTrackSerial(Boolean(d.trackSerial));
+      setTrackSizeColor(Boolean(d.trackSizeColor));
+      setSizes(Array.isArray(d.sizes) ? d.sizes : []);
+      setColors(Array.isArray(d.colors) ? d.colors : []);
+      setVariantStocks(Array.isArray(d.variantStocks) ? d.variantStocks : []);
+      setSerialNumbers(Array.isArray(d.serialNumbers) ? d.serialNumbers : []);
+      setAlternateBarcodes(Array.isArray(d.alternateBarcodes) ? d.alternateBarcodes : []);
+      setPurchasePrice(d.purchasePrice || '');
+      setSalePrice(d.salePrice || '');
+      setPriceRules(Array.isArray(d.priceRules) ? d.priceRules : []);
+      setIsTaxable(d.isTaxable ?? true);
+      setTaxRate(typeof d.taxRate === 'number' ? d.taxRate : 10);
+      setTaxProductId(d.taxProductId || '');
+      setError('');
+      onRequestReopen?.();
+    },
+  });
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
@@ -430,6 +559,7 @@ export const ProductEditorModal: React.FC<ProductEditorModalProps> = ({
       },
       editingProduct?.id ?? null
     );
+    clearProductSavedDraft();
     onClose();
   };
 

@@ -19,6 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   Branch,
   Warehouse,
@@ -452,6 +453,167 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
     });
   }, [allStockEntries, stockSearch, stockLocFilter, stockBranchFilter, branches]);
 
+  const whDraftPayload = useMemo(
+    () => ({
+      editingWarehouseId: editingWarehouse?.id ?? null,
+      code,
+      name,
+      type,
+      branchId,
+      manager,
+      phone,
+      address,
+      isActive,
+      isDefault,
+      notes,
+      seedStandardLocations,
+    }),
+    [editingWarehouse, code, name, type, branchId, manager, phone, address, isActive, isDefault, notes, seedStandardLocations]
+  );
+
+  const { clearSavedDraft: clearWhSavedDraft } = useFormCrashDraft<typeof whDraftPayload>({
+    formId: 'warehouse_form',
+    view: 'warehouses',
+    label: 'فرم تعریف/ویرایش انبار',
+    summary: name.trim() || code.trim() || undefined,
+    isDirty: whModalOpen && (name.trim().length > 0 || code.trim().length > 0 || address.trim().length > 0 || notes.trim().length > 0 || Boolean(editingWarehouse)),
+    data: whDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      const existing = d.editingWarehouseId ? state.warehouses.find((w) => w.id === d.editingWarehouseId) ?? null : null;
+      setEditingWarehouse(existing);
+      setCode(d.code || '');
+      setName(d.name || '');
+      setType(d.type ?? 'branch');
+      setBranchId(d.branchId || '');
+      setManager(d.manager || '');
+      setPhone(d.phone || '');
+      setAddress(d.address || '');
+      setIsActive(d.isActive ?? true);
+      setIsDefault(Boolean(d.isDefault));
+      setNotes(d.notes || '');
+      setSeedStandardLocations(d.seedStandardLocations ?? true);
+      setWhFormError('');
+      setWhModalOpen(true);
+    },
+  });
+
+  const branchDraftPayload = useMemo(
+    () => ({
+      editingBranchId: editingBranch?.id ?? null,
+      brCode,
+      brName,
+      brManager,
+      brPhone,
+      brAddress,
+      brIsActive,
+      brIsMain,
+      brNotes,
+    }),
+    [editingBranch, brCode, brName, brManager, brPhone, brAddress, brIsActive, brIsMain, brNotes]
+  );
+
+  const { clearSavedDraft: clearBranchSavedDraft } = useFormCrashDraft<typeof branchDraftPayload>({
+    formId: 'branch_form',
+    view: 'warehouses',
+    label: 'فرم تعریف/ویرایش شعبه',
+    summary: brName.trim() || brCode.trim() || undefined,
+    isDirty: branchModalOpen && (brName.trim().length > 0 || brCode.trim().length > 0 || brAddress.trim().length > 0 || brNotes.trim().length > 0 || Boolean(editingBranch)),
+    data: branchDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      const existing = d.editingBranchId ? branches.find((b) => b.id === d.editingBranchId) ?? null : null;
+      setEditingBranch(existing);
+      setBrCode(d.brCode || '');
+      setBrName(d.brName || '');
+      setBrManager(d.brManager || '');
+      setBrPhone(d.brPhone || '');
+      setBrAddress(d.brAddress || '');
+      setBrIsActive(d.brIsActive ?? true);
+      setBrIsMain(Boolean(d.brIsMain));
+      setBrNotes(d.brNotes || '');
+      setBranchFormError('');
+      setBranchModalOpen(true);
+    },
+  });
+
+  const locDraftPayload = useMemo(
+    () => ({
+      locManagerWhId,
+      editingLocId: editingLoc?.id ?? null,
+      locCode,
+      locName,
+      locType,
+      locNotes,
+    }),
+    [locManagerWhId, editingLoc, locCode, locName, locType, locNotes]
+  );
+
+  const { clearSavedDraft: clearLocSavedDraft } = useFormCrashDraft<typeof locDraftPayload>({
+    formId: 'warehouse_location_form',
+    view: 'warehouses',
+    label: 'فرم لوکیشن انبار',
+    summary: locName.trim() || locCode.trim() || undefined,
+    isDirty: Boolean(locManagerWhId) && (locName.trim().length > 0 || locCode.trim().length > 0 || locNotes.trim().length > 0),
+    data: locDraftPayload,
+    onRestore: (d) => {
+      if (!d || !d.locManagerWhId) return;
+      setLocManagerWhId(d.locManagerWhId);
+      const wh = state.warehouses.find((w) => w.id === d.locManagerWhId);
+      const existing = d.editingLocId ? wh?.locations?.find((l) => l.id === d.editingLocId) ?? null : null;
+      setEditingLoc(existing);
+      setLocCode(d.locCode || '');
+      setLocName(d.locName || '');
+      setLocType(d.locType ?? 'waste');
+      setLocNotes(d.locNotes || '');
+      setLocFormError('');
+    },
+  });
+
+  const trfDraftPayload = useMemo(
+    () => ({
+      trfDate,
+      trfFromWhId,
+      trfFromLocId,
+      trfToWhId,
+      trfToLocId,
+      trfReason,
+      trfStatus,
+      trfItems,
+      trfAffectsStock,
+      trfCreateJournal,
+      trfDriver,
+      trfNotes,
+    }),
+    [trfDate, trfFromWhId, trfFromLocId, trfToWhId, trfToLocId, trfReason, trfStatus, trfItems, trfAffectsStock, trfCreateJournal, trfDriver, trfNotes]
+  );
+
+  const { clearSavedDraft: clearTrfSavedDraft } = useFormCrashDraft<typeof trfDraftPayload>({
+    formId: 'warehouse_transfer_form',
+    view: 'warehouses',
+    label: 'فرم حواله انتقال بین انبارها',
+    summary: trfItems.length > 0 ? `${toPersianDigits(trfItems.length)} قلم کالا` : trfNotes.trim().slice(0, 30) || undefined,
+    isDirty: transferModalOpen && (trfItems.length > 0 || trfDriver.trim().length > 0 || trfNotes.trim().length > 0),
+    data: trfDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setTrfDate(d.trfDate || todayISODate());
+      setTrfFromWhId(d.trfFromWhId || '');
+      setTrfFromLocId(d.trfFromLocId || '');
+      setTrfToWhId(d.trfToWhId || '');
+      setTrfToLocId(d.trfToLocId || '');
+      setTrfReason(d.trfReason ?? 'restock');
+      setTrfStatus(d.trfStatus ?? 'completed');
+      setTrfItems(Array.isArray(d.trfItems) ? d.trfItems : []);
+      setTrfAffectsStock(Boolean(d.trfAffectsStock));
+      setTrfCreateJournal(d.trfCreateJournal ?? true);
+      setTrfDriver(d.trfDriver || '');
+      setTrfNotes(d.trfNotes || '');
+      setTrfError('');
+      setTransferModalOpen(true);
+    },
+  });
+
   const handleWhSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setWhFormError('');
@@ -481,6 +643,7 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
       setWhFormError(result.error ?? 'خطا در ثبت اطلاعات انبار.');
       return;
     }
+    clearWhSavedDraft();
     setWhModalOpen(false);
   };
 
@@ -504,6 +667,7 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
       setBranchFormError(result.error ?? 'خطا در ثبت اطلاعات شعبه.');
       return;
     }
+    clearBranchSavedDraft();
     setBranchModalOpen(false);
   };
 
@@ -536,6 +700,7 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
         return;
       }
     }
+    clearLocSavedDraft();
     setLocCode('');
     setLocName('');
     setLocNotes('');
@@ -583,6 +748,7 @@ export const WarehousesView: React.FC<WarehousesViewProps> = ({
       setTrfError(res.error ?? 'خطا در ثبت حواله انتقال.');
       return;
     }
+    clearTrfSavedDraft();
     setTransferModalOpen(false);
     setActiveTab('transfers');
   };

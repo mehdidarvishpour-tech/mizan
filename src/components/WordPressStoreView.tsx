@@ -15,6 +15,7 @@ import {
   ReceiptText,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type { WordPressOrderRecord, WordPressStoreConfig } from '../types/store';
 import { formatJalaliDate, formatNumber, formatToman, todayISODate, toPersianDigits } from '../utils/format';
 
@@ -85,6 +86,19 @@ export const WordPressStoreView: React.FC = () => {
   const [orderStatusFilter, setOrderStatusFilter] = useState('any');
   const [isFetchingOrders, setIsFetchingOrders] = useState(false);
   const [importingOrderId, setImportingOrderId] = useState<number | null>(null);
+
+  // NOTE: Intentionally excludes consumerKey / consumerSecret so API credentials are NEVER persisted to localStorage.
+  useFormCrashDraft<{ siteUrl: string }>({
+    formId: 'wordpress_site_url_form',
+    view: 'wordpress_store',
+    label: 'آدرس فروشگاه ووکامرس',
+    summary: siteUrl.trim() || undefined,
+    isDirty: siteUrl.trim() !== (cfg.siteUrl ?? '').trim() && siteUrl.trim().length > 0,
+    data: { siteUrl },
+    onRestore: (d) => {
+      if (d && typeof d.siteUrl === 'string') setSiteUrl(d.siteUrl);
+    },
+  });
 
   const saveConfig = (patch: Partial<WordPressStoreConfig>) => {
     updateSettings({

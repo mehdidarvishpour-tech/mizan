@@ -24,6 +24,7 @@ import {
   Wallet,
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
+import { useFormCrashDraft } from '../context/CrashRecoveryContext';
 import type {
   InventoryVoucher,
   Invoice,
@@ -187,6 +188,42 @@ export const DocumentFlowControlView: React.FC<DocumentFlowControlViewProps> = (
     }
   };
 
+  const reversalDraftPayload = useMemo(
+    () => ({
+      targetInvoiceId: reversalTarget?.invoice?.id ?? null,
+      targetJournalId: reversalTarget?.journalVouchers[0]?.id ?? null,
+      reversalMode,
+      reversalReason,
+      reversalDate,
+      adjustLines,
+    }),
+    [reversalTarget, reversalMode, reversalReason, reversalDate, adjustLines]
+  );
+
+  const { clearSavedDraft: clearReversalDraft } = useFormCrashDraft<typeof reversalDraftPayload>({
+    formId: 'document_reversal_form',
+    view: 'document_flow',
+    label: 'فرم سند اصلاحی / معکوس',
+    summary: reversalReason.trim().slice(0, 32) || undefined,
+    isDirty: Boolean(reversalTarget) && reversalReason.trim().length > 0,
+    data: reversalDraftPayload,
+    onRestore: (d) => {
+      if (!d) return;
+      setReversalMode(d.reversalMode ?? 'reverse_invoice');
+      setReversalReason(d.reversalReason || '');
+      setReversalDate(d.reversalDate || todayISODate());
+      if (Array.isArray(d.adjustLines)) setAdjustLines(d.adjustLines);
+      if (d.targetInvoiceId || d.targetJournalId) {
+        const matched = chains.find(
+          (c) =>
+            (d.targetInvoiceId && c.invoice?.id === d.targetInvoiceId) ||
+            (d.targetJournalId && c.journalVouchers.some((v) => v.id === d.targetJournalId))
+        );
+        if (matched) setReversalTarget(matched);
+      }
+    },
+  });
+
   const handleSubmitReversal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!reversalTarget) return;
@@ -286,6 +323,7 @@ export const DocumentFlowControlView: React.FC<DocumentFlowControlViewProps> = (
         return;
       }
       const newNumber = data.newDocumentNumber || data.newJournalVoucherNumber || undefined;
+      clearReversalDraft();
       setReversalSuccess({
         message: 'سند رسمی بدون تغییر یا حذف سند اصلی ثبت شد و در زنجیره ممیزی قرار گرفت.',
         number: newNumber,
