@@ -116,10 +116,60 @@ import {
   canUserAccessDraftType,
 } from './shared/botTypes.ts';
 
+import { createDefaultReportEngine } from './server/reporting/index.ts';
+import {
+  MssqlAccountingConfigService,
+  MssqlAdvancedControlStore,
+  ReconciliationManager,
+  RuleVersioningManager,
+  buildControlDashboardSummary,
+  buildDefaultOperationRules,
+  buildFiscalPeriodClosingAndOpening,
+  buildLedgerReportsFromPosted,
+  compareSimulationMethods,
+  createDefaultAccountingPostingEngine,
+  diffRuleVersions,
+  getModuleIntegrationMatrix,
+  previewOperationRule,
+  reconcileAllControlAccounts,
+  runAdvancedReconciliation,
+  simulateAccountingPosting,
+  validateOperationRuleBeforeActivation,
+  type PostingStatus,
+  type ReconciliationStatus,
+  type SavedSimulationScenario,
+  type SourceModule,
+} from './server/accounting/index.ts';
+
 const errorLogService = new ErrorLogService({
   getPool: () => getActiveSqlPool(),
   sqlLib: sql,
 });
+
+const reportEngine = createDefaultReportEngine({
+  getPool: () => getActiveSqlPool(),
+  sqlLib: sql,
+  errorLogService,
+});
+
+const accountingPostingEngine = createDefaultAccountingPostingEngine({
+  getPool: () => getActiveSqlPool(),
+  sqlLib: sql,
+  errorLogService,
+});
+
+const accountingConfigService = new MssqlAccountingConfigService(
+  () => getActiveSqlPool(),
+  sql
+);
+
+const advancedControlStore = new MssqlAdvancedControlStore(
+  () => getActiveSqlPool(),
+  sql
+);
+
+const ruleVersioningManager = new RuleVersioningManager();
+const reconciliationManager = new ReconciliationManager();
 
 const botStore = new BotStore();
 const botManager = new BotManager({
@@ -1500,7 +1550,930 @@ app.get('/api/reports/exact-financial-summary', requireMizanAuth, async (req: Au
   }
 });
 
+// ==================== Centralized Report Engine (PROMPT 04) ====================
+
+app.get('/api/reports/engine/registry', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser) {
+    res.status(401).json({ ok: false, code: 'UNAUTHENTICATED', error: 'ابتدا وارد حساب کاربری شوید.', reports: [] });
+    return;
+  }
+  const reports = reportEngine.listAccessibleReports(req.mizanUser);
+  res.json({ ok: true, total: reports.length, reports });
+});
+
+app.post('/api/reports/engine/:reportId/execute', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser) {
+    res.status(401).json({ ok: false, code: 'UNAUTHENTICATED', error: 'ابتدا وارد حساب کاربری شوید.' });
+    return;
+  }
+  const result = await reportEngine.execute(
+    req.mizanUser,
+    String(req.params.reportId || ''),
+    req.body && typeof req.body === 'object' ? req.body : {}
+  );
+  if (!result.ok) {
+    res.status(result.status).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+// ==================== Centralized Accounting Posting Engine (PROMPT 05) ====================
+
+const ALLOWED_SOURCE_MODULES = new Set<SourceModule>([
+  'purchases',
+  'sales',
+  'receipts',
+  'payments',
+  'contacts',
+  'inventory',
+]);
+
+const ALLOWED_POSTING_STATUSES = new Set<PostingStatus>([
+  'unposted',
+  'pending_posting',
+  'posted',
+  'failed',
+  'reversed',
+]);
+
+function canManageAccountingPosting(user: PublicUserDto): boolean {
+  return (
+    user.isAdmin ||
+    hasPermission(user, 'accounting_coding') ||
+    hasPermission(user, 'reports_profit')
+  );
+}
+
+app.post('/api/accounting/posting/preview', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: 'مجوز پیش‌نمایش سند حسابداری مرکزی را ندارید.',
+    });
+    return;
+  }
+  const body = req.body;
+  if (!body || typeof body !== 'object' || !ALLOWED_SOURCE_MODULES.has(body.sourceModule)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_SOURCE_MODULE',
+      error: 'ماژول مبدأ سند نامعتبر است.',
+    });
+    return;
+  }
+  if (!body.sourceDocumentId || typeof body.sourceDocumentId !== 'string') {
+    res.status(400).json({
+      ok: false,
+      code: 'MISSING_DOCUMENT_ID',
+      error: 'شناسه سند مبدأ الزامی است.',
+    });
+    return;
+  }
+  try {
+    const entry = accountingPostingEngine.preview(body);
+    res.json({ ok: true, entry });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      code: 'PREVIEW_VALIDATION_ERROR',
+      error: err instanceof Error ? err.message : 'خطا در تولید پیش‌نمایش سند حسابداری.',
+    });
+  }
+});
+
+app.post('/api/accounting/posting/execute', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: 'مجوز ثبت سند حسابداری مرکزی را ندارید.',
+    });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = req.body;
+  if (!body || typeof body !== 'object' || !ALLOWED_SOURCE_MODULES.has(body.sourceModule)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_SOURCE_MODULE',
+      error: 'ماژول مبدأ سند نامعتبر است.',
+    });
+    return;
+  }
+  if (!body.sourceDocumentId || typeof body.sourceDocumentId !== 'string') {
+    res.status(400).json({
+      ok: false,
+      code: 'MISSING_DOCUMENT_ID',
+      error: 'شناسه سند مبدأ الزامی است.',
+    });
+    return;
+  }
+  if (!body.postingDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(body.postingDate))) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_POSTING_DATE',
+      error: 'تاریخ ثبت سند باید با قالب YYYY-MM-DD ارسال شود.',
+    });
+    return;
+  }
+
+  try {
+    const result = await accountingPostingEngine.post({
+      ...body,
+      actorUserId: req.mizanUser.id,
+      actorName: req.mizanUser.fullName,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      code: 'ACCOUNTING_POSTING_ERROR',
+      error: err instanceof Error ? err.message : 'خطا در اجرای ثبت سند حسابداری مرکزی.',
+    });
+  }
+});
+
+app.post('/api/accounting/posting/reverse', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: 'مجوز برگشت (معکوس‌سازی) سند حسابداری مرکزی را ندارید.',
+    });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+    });
+    return;
+  }
+  const body = req.body;
+  if (!body || typeof body !== 'object' || !ALLOWED_SOURCE_MODULES.has(body.sourceModule)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_SOURCE_MODULE',
+      error: 'ماژول مبدأ سند نامعتبر است.',
+    });
+    return;
+  }
+  if (!body.sourceDocumentId || typeof body.sourceDocumentId !== 'string') {
+    res.status(400).json({
+      ok: false,
+      code: 'MISSING_DOCUMENT_ID',
+      error: 'شناسه سند مبدأ الزامی است.',
+    });
+    return;
+  }
+  if (!body.reversalDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(body.reversalDate))) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_REVERSAL_DATE',
+      error: 'تاریخ سند معکوس باید با قالب YYYY-MM-DD ارسال شود.',
+    });
+    return;
+  }
+  const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+  if (!reason) {
+    res.status(400).json({
+      ok: false,
+      code: 'MISSING_REASON',
+      error: 'ثبت دلیل برگشت سند الزامی است.',
+    });
+    return;
+  }
+
+  try {
+    const headerCompanyId = typeof req.headers['x-mizan-company-id'] === 'string' ? req.headers['x-mizan-company-id'].trim() : '';
+    const expectedCompanyId = typeof body.companyId === 'string' && body.companyId.trim() ? body.companyId.trim() : headerCompanyId || null;
+    const result = await accountingPostingEngine.reverse({
+      sourceModule: body.sourceModule,
+      sourceDocumentId: body.sourceDocumentId,
+      ruleVersion: typeof body.ruleVersion === 'string' ? body.ruleVersion : undefined,
+      reversalDate: String(body.reversalDate),
+      reason,
+      expectedCompanyId,
+      actorUserId: req.mizanUser.id,
+      actorName: req.mizanUser.fullName,
+    });
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      code: 'ACCOUNTING_REVERSE_ERROR',
+      error: err instanceof Error ? err.message : 'خطا در برگشت سند حسابداری مرکزی.',
+    });
+  }
+});
+
+app.get('/api/accounting/source-references', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({
+      ok: false,
+      code: 'FORBIDDEN',
+      error: 'مجوز مشاهده جدول کنترل ارجاعات حسابداری را ندارید.',
+      items: [],
+    });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({
+      ok: false,
+      code: 'SQL_UNAVAILABLE',
+      error: 'اتصال SQL Server برقرار نیست.',
+      items: [],
+    });
+    return;
+  }
+
+  const rawModule = typeof req.query.sourceModule === 'string' ? req.query.sourceModule.trim() : '';
+  const rawStatus = typeof req.query.postingStatus === 'string' ? req.query.postingStatus.trim() : '';
+  const rawLimit = Number(req.query.limit ?? 100);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.trunc(rawLimit), 1), 500) : 100;
+
+  if (rawModule && !ALLOWED_SOURCE_MODULES.has(rawModule as SourceModule)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_SOURCE_MODULE',
+      error: 'فیلتر ماژول نامعتبر است.',
+      items: [],
+    });
+    return;
+  }
+  if (rawStatus && !ALLOWED_POSTING_STATUSES.has(rawStatus as PostingStatus)) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_POSTING_STATUS',
+      error: 'فیلتر وضعیت ثبت حسابداری نامعتبر است.',
+      items: [],
+    });
+    return;
+  }
+
+  try {
+    const headerCompanyId = typeof req.headers['x-mizan-company-id'] === 'string' ? req.headers['x-mizan-company-id'].trim() : '';
+    const rawCompany = typeof req.query.companyId === 'string' && req.query.companyId.trim() ? req.query.companyId.trim() : headerCompanyId;
+    const items = await accountingPostingEngine.listSourceReferences({
+      sourceModule: rawModule ? (rawModule as SourceModule) : undefined,
+      postingStatus: rawStatus ? (rawStatus as PostingStatus) : undefined,
+      companyId: rawCompany || undefined,
+      limit,
+    });
+    res.json({ ok: true, total: items.length, items });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      code: 'SOURCE_REFERENCES_ERROR',
+      error: err instanceof Error ? err.message : 'خطا در بازیابی ارجاعات حسابداری.',
+      items: [],
+    });
+  }
+});
+
+// ==================== Accounting Configuration Management Panel (PROMPT 07) ====================
+
+app.get('/api/accounting/config/general', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز دسترسی به تنظیمات موتور حسابداری را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const companyId = typeof req.query.companyId === 'string' && req.query.companyId.trim() ? req.query.companyId.trim() : 'default';
+    const branchId = typeof req.query.branchId === 'string' && req.query.branchId.trim() ? req.query.branchId.trim() : 'default';
+    const config = await accountingConfigService.getGeneralConfig(companyId, branchId);
+    res.json({ ok: true, config });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در بازیابی تنظیمات عمومی.' });
+  }
+});
+
+app.put('/api/accounting/config/general', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ویرایش تنظیمات موتور حسابداری را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const saved = await accountingConfigService.saveGeneralConfig(req.body, req.mizanUser.fullName);
+    res.json({ ok: true, config: saved });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ذخیره تنظیمات عمومی.' });
+  }
+});
+
+app.get('/api/accounting/config/accounts', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده کدینگ حسابداری را ندارید.', accounts: [] });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.', accounts: [] });
+    return;
+  }
+  try {
+    const accounts = await accountingConfigService.listAccounts();
+    res.json({ ok: true, accounts });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در بازیابی حساب‌ها.', accounts: [] });
+  }
+});
+
+app.post('/api/accounting/config/accounts', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ایجاد حساب جدید را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const { code, name, level, category, nature, parentId, isActive, description } = req.body ?? {};
+    if (!code || !name) {
+      res.status(400).json({ ok: false, error: 'کد و نام حساب الزامی است.' });
+      return;
+    }
+    const created = await accountingConfigService.createAccount(
+      { code: String(code), name: String(name), level: Number(level || 1), category: String(category || 'asset'), nature: String(nature || 'both'), parentId: parentId || null, isActive: isActive !== false, description: description ? String(description) : '' },
+      req.mizanUser.fullName
+    );
+    res.json({ ok: true, account: created });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ایجاد حساب.' });
+  }
+});
+
+app.put('/api/accounting/config/accounts/:id', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ویرایش حساب را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const { name, nature, description } = req.body ?? {};
+    if (!name) {
+      res.status(400).json({ ok: false, error: 'نام حساب الزامی است.' });
+      return;
+    }
+    await accountingConfigService.updateAccount(String(req.params.id), { name: String(name), nature: nature ? String(nature) : undefined, description: description ? String(description) : '' }, req.mizanUser.fullName);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ویرایش حساب.' });
+  }
+});
+
+app.post('/api/accounting/config/accounts/:id/toggle', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز تغییر وضعیت حساب را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const { isActive, reason } = req.body ?? {};
+    await accountingConfigService.toggleAccountActive(String(req.params.id), Boolean(isActive), String(reason || ''), req.mizanUser.fullName);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در تغییر وضعیت حساب.' });
+  }
+});
+
+app.get('/api/accounting/config/rules', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده الگوهای عملیات را ندارید.', rules: [] });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.json({ ok: true, offlineFallback: true, rules: buildDefaultOperationRules() });
+    return;
+  }
+  try {
+    const rules = await accountingConfigService.listOperationRules();
+    res.json({ ok: true, offlineFallback: false, rules: rules.length ? rules : buildDefaultOperationRules() });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در بازیابی الگوهای عملیات.', rules: [] });
+  }
+});
+
+app.post('/api/accounting/config/rules', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ذخیره الگوهای عملیات را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست؛ برای ذخیره دائمی الگو باید به دیتابیس متصل شوید.' });
+    return;
+  }
+  try {
+    const saved = await accountingConfigService.saveOperationRule(req.body, req.mizanUser.fullName);
+    res.json({ ok: true, rule: saved });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ذخیره الگوی عملیات.' });
+  }
+});
+
+app.post('/api/accounting/config/rules/validate', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز تست و اعتبارسنجی الگو را ندارید.' });
+    return;
+  }
+  try {
+    const { rule, accounts: clientAccounts, existingRules: clientRules } = req.body ?? {};
+    const pool = getActiveSqlPool();
+    const accounts = pool ? await accountingConfigService.listAccounts().catch(() => clientAccounts || []) : (clientAccounts || []);
+    const existingRules = pool ? await accountingConfigService.listOperationRules().catch(() => clientRules || []) : (clientRules || []);
+    const report = validateOperationRuleBeforeActivation({ rule, existingRules, accounts });
+    res.json({ ok: true, report });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در اعتبارسنجی الگو.' });
+  }
+});
+
+app.post('/api/accounting/config/rules/preview', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز پیش‌نمایش الگوی سند را ندارید.' });
+    return;
+  }
+  try {
+    const { rule, vars, accounts } = req.body ?? {};
+    const accMap = new Map<string, { name: string; isActive: boolean }>(
+      Array.isArray(accounts)
+        ? accounts.map((a: { code: string; name: string; isActive?: boolean }) => [String(a.code), { name: String(a.name), isActive: a.isActive !== false }])
+        : []
+    );
+    const preview = previewOperationRule({ rule, vars, accountsByCode: accMap });
+    res.json({ ok: true, preview });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در پیش‌نمایش الگو.' });
+  }
+});
+
+app.get('/api/accounting/config/versions', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده تاریخچه نسخه‌ها را ندارید.', versions: [] });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.', versions: [] });
+    return;
+  }
+  try {
+    const versions = await accountingConfigService.listVersions(Number(req.query.limit ?? 100));
+    res.json({ ok: true, versions });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در بازیابی نسخه‌ها.', versions: [] });
+  }
+});
+
+app.get('/api/accounting/config/status-dashboard', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده داشبورد وضعیت موتور حسابداری را ندارید.' });
+    return;
+  }
+  const pool = getActiveSqlPool();
+  if (!pool) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const dashboard = await accountingConfigService.getStatusDashboard();
+    res.json({ ok: true, dashboard });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در محاسبه آمار داشبورد وضعیت.' });
+  }
+});
+
+// ==================== Production Readiness & Finalization (PROMPT 08) ====================
+
+app.get('/api/accounting/readiness/modules', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده وضعیت یکپارچگی ماژول‌ها را ندارید.' });
+    return;
+  }
+  const modules = getModuleIntegrationMatrix();
+  res.json({
+    ok: true,
+    allConnected: modules.every((m) => m.connectedToCentralEngine),
+    total: modules.length,
+    modules,
+  });
+});
+
+app.post('/api/accounting/readiness/reconcile-controls', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز اجرای کنترل حساب‌های کنترلی را ندارید.' });
+    return;
+  }
+  try {
+    const report = reconcileAllControlAccounts(req.body ?? {});
+    res.json({ ok: true, report });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در مغایرت‌گیری حساب‌های کنترلی.' });
+  }
+});
+
+app.post('/api/accounting/readiness/period-closing-preview', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز پیش‌نمایش سند اختتامیه و افتتاحیه را ندارید.' });
+    return;
+  }
+  try {
+    const result = buildFiscalPeriodClosingAndOpening(req.body);
+    res.status(result.ok ? 200 : 400).json(result);
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در محاسبه اسناد اختتامیه و افتتاحیه.' });
+  }
+});
+
+app.post('/api/accounting/readiness/ledgers', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده دفاتر و صورت‌های مالی را ندارید.' });
+    return;
+  }
+  try {
+    const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+    const ledgers = buildLedgerReportsFromPosted(entries);
+    res.json({ ok: true, ...ledgers });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در تولید دفاتر و صورت‌های مالی.' });
+  }
+});
+
+// ==================== Advanced Accounting Control & Audit (PROMPT 09) ====================
+
+function canApproveFinancialControls(user: PublicUserDto): boolean {
+  return user.isAdmin || hasPermission(user, 'reports_profit');
+}
+
+app.post('/api/accounting/control/simulate', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز اجرای شبیه‌ساز سند حسابداری را ندارید.' });
+    return;
+  }
+  try {
+    const body = req.body ?? {};
+    if (!body.sourceModule || !ALLOWED_SOURCE_MODULES.has(body.sourceModule)) {
+      res.status(400).json({ ok: false, error: 'ماژول عملیاتی نامعتبر است.' });
+      return;
+    }
+    const accountsArr = Array.isArray(body.accounts) ? body.accounts : [];
+    const lookup = new Map<string, { name: string; isActive: boolean }>(
+      accountsArr.map((a: { code: string; name: string; isActive?: boolean }) => [
+        String(a.code),
+        { name: String(a.name), isActive: a.isActive !== false },
+      ])
+    );
+    const result = simulateAccountingPosting(body, lookup.size > 0 ? lookup : undefined);
+    res.status(result.ok ? 200 : 400).json({ ok: result.ok, result });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در شبیه‌سازی سند.' });
+  }
+});
+
+app.post('/api/accounting/control/simulate/compare', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مقایسه روش‌های حسابداری را ندارید.' });
+    return;
+  }
+  try {
+    const body = req.body ?? {};
+    if (!body.sourceModule || !ALLOWED_SOURCE_MODULES.has(body.sourceModule)) {
+      res.status(400).json({ ok: false, error: 'ماژول عملیاتی نامعتبر است.' });
+      return;
+    }
+    const accountsArr = Array.isArray(body.accounts) ? body.accounts : [];
+    const lookup = new Map<string, { name: string; isActive: boolean }>(
+      accountsArr.map((a: { code: string; name: string; isActive?: boolean }) => [
+        String(a.code),
+        { name: String(a.name), isActive: a.isActive !== false },
+      ])
+    );
+    const comparison = compareSimulationMethods(body, lookup.size > 0 ? lookup : undefined);
+    res.json({ ok: true, comparison });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در مقایسه روش‌های موجودی.' });
+  }
+});
+
+app.get('/api/accounting/control/scenarios', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده سناریوهای آزمایشی را ندارید.', scenarios: [] });
+    return;
+  }
+  if (!getActiveSqlPool()) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.', scenarios: [] });
+    return;
+  }
+  try {
+    const scenarios = await advancedControlStore.listScenarios(Number(req.query.limit ?? 50));
+    res.json({ ok: true, scenarios });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در بازیابی سناریوها.', scenarios: [] });
+  }
+});
+
+app.post('/api/accounting/control/scenarios', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ذخیره سناریوی آزمایشی را ندارید.' });
+    return;
+  }
+  if (!getActiveSqlPool()) {
+    res.status(503).json({ ok: false, code: 'SQL_UNAVAILABLE', error: 'اتصال SQL Server برقرار نیست.' });
+    return;
+  }
+  try {
+    const body = req.body ?? {};
+    const title = String(body.title || '').trim();
+    if (!title || !body.input || !body.result) {
+      res.status(400).json({ ok: false, error: 'عنوان، ورودی و خروجی شبیه‌سازی برای ذخیره سناریو الزامی است.' });
+      return;
+    }
+    const scenario: SavedSimulationScenario = {
+      id: `SIMSC-${crypto.randomUUID().slice(0, 8)}`,
+      companyId: String(body.input.companyId || 'default'),
+      branchId: String(body.input.branchId || 'default'),
+      fiscalPeriodId: body.input.fiscalPeriodId ? String(body.input.fiscalPeriodId) : null,
+      title,
+      sourceModule: body.input.sourceModule,
+      operationCode: String(body.input.operation || 'unknown'),
+      inventoryMethod: body.input.inventoryMethod === 'periodic' ? 'periodic' : 'perpetual',
+      costingMethod: body.input.costingMethod || 'weighted_avg',
+      input: body.input,
+      result: body.result,
+      ruleVersion: String(body.result.ruleVersion || 'unknown'),
+      createdBy: req.mizanUser.fullName,
+      createdAt: new Date().toISOString(),
+    };
+    const saved = await advancedControlStore.saveScenario(scenario);
+    res.json({ ok: true, scenario: saved });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ذخیره سناریو.' });
+  }
+});
+
+app.get('/api/accounting/control/rule-versions', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده نسخه‌های قوانین را ندارید.' });
+    return;
+  }
+  const companyId = typeof req.query.companyId === 'string' && req.query.companyId.trim() ? req.query.companyId.trim() : undefined;
+  const ruleCode = typeof req.query.ruleCode === 'string' && req.query.ruleCode.trim() ? req.query.ruleCode.trim() : undefined;
+  const versions = ruleVersioningManager.list(companyId, ruleCode);
+  const history = ruleVersioningManager.buildChangeHistoryReport(companyId);
+  res.json({ ok: true, versions, history });
+});
+
+app.post('/api/accounting/control/rule-versions/diff', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مقایسه نسخه‌های قانون را ندارید.' });
+    return;
+  }
+  const { previousVersion, nextVersion } = req.body ?? {};
+  if (!nextVersion) {
+    res.status(400).json({ ok: false, error: 'نسخه جدید برای مقایسه الزامی است.' });
+    return;
+  }
+  const diff = diffRuleVersions(previousVersion ?? null, nextVersion);
+  res.json({ ok: true, diff });
+});
+
+app.post('/api/accounting/control/rule-versions', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز ایجاد نسخه جدید قانون را ندارید.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const result = ruleVersioningManager.createNewVersion({
+    ...body,
+    createdBy: req.mizanUser.fullName,
+    approverIsFinancialManager: canApproveFinancialControls(req.mizanUser),
+    approvedBy: canApproveFinancialControls(req.mizanUser) ? req.mizanUser.fullName : undefined,
+    accounts: Array.isArray(body.accounts) ? body.accounts : [],
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/accounting/control/rule-versions/:id/approve', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canApproveFinancialControls(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'تأیید و فعال‌سازی نسخه قانون نیازمند مجوز مدیر مالی است.' });
+    return;
+  }
+  const result = ruleVersioningManager.approveVersion({
+    ruleId: String(req.params.id),
+    approvedBy: req.mizanUser.fullName,
+    isFinancialManager: true,
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/accounting/control/rule-versions/:id/rollback', requireMizanAuth, (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canApproveFinancialControls(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'بازگردانی نسخه قانون نیازمند مجوز مدیر مالی است.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const result = ruleVersioningManager.rollbackToVersion({
+    targetVersionId: String(req.params.id),
+    effectiveFrom: String(body.effectiveFrom || new Date().toISOString().slice(0, 10)),
+    reason: String(body.reason || 'بازگردانی کنترل‌شده به نسخه پیشین'),
+    actorName: req.mizanUser.fullName,
+    isFinancialManager: true,
+    accounts: Array.isArray(body.accounts) ? body.accounts : [],
+  });
+  res.status(result.ok ? 200 : 400).json(result);
+});
+
+app.post('/api/accounting/control/reconcile/run', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز اجرای مغایرت‌گیری را ندارید.' });
+    return;
+  }
+  try {
+    const results = runAdvancedReconciliation(req.body ?? {});
+    const memSaved = reconciliationManager.recordBatch(results);
+    let persisted = false;
+    let sqlStats: { inserted: number; duplicates: number } | null = null;
+    if (getActiveSqlPool()) {
+      sqlStats = await advancedControlStore.saveReconciliationResults(results).catch(() => null);
+      persisted = Boolean(sqlStats);
+    }
+    res.json({
+      ok: true,
+      persisted,
+      duplicateCount: sqlStats ? sqlStats.duplicates : memSaved.duplicates.length,
+      insertedCount: sqlStats ? sqlStats.inserted : memSaved.saved.length,
+      results,
+    });
+  } catch (err) {
+    res.status(400).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در اجرای مغایرت‌گیری.' });
+  }
+});
+
+app.get('/api/accounting/control/reconcile/results', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده نتایج مغایرت‌گیری را ندارید.', results: [] });
+    return;
+  }
+  const filters = {
+    companyId: typeof req.query.companyId === 'string' && req.query.companyId.trim() ? req.query.companyId.trim() : undefined,
+    branchId: typeof req.query.branchId === 'string' && req.query.branchId.trim() ? req.query.branchId.trim() : undefined,
+    accountSearch: typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined,
+    status: typeof req.query.status === 'string' && req.query.status.trim() ? (req.query.status.trim() as ReconciliationStatus) : undefined,
+  };
+  try {
+    if (getActiveSqlPool()) {
+      const results = await advancedControlStore.listReconciliationResults(filters);
+      res.json({ ok: true, persisted: true, results });
+      return;
+    }
+    const results = reconciliationManager.list(filters);
+    res.json({ ok: true, persisted: false, results });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در بازیابی مغایرت‌ها.', results: [] });
+  }
+});
+
+app.post('/api/accounting/control/reconcile/:id/resolve', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز بررسی یا اصلاح مغایرت را ندارید.' });
+    return;
+  }
+  const body = req.body ?? {};
+  const resolutionType = body.resolutionType as 'adjusting_entry' | 'source_corrected' | 'timing_difference_accepted' | 'note_only';
+  const note = String(body.note || '').trim();
+  const explicitlyApproved = body.explicitlyApproved === true;
+  const hasApprovalPermission = canApproveFinancialControls(req.mizanUser);
+
+  if (getActiveSqlPool()) {
+    try {
+      const sqlResult = await advancedControlStore.resolveReconciliation({
+        reconciliationId: String(req.params.id),
+        resolutionType,
+        note,
+        actorName: req.mizanUser.fullName,
+        explicitlyApproved,
+        hasApprovalPermission,
+      });
+      res.status(sqlResult.ok ? 200 : sqlResult.errorCode === 'APPROVAL_REQUIRED' ? 403 : 409).json(sqlResult);
+      return;
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : 'خطا در ثبت اصلاح مغایرت.' });
+      return;
+    }
+  }
+
+  const memResult = reconciliationManager.resolve({
+    reconciliationId: String(req.params.id),
+    resolutionType,
+    note,
+    actorName: req.mizanUser.fullName,
+    explicitlyApproved,
+    hasApprovalPermission,
+  });
+  res.status(memResult.ok ? 200 : memResult.errorCode === 'APPROVAL_REQUIRED' ? 403 : 409).json(memResult);
+});
+
+app.get('/api/accounting/control/dashboard', requireMizanAuth, async (req: AuthedRequest, res) => {
+  if (!req.mizanUser || !canManageAccountingPosting(req.mizanUser)) {
+    res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'مجوز مشاهده داشبورد کنترل مدیریت را ندارید.' });
+    return;
+  }
+  const companyId = typeof req.query.companyId === 'string' && req.query.companyId.trim() ? req.query.companyId.trim() : undefined;
+  const branchId = typeof req.query.branchId === 'string' && req.query.branchId.trim() ? req.query.branchId.trim() : undefined;
+  const fiscalPeriodId = typeof req.query.fiscalPeriodId === 'string' && req.query.fiscalPeriodId.trim() ? req.query.fiscalPeriodId.trim() : undefined;
+
+  let simulatedOperationsCount = 0;
+  let activeRulesCount = buildDefaultOperationRules().filter((r) => r.status === 'active').length;
+  let failedVouchersCount = 0;
+  let unmappedOperationsCount = 0;
+  let reconciliations = reconciliationManager.list({ companyId, branchId });
+
+  if (getActiveSqlPool()) {
+    try {
+      const [cfgDash, scenarios, sqlRecons] = await Promise.all([
+        accountingConfigService.getStatusDashboard().catch(() => null),
+        advancedControlStore.listScenarios(200).catch(() => []),
+        advancedControlStore.listReconciliationResults({ companyId, branchId }).catch(() => []),
+      ]);
+      if (cfgDash) {
+        activeRulesCount = cfgDash.totalActiveRulesCount;
+        failedVouchersCount = cfgDash.failedCount;
+        unmappedOperationsCount = cfgDash.missingRuleOperationsCount;
+      }
+      simulatedOperationsCount = scenarios.filter(
+        (s) =>
+          (!companyId || s.companyId === companyId) &&
+          (!branchId || s.branchId === branchId) &&
+          (!fiscalPeriodId || s.fiscalPeriodId === fiscalPeriodId)
+      ).length;
+      if (sqlRecons.length > 0) reconciliations = sqlRecons;
+    } catch {
+      // Keep offline metrics if SQL tables are not yet migrated
+    }
+  }
+
+  const newRuleVersionsCount = ruleVersioningManager.list(companyId).length;
+  const summary = buildControlDashboardSummary({
+    companyId,
+    branchId,
+    fiscalPeriodId,
+    simulatedOperationsCount,
+    activeRulesCount,
+    newRuleVersionsCount,
+    failedVouchersCount,
+    unmappedOperationsCount,
+    reconciliations,
+  });
+  res.json({ ok: true, summary });
+});
+
 // ==================== Shared Report Builder Templates (SQL-backed) ====================
+
+const ALLOWED_TEMPLATE_DATA_SOURCES = new Set([
+  'invoices',
+  'invoice_items',
+  'contacts',
+  'products',
+  'transactions',
+  'checks',
+  'journal_lines',
+  'stock_movements',
+]);
 
 app.get('/api/reports/templates', requireMizanAuth, async (req: AuthedRequest, res) => {
   if (!req.mizanUser || !canAccessExactReports(req.mizanUser)) {
@@ -1545,6 +2518,18 @@ app.get('/api/reports/templates', requireMizanAuth, async (req: AuthedRequest, r
       .filter(Boolean);
     res.json({ ok: true, templates });
   } catch (err) {
+    void errorLogService
+      .recordError(
+        {
+          code: 'UNKNOWN_ERROR',
+          stage: 'خواندن قالب‌های گزارش‌ساز',
+          cause: err instanceof Error ? err.message : 'خطا در خواندن قالب‌های گزارش‌ساز.',
+          userId: req.mizanUser.id,
+          userName: req.mizanUser.fullName,
+        },
+        'server'
+      )
+      .catch(() => {});
     res.status(500).json({
       ok: false,
       error: err instanceof Error ? err.message : 'خطا در خواندن قالب‌های گزارش‌ساز.',
@@ -1572,7 +2557,23 @@ app.post('/api/reports/templates', requireMizanAuth, async (req: AuthedRequest, 
     res.status(400).json({ ok: false, error: 'شناسه، عنوان و منبع داده قالب گزارش الزامی است.' });
     return;
   }
+  if (!ALLOWED_TEMPLATE_DATA_SOURCES.has(dataSource)) {
+    res.status(400).json({ ok: false, code: 'INVALID_DATA_SOURCE', error: 'منبع داده انتخاب‌شده برای قالب گزارش مجاز نیست.' });
+    return;
+  }
   try {
+    // Enforce owner or admin check when overwriting an existing template
+    const existingReq = pool.request();
+    existingReq.input('checkId', sql.NVarChar(64), id.slice(0, 64));
+    const existingRes = await existingReq.query(`SELECT owner_user_id FROM dbo.report_templates WHERE id = @checkId;`);
+    if (existingRes.recordset.length > 0) {
+      const ownerId = String(existingRes.recordset[0]?.owner_user_id ?? '');
+      if (ownerId && ownerId !== req.mizanUser.id && !req.mizanUser.isAdmin) {
+        res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'فقط سازنده قالب یا مدیر سیستم مجاز به ویرایش این قالب است.' });
+        return;
+      }
+    }
+
     const configJson = JSON.stringify(body);
     const q = pool.request();
     q.input('id', sql.NVarChar(64), id.slice(0, 64));
@@ -1606,6 +2607,19 @@ app.post('/api/reports/templates', requireMizanAuth, async (req: AuthedRequest, 
     `).catch(() => {});
     res.json({ ok: true, id });
   } catch (err) {
+    void errorLogService
+      .recordError(
+        {
+          code: 'UNKNOWN_ERROR',
+          stage: 'ذخیره قالب گزارش‌ساز',
+          cause: err instanceof Error ? err.message : 'خطا در ذخیره قالب گزارش‌ساز.',
+          userId: req.mizanUser.id,
+          userName: req.mizanUser.fullName,
+          documentId: id.slice(0, 64),
+        },
+        'server'
+      )
+      .catch(() => {});
     res.status(500).json({
       ok: false,
       error: err instanceof Error ? err.message : 'خطا در ذخیره قالب گزارش‌ساز.',
@@ -1629,6 +2643,17 @@ app.delete('/api/reports/templates/:id', requireMizanAuth, async (req: AuthedReq
     return;
   }
   try {
+    const existingReq = pool.request();
+    existingReq.input('checkId', sql.NVarChar(64), id.slice(0, 64));
+    const existingRes = await existingReq.query(`SELECT owner_user_id FROM dbo.report_templates WHERE id = @checkId;`);
+    if (existingRes.recordset.length > 0) {
+      const ownerId = String(existingRes.recordset[0]?.owner_user_id ?? '');
+      if (ownerId && ownerId !== req.mizanUser.id && !req.mizanUser.isAdmin) {
+        res.status(403).json({ ok: false, code: 'FORBIDDEN', error: 'فقط سازنده قالب یا مدیر سیستم مجاز به حذف این قالب است.' });
+        return;
+      }
+    }
+
     const q = pool.request();
     q.input('id', sql.NVarChar(64), id.slice(0, 64));
     await q.query(`DELETE FROM dbo.report_templates WHERE id = @id;`);
@@ -1643,6 +2668,19 @@ app.delete('/api/reports/templates/:id', requireMizanAuth, async (req: AuthedReq
     `).catch(() => {});
     res.json({ ok: true });
   } catch (err) {
+    void errorLogService
+      .recordError(
+        {
+          code: 'UNKNOWN_ERROR',
+          stage: 'حذف قالب گزارش‌ساز',
+          cause: err instanceof Error ? err.message : 'خطا در حذف قالب گزارش‌ساز.',
+          userId: req.mizanUser.id,
+          userName: req.mizanUser.fullName,
+          documentId: id.slice(0, 64),
+        },
+        'server'
+      )
+      .catch(() => {});
     res.status(500).json({
       ok: false,
       error: err instanceof Error ? err.message : 'خطا در حذف قالب گزارش‌ساز.',

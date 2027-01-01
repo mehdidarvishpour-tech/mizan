@@ -1,8 +1,10 @@
+import { Decimal } from '../../shared/decimal';
 import type {
   Contact,
   ContactLedgerRow,
   ContactRole,
   Invoice,
+  InvoiceReturn,
   PaymentMethod,
   Product,
   StockMovement,
@@ -186,35 +188,52 @@ export function getMovementTypeLabel(type: StockMovementType): string {
 export function computeContactBalance(
   contact: Contact,
   invoices: Invoice[],
-  transactions: Transaction[]
+  transactions: Transaction[],
+  invoiceReturns?: InvoiceReturn[]
 ): number {
-  let balance = contact.openingBalance;
+  let balance = Decimal.from(contact.openingBalance || 0);
 
   for (const inv of invoices) {
     if (inv.contactId !== contact.id) continue;
+    const amt = Decimal.from(inv.totalAmount || 0);
     if (inv.type === 'sale') {
-      balance += inv.totalAmount;
+      balance = balance.add(amt);
     } else {
-      balance -= inv.totalAmount;
+      balance = balance.sub(amt);
     }
   }
 
   for (const tx of transactions) {
     if (tx.contactId !== contact.id) continue;
+    const amt = Decimal.from(tx.amount || 0);
     if (tx.type === 'receipt') {
-      balance -= tx.amount;
+      balance = balance.sub(amt);
     } else {
-      balance += tx.amount;
+      balance = balance.add(amt);
     }
   }
 
-  return balance;
+  if (invoiceReturns && invoiceReturns.length > 0) {
+    for (const ret of invoiceReturns) {
+      if (ret.contactId !== contact.id) continue;
+      const amt = Decimal.from(ret.totalAmount || 0);
+      // Sale return reduces receivable; purchase return reduces payable
+      if (ret.type === 'sale_return') {
+        balance = balance.sub(amt);
+      } else {
+        balance = balance.add(amt);
+      }
+    }
+  }
+
+  return Number(balance.round(0, 'HALF_UP').toString());
 }
 
 export function computeContactLedger(
   contact: Contact,
   invoices: Invoice[],
-  transactions: Transaction[]
+  transactions: Transaction[],
+  invoiceReturns?: InvoiceReturn[]
 ): ContactLedgerRow[] {
   interface RawEntry {
     id: string;
@@ -290,14 +309,41 @@ export function computeContactLedger(
     }
   }
 
+  if (invoiceReturns && invoiceReturns.length > 0) {
+    for (const ret of invoiceReturns) {
+      if (ret.contactId !== contact.id) continue;
+      if (ret.type === 'sale_return') {
+        entries.push({
+          id: `ret-${ret.id}`,
+          date: ret.date,
+          createdAt: ret.createdAt || `${ret.date}T00:00:00Z`,
+          reference: ret.returnNumber,
+          description: `برگشت از فروش (مرجع: ${ret.sourceInvoiceNumber})`,
+          debit: 0,
+          credit: ret.totalAmount,
+        });
+      } else {
+        entries.push({
+          id: `ret-${ret.id}`,
+          date: ret.date,
+          createdAt: ret.createdAt || `${ret.date}T00:00:00Z`,
+          reference: ret.returnNumber,
+          description: `برگشت از خرید (مرجع: ${ret.sourceInvoiceNumber})`,
+          debit: ret.totalAmount,
+          credit: 0,
+        });
+      }
+    }
+  }
+
   entries.sort((a, b) => {
     if (a.date !== b.date) return a.date.localeCompare(b.date);
     return a.createdAt.localeCompare(b.createdAt);
   });
 
-  let running = 0;
+  let running = Decimal.ZERO;
   return entries.map((e) => {
-    running += e.debit - e.credit;
+    running = running.add(Decimal.from(e.debit || 0)).sub(Decimal.from(e.credit || 0));
     return {
       id: e.id,
       date: e.date,
@@ -305,7 +351,7 @@ export function computeContactLedger(
       description: e.description,
       debit: e.debit,
       credit: e.credit,
-      runningBalance: running,
+      runningBalance: Number(running.round(0, 'HALF_UP').toString()),
     };
   });
 }

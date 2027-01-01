@@ -470,7 +470,19 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
     this.sqlLib = sqlLib;
   }
 
+  private async hasPendingDeletionsTable(): Promise<boolean> {
+    try {
+      const checkRes = await this.pool.request().query(`
+        SELECT CASE WHEN OBJECT_ID(N'dbo.pending_deletions', N'U') IS NOT NULL THEN 1 ELSE 0 END AS has_tbl;
+      `);
+      return Number(checkRes.recordset?.[0]?.has_tbl) === 1;
+    } catch {
+      return false;
+    }
+  }
+
   async loadJournalLines(dateFrom?: string, dateTo?: string): Promise<RawJournalLineForReport[]> {
+    const hasPending = await this.hasPendingDeletionsTable();
     const req = this.pool.request();
     const clauses: string[] = [];
     if (dateFrom) {
@@ -480,6 +492,11 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
     if (dateTo) {
       req.input('dateTo', this.sqlLib.Date, new Date(`${dateTo}T00:00:00.000Z`));
       clauses.push('v.voucher_date <= @dateTo');
+    }
+    if (hasPending) {
+      clauses.push(
+        `NOT EXISTS (SELECT 1 FROM dbo.pending_deletions pd WHERE pd.status = N'pending_approval' AND pd.entity_type = N'journal_voucher' AND pd.entity_id = v.id)`
+      );
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await req.query(`
@@ -508,6 +525,7 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
   }
 
   async loadInvoices(dateFrom?: string, dateTo?: string): Promise<RawInvoiceForVatReport[]> {
+    const hasPending = await this.hasPendingDeletionsTable();
     const req = this.pool.request();
     const clauses: string[] = [];
     if (dateFrom) {
@@ -517,6 +535,11 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
     if (dateTo) {
       req.input('dateTo', this.sqlLib.Date, new Date(`${dateTo}T00:00:00.000Z`));
       clauses.push('invoice_date <= @dateTo');
+    }
+    if (hasPending) {
+      clauses.push(
+        `NOT EXISTS (SELECT 1 FROM dbo.pending_deletions pd WHERE pd.status = N'pending_approval' AND pd.entity_type = N'invoice' AND pd.entity_id = dbo.invoices.id)`
+      );
     }
     const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await req.query(`
@@ -553,6 +576,33 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
 
   async loadAccountCategories(): Promise<Map<string, ReportAccountCategory>> {
     const map = new Map<string, ReportAccountCategory>();
+    const valid = new Set<ReportAccountCategory>(['asset', 'liability', 'equity', 'revenue', 'expense']);
+    const normalizeCode = (raw: string) =>
+      raw.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776)).trim();
+
+    // 1. Prefer normalized relational dbo.accounts (Migration v8)
+    try {
+      const checkRel = await this.pool.request().query(`
+        SELECT CASE WHEN OBJECT_ID(N'dbo.accounts', N'U') IS NOT NULL THEN 1 ELSE 0 END AS has_tbl;
+      `);
+      if (Number(checkRel.recordset?.[0]?.has_tbl) === 1) {
+        const res = await this.pool.request().query(`
+          SELECT code, category FROM dbo.accounts WHERE is_active = 1;
+        `);
+        for (const row of res.recordset as Array<{ code?: string; category?: string }>) {
+          const code = String(row.code ?? '').trim();
+          const cat = String(row.category ?? '').trim() as ReportAccountCategory;
+          if (code && valid.has(cat)) {
+            map.set(code, cat);
+            map.set(normalizeCode(code), cat);
+          }
+        }
+      }
+    } catch {
+      // safe fallback below
+    }
+
+    // 2. Supplement any missing codes from dbo.mizan_accounts JSON mirror
     try {
       const checkRes = await this.pool.request().query(`
         SELECT CASE WHEN OBJECT_ID(N'dbo.mizan_accounts', N'U') IS NOT NULL THEN 1 ELSE 0 END AS has_tbl;
@@ -562,16 +612,15 @@ export class MssqlExactReportDataSource implements ExactReportDataSource {
       const res = await this.pool.request().query(`
         SELECT payload FROM dbo.mizan_accounts;
       `);
-      const valid = new Set<ReportAccountCategory>(['asset', 'liability', 'equity', 'revenue', 'expense']);
       for (const row of res.recordset as Array<{ payload?: string }>) {
         if (!row.payload) continue;
         try {
           const acc = JSON.parse(row.payload) as { code?: string; category?: string };
           const code = String(acc.code ?? '').trim();
           const cat = String(acc.category ?? '').trim() as ReportAccountCategory;
-          if (code && valid.has(cat)) {
+          if (code && valid.has(cat) && !map.has(code)) {
             map.set(code, cat);
-            map.set(code.replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 1776)), cat);
+            map.set(normalizeCode(code), cat);
           }
         } catch {
           // ignore malformed row

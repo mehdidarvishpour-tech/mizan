@@ -1354,6 +1354,241 @@ export const SQL_MIGRATIONS: SqlMigrationDefinition[] = [
       END;');`,
     ],
   },
+  {
+    version: 9,
+    name: '009_accounting_source_references',
+    description:
+      'ایجاد جدول کنترل اتصال ماژول‌های عملیاتی به موتور حسابداری مرکزی (AccountingSourceReferences) با رهگیری وضعیت ثبت، نسخه قانون، تعداد تلاش مجدد و متن خطا',
+    statements: [
+      `IF OBJECT_ID(N'dbo.AccountingSourceReferences', N'U') IS NULL
+      CREATE TABLE dbo.AccountingSourceReferences (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        SourceModule NVARCHAR(40) NOT NULL,
+        SourceDocumentID NVARCHAR(64) NOT NULL,
+        AccountingDocumentID NVARCHAR(64) NULL,
+        CompanyID NVARCHAR(64) NULL,
+        BranchID NVARCHAR(64) NULL,
+        PostingStatus NVARCHAR(24) NOT NULL DEFAULT N'unposted',
+        PostingDate DATE NULL,
+        RuleVersion NVARCHAR(32) NOT NULL DEFAULT N'2027.01-v1',
+        RetryCount INT NOT NULL DEFAULT 0,
+        ErrorMessage NVARCHAR(1000) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_AccountingSourceRef UNIQUE (SourceModule, SourceDocumentID, RuleVersion),
+        CONSTRAINT CK_AccountingSourceRef_Module CHECK (SourceModule IN (N'purchases', N'sales', N'receipts', N'payments', N'contacts', N'inventory')),
+        CONSTRAINT CK_AccountingSourceRef_Status CHECK (PostingStatus IN (N'unposted', N'pending_posting', N'posted', N'failed', N'reversed')),
+        CONSTRAINT CK_AccountingSourceRef_Retry CHECK (RetryCount >= 0),
+        CONSTRAINT FK_AccountingSourceRef_Voucher FOREIGN KEY (AccountingDocumentID) REFERENCES dbo.journal_vouchers(id)
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_AccountingSourceRef_Status' AND object_id = OBJECT_ID(N'dbo.AccountingSourceReferences'))
+      CREATE INDEX IX_AccountingSourceRef_Status ON dbo.AccountingSourceReferences(PostingStatus, SourceModule, updated_at DESC);`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_AccountingSourceRef_Voucher' AND object_id = OBJECT_ID(N'dbo.AccountingSourceReferences'))
+      CREATE INDEX IX_AccountingSourceRef_Voucher ON dbo.AccountingSourceReferences(AccountingDocumentID) WHERE AccountingDocumentID IS NOT NULL;`,
+    ],
+  },
+  {
+    version: 10,
+    name: '010_accounting_configuration_panel',
+    description:
+      'ایجاد جداول مدیریت پیکربندی موتور حسابداری: تنظیمات عمومی، الگوهای عملیات چندردیفی و تاریخچه نسخه‌ها',
+    statements: [
+      `IF OBJECT_ID(N'dbo.accounting_engine_config', N'U') IS NULL
+      CREATE TABLE dbo.accounting_engine_config (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id NVARCHAR(64) NOT NULL DEFAULT N'default',
+        branch_id NVARCHAR(64) NOT NULL DEFAULT N'default',
+        inventory_method NVARCHAR(16) NOT NULL DEFAULT N'perpetual',
+        costing_method NVARCHAR(24) NOT NULL DEFAULT N'weighted_avg',
+        default_accounts_json NVARCHAR(MAX) NOT NULL,
+        auto_post_policy_json NVARCHAR(MAX) NOT NULL,
+        approval_level NVARCHAR(24) NOT NULL DEFAULT N'manager',
+        version_number INT NOT NULL DEFAULT 1,
+        change_reason NVARCHAR(500) NULL,
+        effective_date DATE NULL,
+        updated_by NVARCHAR(120) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_accounting_engine_config_scope UNIQUE (company_id, branch_id),
+        CONSTRAINT CK_aec_inventory_method CHECK (inventory_method IN (N'perpetual', N'periodic')),
+        CONSTRAINT CK_aec_costing_method CHECK (costing_method IN (N'fifo', N'weighted_avg', N'moving_avg', N'specific_id', N'standard')),
+        CONSTRAINT CK_aec_approval_level CHECK (approval_level IN (N'none', N'accountant', N'manager', N'dual'))
+      );`,
+
+      `IF OBJECT_ID(N'dbo.accounting_operation_rules', N'U') IS NULL
+      CREATE TABLE dbo.accounting_operation_rules (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        operation_code NVARCHAR(64) NOT NULL,
+        title NVARCHAR(160) NOT NULL,
+        module NVARCHAR(32) NOT NULL,
+        inventory_method NVARCHAR(16) NOT NULL DEFAULT N'perpetual',
+        status NVARCHAR(16) NOT NULL DEFAULT N'active',
+        approval_level NVARCHAR(24) NOT NULL DEFAULT N'accountant',
+        version_number INT NOT NULL DEFAULT 1,
+        previous_version INT NULL,
+        change_reason NVARCHAR(500) NULL,
+        effective_date DATE NULL,
+        created_by NVARCHAR(120) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT UQ_aor_code_method UNIQUE (operation_code, inventory_method),
+        CONSTRAINT CK_aor_module CHECK (module IN (N'purchases', N'sales', N'receipts', N'payments', N'contacts', N'inventory')),
+        CONSTRAINT CK_aor_inv_method CHECK (inventory_method IN (N'perpetual', N'periodic', N'both')),
+        CONSTRAINT CK_aor_status CHECK (status IN (N'active', N'inactive')),
+        CONSTRAINT CK_aor_approval CHECK (approval_level IN (N'none', N'accountant', N'manager', N'dual'))
+      );`,
+
+      `IF OBJECT_ID(N'dbo.accounting_operation_rule_lines', N'U') IS NULL
+      CREATE TABLE dbo.accounting_operation_rule_lines (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        rule_id NVARCHAR(64) NOT NULL,
+        line_order INT NOT NULL DEFAULT 1,
+        debit_account_code NVARCHAR(40) NOT NULL,
+        credit_account_code NVARCHAR(40) NOT NULL,
+        amount_source NVARCHAR(64) NOT NULL DEFAULT N'goodsAmount',
+        condition_expr NVARCHAR(200) NULL,
+        formula_expr NVARCHAR(300) NOT NULL DEFAULT N'goodsAmount',
+        description_template NVARCHAR(300) NULL,
+        CONSTRAINT FK_aorl_rule FOREIGN KEY (rule_id) REFERENCES dbo.accounting_operation_rules(id) ON DELETE CASCADE
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_aorl_rule_order' AND object_id = OBJECT_ID(N'dbo.accounting_operation_rule_lines'))
+      CREATE INDEX IX_aorl_rule_order ON dbo.accounting_operation_rule_lines(rule_id, line_order);`,
+
+      `IF OBJECT_ID(N'dbo.accounting_config_versions', N'U') IS NULL
+      CREATE TABLE dbo.accounting_config_versions (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        entity_type NVARCHAR(32) NOT NULL,
+        entity_id NVARCHAR(64) NOT NULL,
+        version_number INT NOT NULL,
+        previous_version INT NULL,
+        change_reason NVARCHAR(500) NOT NULL,
+        effective_date DATE NULL,
+        created_by NVARCHAR(120) NOT NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        snapshot_json NVARCHAR(MAX) NOT NULL,
+        CONSTRAINT CK_acv_entity_type CHECK (entity_type IN (N'general_config', N'operation_rule', N'account'))
+      );`,
+
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_acv_entity_created' AND object_id = OBJECT_ID(N'dbo.accounting_config_versions'))
+      CREATE INDEX IX_acv_entity_created ON dbo.accounting_config_versions(entity_type, entity_id, created_at DESC);`,
+    ],
+  },
+  {
+    version: 11,
+    name: '011_advanced_accounting_control',
+    description:
+      'توسعه موتور حسابداری با نسخه‌بندی کامل قوانین، سناریوهای ایزوله شبیه‌سازی سند و جدول مدیریت مغایرت‌گیری حسابداری و عملیاتی',
+    statements: [
+      // Extend existing accounting_operation_rules (NO duplicate rule tables)
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'company_id') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD company_id NVARCHAR(64) NOT NULL CONSTRAINT DF_aor_company_id DEFAULT N'default';`,
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'effective_from') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD effective_from DATE NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'effective_to') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD effective_to DATE NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'approved_by') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD approved_by NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'approved_at') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD approved_at DATETIME2 NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'previous_version_id') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD previous_version_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_operation_rules', N'rule_status') IS NULL
+        ALTER TABLE dbo.accounting_operation_rules ADD rule_status NVARCHAR(24) NOT NULL CONSTRAINT DF_aor_rule_status DEFAULT N'active';`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_aor_rule_status' AND parent_object_id = OBJECT_ID(N'dbo.accounting_operation_rules'))
+        ALTER TABLE dbo.accounting_operation_rules ADD CONSTRAINT CK_aor_rule_status CHECK (rule_status IN (N'draft', N'pending_approval', N'active', N'deprecated', N'rolled_back'));`,
+
+      // Extend existing accounting_config_versions with full immutable rule versioning columns
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'company_id') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD company_id NVARCHAR(64) NOT NULL CONSTRAINT DF_acv_company_id DEFAULT N'default';`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'rule_code') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD rule_code NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'rule_name') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD rule_name NVARCHAR(160) NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'effective_from') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD effective_from DATE NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'effective_to') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD effective_to DATE NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'approved_by') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD approved_by NVARCHAR(120) NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'approved_at') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD approved_at DATETIME2 NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'previous_version_id') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD previous_version_id NVARCHAR(64) NULL;`,
+      `IF COL_LENGTH(N'dbo.accounting_config_versions', N'rule_status') IS NULL
+        ALTER TABLE dbo.accounting_config_versions ADD rule_status NVARCHAR(24) NOT NULL CONSTRAINT DF_acv_rule_status DEFAULT N'active';`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.check_constraints WHERE name = N'CK_acv_rule_status' AND parent_object_id = OBJECT_ID(N'dbo.accounting_config_versions'))
+        ALTER TABLE dbo.accounting_config_versions ADD CONSTRAINT CK_acv_rule_status CHECK (rule_status IN (N'draft', N'pending_approval', N'active', N'deprecated', N'rolled_back'));`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_acv_company_rule_dates' AND object_id = OBJECT_ID(N'dbo.accounting_config_versions'))
+        CREATE INDEX IX_acv_company_rule_dates ON dbo.accounting_config_versions(company_id, rule_code, effective_from, effective_to);`,
+
+      // Isolated simulation scenarios (MUST NOT mutate live journal_vouchers, sequences, or inventory)
+      `IF OBJECT_ID(N'dbo.AccountingSimulationScenarios', N'U') IS NULL
+      CREATE TABLE dbo.AccountingSimulationScenarios (
+        id NVARCHAR(64) NOT NULL PRIMARY KEY,
+        company_id NVARCHAR(64) NOT NULL DEFAULT N'default',
+        branch_id NVARCHAR(64) NOT NULL DEFAULT N'default',
+        fiscal_period_id NVARCHAR(64) NULL,
+        title NVARCHAR(200) NOT NULL,
+        source_module NVARCHAR(32) NOT NULL,
+        operation_code NVARCHAR(64) NOT NULL,
+        inventory_method NVARCHAR(16) NOT NULL,
+        costing_method NVARCHAR(24) NOT NULL DEFAULT N'weighted_avg',
+        input_json NVARCHAR(MAX) NOT NULL,
+        result_json NVARCHAR(MAX) NOT NULL,
+        rule_version NVARCHAR(64) NOT NULL,
+        created_by NVARCHAR(120) NOT NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        CONSTRAINT CK_sim_inv_method CHECK (inventory_method IN (N'perpetual', N'periodic')),
+        CONSTRAINT CK_sim_module CHECK (source_module IN (N'purchases', N'sales', N'receipts', N'payments', N'contacts', N'inventory'))
+      );`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_sim_company_created' AND object_id = OBJECT_ID(N'dbo.AccountingSimulationScenarios'))
+        CREATE INDEX IX_sim_company_created ON dbo.AccountingSimulationScenarios(company_id, branch_id, created_at DESC);`,
+
+      // Reconciliation results table (all 15 required columns + audit & resolution safeguards)
+      `IF OBJECT_ID(N'dbo.ReconciliationResults', N'U') IS NULL
+      CREATE TABLE dbo.ReconciliationResults (
+        ReconciliationID NVARCHAR(64) NOT NULL PRIMARY KEY,
+        CompanyID NVARCHAR(64) NOT NULL,
+        BranchID NVARCHAR(64) NOT NULL DEFAULT N'default',
+        ReconciliationType NVARCHAR(32) NOT NULL,
+        AccountID NVARCHAR(64) NOT NULL,
+        SourceModule NVARCHAR(32) NOT NULL,
+        SourceBalance DECIMAL(19, 0) NOT NULL DEFAULT 0,
+        AccountingBalance DECIMAL(19, 0) NOT NULL DEFAULT 0,
+        DifferenceAmount DECIMAL(19, 0) NOT NULL DEFAULT 0,
+        ReconciliationDate DATE NOT NULL,
+        Status NVARCHAR(24) NOT NULL DEFAULT N'mismatched',
+        Description NVARCHAR(1000) NULL,
+        ResolutionType NVARCHAR(48) NULL,
+        ResolvedBy NVARCHAR(120) NULL,
+        ResolvedAt DATETIME2 NULL,
+        accountant_note NVARCHAR(1000) NULL,
+        diff_classification NVARCHAR(40) NULL,
+        is_duplicate BIT NOT NULL DEFAULT 0,
+        correction_voucher_id NVARCHAR(64) NULL,
+        approved_by NVARCHAR(120) NULL,
+        approved_at DATETIME2 NULL,
+        source_refs_json NVARCHAR(MAX) NULL,
+        created_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        updated_at DATETIME2 NOT NULL DEFAULT SYSUTCDATETIME(),
+        rv ROWVERSION NOT NULL,
+        CONSTRAINT CK_Recon_Type CHECK (ReconciliationType IN (N'contacts', N'inventory', N'cash', N'bank', N'notes_receivable', N'notes_payable')),
+        CONSTRAINT CK_Recon_Status CHECK (Status IN (N'matched', N'mismatched', N'investigating', N'resolved', N'pending_approval', N'unresolved'))
+      );`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recon_Scope_Date' AND object_id = OBJECT_ID(N'dbo.ReconciliationResults'))
+        CREATE INDEX IX_Recon_Scope_Date ON dbo.ReconciliationResults(CompanyID, BranchID, ReconciliationDate DESC);`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recon_Status_Type' AND object_id = OBJECT_ID(N'dbo.ReconciliationResults'))
+        CREATE INDEX IX_Recon_Status_Type ON dbo.ReconciliationResults(Status, ReconciliationType);`,
+      `IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'IX_Recon_Account' AND object_id = OBJECT_ID(N'dbo.ReconciliationResults'))
+        CREATE INDEX IX_Recon_Account ON dbo.ReconciliationResults(AccountID, ReconciliationDate DESC);`,
+    ],
+  },
 ];
 
 export function computeMigrationChecksum(migration: SqlMigrationDefinition): string {

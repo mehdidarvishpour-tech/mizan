@@ -9,6 +9,7 @@ import type {
   ReportRow,
   ReportSortRule,
 } from '../types/reports';
+import { Decimal, sumDecimals } from '../../shared/decimal';
 import { formatJalaliDate, toPersianDigits } from './format';
 
 const PERSIAN_TO_LATIN: Record<string, string> = {
@@ -293,9 +294,10 @@ export function computeKpiValue(rows: ReportRow[], kpi: ReportKpiConfig): number
     const numKey = kpi.numeratorKey;
     const denKey = kpi.denominatorKey;
     if (!numKey || !denKey) return 0;
-    const numSum = rows.reduce((acc, r) => acc + (Number(r[numKey]) || 0), 0);
-    const denSum = rows.reduce((acc, r) => acc + (Number(r[denKey]) || 0), 0);
-    return denSum > 0 ? (numSum / denSum) * 100 : 0;
+    const numSum = sumDecimals(rows.map((r) => (Number.isFinite(Number(r[numKey])) ? String(r[numKey] ?? 0) : '0')));
+    const denSum = sumDecimals(rows.map((r) => (Number.isFinite(Number(r[denKey])) ? String(r[denKey] ?? 0) : '0')));
+    if (!denSum.isPositive()) return 0;
+    return Number(numSum.div(denSum, 8).mul(Decimal.from(100)).round(2, 'HALF_UP').toString());
   }
 
   const key = kpi.columnKey;
@@ -305,9 +307,11 @@ export function computeKpiValue(rows: ReportRow[], kpi: ReportKpiConfig): number
 
   switch (kpi.agg) {
     case 'sum':
-      return nums.reduce((a, b) => a + b, 0);
-    case 'avg':
-      return nums.reduce((a, b) => a + b, 0) / nums.length;
+      return Number(sumDecimals(nums.map((n) => String(n))).toString());
+    case 'avg': {
+      const total = sumDecimals(nums.map((n) => String(n)));
+      return Number(total.div(Decimal.from(nums.length), 6).round(2, 'HALF_UP').toString());
+    }
     case 'max':
       return Math.max(...nums);
     case 'min':
@@ -371,7 +375,11 @@ export function exportReportToExcel(params: {
     const totalRow = columns.map((col, idx) => {
       if (idx === 0) return 'جمع کل';
       if (!col.summable) return '';
-      return Math.round(rows.reduce((sum, r) => sum + (Number(r[col.key]) || 0), 0));
+      const values = rows.map((r) => {
+        const n = Number(r[col.key]);
+        return Number.isFinite(n) ? String(r[col.key] ?? 0) : '0';
+      });
+      return Number(sumDecimals(values).round(0, 'HALF_UP').toString());
     });
     body.push(totalRow);
   }

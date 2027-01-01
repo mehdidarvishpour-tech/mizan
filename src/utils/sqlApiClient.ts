@@ -476,3 +476,97 @@ export function runApprovedDbRepairsApi(payload: {
     body: JSON.stringify(payload),
   });
 }
+
+// ==================== Centralized Report Engine (PROMPT 04) ====================
+
+export interface ServerReportMetaDto {
+  id: string;
+  title: string;
+  description: string;
+  domain: string;
+  exclusionPolicy: 'EX-ACC' | 'EX-OP' | 'EX-RET' | 'EX-AUD';
+  dateColumnKey?: string;
+  columns: Array<{
+    key: string;
+    label: string;
+    type: 'text' | 'number' | 'currency' | 'percent' | 'date' | 'status';
+    filterable?: boolean;
+    sortable?: boolean;
+    summable?: boolean;
+    suffix?: string;
+    drillDownKey?: string;
+  }>;
+  kpis: Array<{
+    id: string;
+    label: string;
+    agg: string;
+    unit?: 'currency' | 'number' | 'percent';
+  }>;
+  isHeavy: boolean;
+  maxDateSpanDays?: number;
+  requiresSql: boolean;
+}
+
+export interface ServerReportExecutionPayload {
+  dateFrom?: string;
+  dateTo?: string;
+  search?: string;
+  filterMatchMode?: 'all' | 'any';
+  filters?: Array<{
+    columnKey: string;
+    operator: string;
+    value?: string | number | null;
+    valueTo?: string | number | null;
+  }>;
+  sorts?: Array<{
+    columnKey: string;
+    direction: 'asc' | 'desc';
+  }>;
+  pagination?: {
+    page?: number;
+    pageSize?: number;
+  };
+  params?: Record<string, string | number | boolean | null>;
+}
+
+export interface ServerReportExecutionResponseDto {
+  ok: boolean;
+  report?: ServerReportMetaDto;
+  rows?: Array<Record<string, string | number | boolean | null | undefined>>;
+  totals?: Record<string, string>;
+  kpis?: Array<{ id: string; label: string; value: string; unit?: 'currency' | 'number' | 'percent' }>;
+  pagination?: {
+    page: number;
+    pageSize: number;
+    totalRows: number;
+    totalPages: number;
+    hasNextPage: boolean;
+    hasPrevPage: boolean;
+  };
+  meta?: {
+    generatedAt: string;
+    durationMs: number;
+    truncated: boolean;
+    excludedCount: number;
+    dateFrom: string | null;
+    dateTo: string | null;
+    extra?: Record<string, unknown>;
+  };
+  code?: string;
+  error?: string;
+}
+
+export function fetchReportRegistryApi(): Promise<{ ok: boolean; total: number; reports: ServerReportMetaDto[] }> {
+  return apiJson('/api/reports/engine/registry', { method: 'GET' });
+}
+
+export function executeServerReportApi(
+  reportId: string,
+  payload: ServerReportExecutionPayload = {}
+): Promise<ServerReportExecutionResponseDto> {
+  return apiJson(`/api/reports/engine/${encodeURIComponent(reportId)}/execute`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
