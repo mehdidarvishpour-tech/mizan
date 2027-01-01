@@ -95,6 +95,14 @@ import { RemindersView } from './components/RemindersView';
 import { getDashboardVisibleReminders } from './utils/reminders';
 import { ReportsView } from './components/ReportsView';
 import { LoginView } from './components/LoginView';
+import { LandingPageView } from './components/LandingPageView';
+import { StartupSplashScreen } from './components/StartupSplashScreen';
+import {
+  DEFAULT_GITHUB_UPDATE_BRANCH,
+  DEFAULT_GITHUB_UPDATE_REPO,
+  type UpdateStatusResponse,
+  triggerOpenUpdateModal,
+} from './utils/githubUpdateClient';
 import { getAuthHeaders, logoutServerApi } from './utils/sqlApiClient';
 import { SQL_STATUS_CHANGED_EVENT } from './utils/sqlAutoSync';
 import { BackupModal } from './components/BackupModal';
@@ -426,6 +434,16 @@ const StoreWorkspace: React.FC = () => {
   const [authSession, setAuthSession] = useState<ActiveAuthSession | null>(() =>
     loadActiveSession()
   );
+  const [splashDone, setSplashDone] = useState<boolean>(() => {
+    try {
+      return sessionStorage.getItem('mizan_startup_splash_done') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [showLoginForm, setShowLoginForm] = useState(false);
+  const [startupUpdateResult, setStartupUpdateResult] =
+    useState<UpdateStatusResponse | null>(null);
   const [previewUserId, setPreviewUserId] = useState<string | null>(null);
   const [backupModalOpen, setBackupModalOpen] = useState(false);
   const [serverSyncModalOpen, setServerSyncModalOpen] = useState(false);
@@ -1346,8 +1364,66 @@ const StoreWorkspace: React.FC = () => {
   const isMasterChildActive = MASTER_DATA_IDS.has(activeTab);
   const isFinanceChildActive = FINANCE_IDS.has(activeTab);
 
-  // Gate app behind the modern login screen when signed out
+  const effectiveUpdateRepo =
+    state.settings.githubUpdateRepo?.trim() || DEFAULT_GITHUB_UPDATE_REPO;
+  const effectiveUpdateBranch =
+    state.settings.githubUpdateBranch?.trim() || DEFAULT_GITHUB_UPDATE_BRANCH;
+  const effectiveCurrentVersion = state.settings.appVersion?.trim() || '1.0.0';
+  const effectiveLastInstalledTag =
+    state.settings.lastInstalledReleaseTag?.trim() || effectiveCurrentVersion;
+
+  const markSplashFinished = (result: UpdateStatusResponse | null) => {
+    setStartupUpdateResult(result);
+    try {
+      sessionStorage.setItem('mizan_startup_splash_done', '1');
+    } catch {
+      // ignore storage restrictions
+    }
+    setSplashDone(true);
+  };
+
+  // Startup loading splash with live version comparison against mehdidarvishpour-tech/mizan
+  if (!splashDone) {
+    return (
+      <StartupSplashScreen
+        storeName={state.settings.storeName}
+        currentVersion={effectiveCurrentVersion}
+        lastInstalledTag={effectiveLastInstalledTag}
+        repo={effectiveUpdateRepo}
+        branch={effectiveUpdateBranch}
+        onContinue={(res) => {
+          markSplashFinished(res);
+        }}
+        onConfirmUpdate={(res) => {
+          triggerOpenUpdateModal(res);
+          markSplashFinished(res);
+          if (!signedInUser || !effectiveUser || !effectivePermissions) {
+            setShowLoginForm(true);
+          }
+        }}
+      />
+    );
+  }
+
+  // Gate signed-out visitors with the professional landing page -> login view flow
   if (!signedInUser || !effectiveUser || !effectivePermissions) {
+    if (!showLoginForm) {
+      return (
+        <LandingPageView
+          storeName={state.settings.storeName}
+          currentVersion={effectiveCurrentVersion}
+          lastInstalledTag={effectiveLastInstalledTag}
+          repo={effectiveUpdateRepo}
+          branch={effectiveUpdateBranch}
+          initialUpdateCheck={startupUpdateResult}
+          onEnterLogin={() => setShowLoginForm(true)}
+          onConfirmUpdate={(res) => {
+            triggerOpenUpdateModal(res);
+            setShowLoginForm(true);
+          }}
+        />
+      );
+    }
     return (
       <LoginView
         storeName={state.settings.storeName}
@@ -1356,6 +1432,7 @@ const StoreWorkspace: React.FC = () => {
         userGroups={state.userGroups}
         onAuthenticated={handleAuthenticated}
         onCreateInitialUser={createInitialSetupUser}
+        onBackToLanding={() => setShowLoginForm(false)}
       />
     );
   }

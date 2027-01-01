@@ -49,6 +49,7 @@ interface LoginViewProps {
     deviceMode: 'desktop' | 'mobile';
     isFirstSetup: boolean;
   }) => Promise<{ ok: boolean; error?: string; userId?: string }>;
+  onBackToLanding?: () => void;
 }
 
 function getPasswordStrength(password: string): {
@@ -82,6 +83,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   userGroups,
   onAuthenticated,
   onCreateInitialUser,
+  onBackToLanding,
 }) => {
   const activeUsers = useMemo(() => users.filter((u) => u.isActive), [users]);
   const hasAnyLocalPassword = useMemo(
@@ -303,9 +305,20 @@ export const LoginView: React.FC<LoginViewProps> = ({
               </div>
             </div>
           </div>
-          <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
-            {todayFa}
-          </span>
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="text-[11px] text-slate-500 tabular-nums whitespace-nowrap">
+              {todayFa}
+            </span>
+            {onBackToLanding && (
+              <button
+                type="button"
+                onClick={onBackToLanding}
+                className="text-xs font-medium text-teal-800 hover:text-teal-950 underline underline-offset-4 whitespace-nowrap shrink-0"
+              >
+                صفحه معرفی
+              </button>
+            )}
+          </div>
         </header>
 
         {/* Centered Auth Card Content */}

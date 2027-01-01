@@ -31,6 +31,7 @@ import {
 } from './server/sqlManager.ts';
 import type { SqlBatchChange } from './shared/sqlSchema.ts';
 import { checkGithubUpdate, confirmAndRecordUpdate } from './server/updateManager.ts';
+import { listenWithPortFallback } from './server/portFallback.ts';
 import {
   type AdminRemoteCommandType,
   appendNetworkEvent,
@@ -3139,7 +3140,8 @@ app.post('/api/ai/test', async (req: AuthedRequest, res) => {
 // Protect all remaining /api/* endpoints with server-side authentication
 app.use('/api/dropbox', requireMizanAuth);
 app.use('/api/sql', requireMizanAuth);
-app.use('/api/updates', requireMizanAuth);
+// Read-only GET /api/updates/status is public so the startup splash & landing page can check version;
+// mutating POST /api/updates/apply remains authenticated behind requireMizanAuth.
 app.use('/api/network', requireMizanAuth);
 app.use('/api/wordpress', requireMizanAuth);
 app.use('/api/bot', requireMizanAuth);
@@ -3618,7 +3620,7 @@ app.get('/api/updates/status', async (req, res) => {
   res.status(result.ok ? 200 : 502).json(result);
 });
 
-app.post('/api/updates/apply', (req, res) => {
+app.post('/api/updates/apply', requireMizanAuth, (req, res) => {
   if (!isAllowedSqlOrigin(req)) {
     res.status(403).json({ ok: false, error: 'درخواست غیرمجاز (Origin نامعتبر).' });
     return;
@@ -4473,15 +4475,28 @@ async function startServer() {
   const host =
     process.env['HOST']?.trim() ||
     (netCfg.edition === 'server' && netCfg.networkEnabled ? netCfg.listenHost : '127.0.0.1');
-  httpServer.listen(port, host, () => {
-    const proto = tlsCreds ? 'https' : 'http';
-    console.log(`Server listening on ${proto}://${host}:${port} (${netCfg.edition} edition)`);
-    try {
-      botManager.startAllEnabled();
-    } catch {
-      // Bot startup failure must never interrupt main Mizan server
-    }
+  const proto = tlsCreds ? 'https' : 'http';
+  const bindResult = await listenWithPortFallback(httpServer, port, host, {
+    maxRetries: 20,
+    onPortBusy: (busyPort, nextPort) => {
+      console.warn(
+        `[Mizan] پورت ${busyPort} در حال استفاده است؛ تلاش خودکار روی پورت ${nextPort}...`
+      );
+    },
   });
+  if (bindResult.usedFallback) {
+    console.log(
+      `[Mizan] پورت پیش‌فرض ${bindResult.preferredPort} اشغال بود و برنامه روی پورت آزاد ${bindResult.port} اجرا شد.`
+    );
+  }
+  console.log(
+    `Server listening on ${proto}://${host}:${bindResult.port} (${netCfg.edition} edition)`
+  );
+  try {
+    botManager.startAllEnabled();
+  } catch {
+    // Bot startup failure must never interrupt main Mizan server
+  }
 }
 
 startServer();

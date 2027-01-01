@@ -20,6 +20,10 @@ import { useStore } from '../context/StoreContext';
 import type { AppUpdateLogEntry } from '../types/store';
 import { formatJalaliDate, formatNumber, toPersianDigits } from '../utils/format';
 import {
+  DEFAULT_GITHUB_UPDATE_BRANCH,
+  DEFAULT_GITHUB_UPDATE_REPO,
+  OPEN_UPDATE_MODAL_EVENT,
+  PENDING_UPDATE_KEY,
   UPDATE_RESULT_EVENT,
   applyUpdateSmart,
   checkGithubUpdateSmart,
@@ -79,8 +83,8 @@ export const AppUpdateBannerAndModal: React.FC = () => {
     notify,
   } = useStore();
 
-  const repo = state.settings.githubUpdateRepo?.trim() || '';
-  const branch = state.settings.githubUpdateBranch?.trim() || 'main';
+  const repo = state.settings.githubUpdateRepo?.trim() || DEFAULT_GITHUB_UPDATE_REPO;
+  const branch = state.settings.githubUpdateBranch?.trim() || DEFAULT_GITHUB_UPDATE_BRANCH;
   const autoCheck = state.settings.githubAutoCheckUpdates !== false;
   const currentVersion = state.settings.appVersion?.trim() || '1.0.0';
   const lastInstalledTag = state.settings.lastInstalledReleaseTag?.trim() || currentVersion;
@@ -175,8 +179,39 @@ export const AppUpdateBannerAndModal: React.FC = () => {
         setUpdateInfo(null);
       }
     };
+    const onOpenModal = (ev: Event) => {
+      const detail = (ev as CustomEvent<UpdateStatusResponse | undefined>).detail;
+      if (detail && detail.ok && detail.configured && detail.hasUpdate && detail.latestVersion) {
+        setDismissedVersion(null);
+        setUpdateInfo(detail);
+        setModalOpen(true);
+      } else {
+        setModalOpen(true);
+      }
+    };
     window.addEventListener(UPDATE_RESULT_EVENT, onManualResult);
-    return () => window.removeEventListener(UPDATE_RESULT_EVENT, onManualResult);
+    window.addEventListener(OPEN_UPDATE_MODAL_EVENT, onOpenModal);
+
+    // If user confirmed update from the startup splash/landing screen before signing in, open the safe backup-gated modal automatically.
+    try {
+      const pendingRaw = sessionStorage.getItem(PENDING_UPDATE_KEY);
+      if (pendingRaw) {
+        const pending = JSON.parse(pendingRaw) as UpdateStatusResponse;
+        sessionStorage.removeItem(PENDING_UPDATE_KEY);
+        if (pending?.ok && pending.configured && pending.hasUpdate && pending.latestVersion) {
+          setDismissedVersion(null);
+          setUpdateInfo(pending);
+          setModalOpen(true);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    return () => {
+      window.removeEventListener(UPDATE_RESULT_EVENT, onManualResult);
+      window.removeEventListener(OPEN_UPDATE_MODAL_EVENT, onOpenModal);
+    };
   }, []);
 
   useEffect(() => {
@@ -920,8 +955,12 @@ export const GithubUpdateSettingsPanel: React.FC = () => {
     restoreLastPreUpdateBackup,
     notify,
   } = useStore();
-  const [repo, setRepo] = useState(state.settings.githubUpdateRepo || '');
-  const [branch, setBranch] = useState(state.settings.githubUpdateBranch || 'main');
+  const [repo, setRepo] = useState(
+    state.settings.githubUpdateRepo || DEFAULT_GITHUB_UPDATE_REPO
+  );
+  const [branch, setBranch] = useState(
+    state.settings.githubUpdateBranch || DEFAULT_GITHUB_UPDATE_BRANCH
+  );
   const [autoCheck, setAutoCheck] = useState(state.settings.githubAutoCheckUpdates !== false);
   const [checking, setChecking] = useState(false);
   const [checkResult, setCheckResult] = useState<UpdateStatusResponse | null>(null);

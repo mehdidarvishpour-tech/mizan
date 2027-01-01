@@ -79,6 +79,9 @@ function buildGithubHeaders(): Record<string, string> {
   return headers;
 }
 
+export const DEFAULT_GITHUB_UPDATE_REPO = 'mehdidarvishpour-tech/mizan';
+export const DEFAULT_GITHUB_UPDATE_BRANCH = 'main';
+
 export async function checkGithubUpdate(params: {
   repo?: string;
   branch?: string;
@@ -86,14 +89,23 @@ export async function checkGithubUpdate(params: {
   lastInstalledTag?: string;
 }): Promise<GithubUpdateCheckResult> {
   const checkedAt = new Date().toISOString();
-  let repo = String(params.repo || process.env['GITHUB_UPDATE_REPO'] || '')
+  const explicitRepo =
+    params.repo !== undefined ? String(params.repo).trim() : undefined;
+  let repo = String(
+    explicitRepo !== undefined && explicitRepo !== ''
+      ? explicitRepo
+      : process.env['GITHUB_UPDATE_REPO'] || DEFAULT_GITHUB_UPDATE_REPO
+  )
     .trim()
     .replace(/^https?:\/\/(?:www\.)?github\.com\//i, '')
     .replace(/^git@github\.com:/i, '')
     .replace(/\.git(?:\/.*)?$/i, '')
     .replace(/[?#].*$/, '')
     .replace(/\/+$/, '');
-  let branch = String(params.branch || process.env['GITHUB_UPDATE_BRANCH'] || 'main').trim() || 'main';
+  let branch =
+    String(
+      params.branch || process.env['GITHUB_UPDATE_BRANCH'] || DEFAULT_GITHUB_UPDATE_BRANCH
+    ).trim() || DEFAULT_GITHUB_UPDATE_BRANCH;
   const treeMatch = repo.match(/^([^/]+\/[^/]+)\/tree\/(.+)$/i);
   if (treeMatch) {
     repo = treeMatch[1];

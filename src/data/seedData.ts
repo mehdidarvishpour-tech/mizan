@@ -550,6 +550,11 @@ export const DEFAULT_SETTINGS_EXTENDED = {
     ...DEFAULT_SHARING_SETTINGS,
     channels: DEFAULT_SHARING_SETTINGS.channels.map((c) => ({ ...c })),
   },
+
+  // به‌روزرسانی از گیت‌هاب
+  githubUpdateRepo: 'mehdidarvishpour-tech/mizan',
+  githubUpdateBranch: 'main',
+  githubAutoCheckUpdates: true,
 };
 
 export function createSeedData(): StoreState {

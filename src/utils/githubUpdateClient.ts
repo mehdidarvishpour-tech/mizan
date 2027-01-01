@@ -530,7 +530,11 @@ export async function applyUpdateSmart(
   };
 }
 
+export const DEFAULT_GITHUB_UPDATE_REPO = 'mehdidarvishpour-tech/mizan';
+export const DEFAULT_GITHUB_UPDATE_BRANCH = 'main';
 export const UPDATE_RESULT_EVENT = 'mizan:github-update-result';
+export const OPEN_UPDATE_MODAL_EVENT = 'mizan:open-update-modal';
+export const PENDING_UPDATE_KEY = 'mizan_pending_github_update';
 
 export function emitUpdateCheckResult(result: UpdateStatusResponse): void {
   try {
@@ -539,3 +543,16 @@ export function emitUpdateCheckResult(result: UpdateStatusResponse): void {
     // ignore in non-DOM environments
   }
 }
+
+export function triggerOpenUpdateModal(result?: UpdateStatusResponse): void {
+  try {
+    if (result) {
+      sessionStorage.setItem(PENDING_UPDATE_KEY, JSON.stringify(result));
+      emitUpdateCheckResult(result);
+    }
+    window.dispatchEvent(new CustomEvent<UpdateStatusResponse | undefined>(OPEN_UPDATE_MODAL_EVENT, { detail: result }));
+  } catch {
+    // ignore in non-DOM environments
+  }
+}
+
