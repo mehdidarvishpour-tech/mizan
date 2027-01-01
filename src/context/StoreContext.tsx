@@ -155,6 +155,10 @@ import {
 import { loadRawStoreStateSafely } from '../utils/storageGuard';
 import { createTabEditLock, type TabEditLockController } from '../utils/tabLock';
 import { computeInvoiceDeleteStockPlan } from '../utils/invoiceInventory';
+import {
+  applyInvoiceItemsToPriceBatches,
+  reverseInvoiceItemsFromPriceBatches,
+} from '../utils/multiPriceBatches';
 import { DataRecoveryScreen } from '../components/DataRecoveryScreen';
 import {
   type SecondaryDbMeta,
@@ -196,6 +200,11 @@ export interface CreateInvoiceInput {
     serialNumbers?: string[];
     size?: string;
     color?: string;
+    consumerPrice?: number;
+    salePrice?: number;
+    priceBatchId?: string;
+    priceBatchLabel?: string;
+    priceBatchVerified?: boolean;
   }[];
   discount: number;
   taxPercent: number;
@@ -2016,6 +2025,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           serialNumbers: cleanedSerials.length > 0 ? cleanedSerials : undefined,
           size: cleanedSize,
           color: cleanedColor,
+          consumerPrice: row.consumerPrice && row.consumerPrice > 0 ? Math.round(row.consumerPrice) : undefined,
+          salePrice: row.salePrice && row.salePrice > 0 ? Math.round(row.salePrice) : undefined,
+          priceBatchId: row.priceBatchId || undefined,
+          priceBatchLabel: row.priceBatchLabel?.trim() || undefined,
+          priceBatchVerified: row.priceBatchVerified || undefined,
         });
       }
 
@@ -2268,11 +2282,21 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
               contactName: contact.name,
             }
           );
+          const batchPatch = applyInvoiceItemsToPriceBatches(
+            prod,
+            input.type,
+            itemsForProd,
+            {
+              invoiceNumber,
+              date: input.date,
+            }
+          );
           return {
             ...prod,
             stock: prod.stock + delta,
             purchasePrice: latestPurchasePrice.get(prod.id) ?? prod.purchasePrice,
             ...variantPatch,
+            ...batchPatch,
           };
         });
 
@@ -2412,6 +2436,11 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           serialNumbers: raw.serialNumbers?.length ? raw.serialNumbers : undefined,
           size: normalizeVariantToken(raw.size) || undefined,
           color: normalizeVariantToken(raw.color) || undefined,
+          consumerPrice: raw.consumerPrice && raw.consumerPrice > 0 ? Math.round(raw.consumerPrice) : undefined,
+          salePrice: raw.salePrice && raw.salePrice > 0 ? Math.round(raw.salePrice) : undefined,
+          priceBatchId: raw.priceBatchId || undefined,
+          priceBatchLabel: raw.priceBatchLabel?.trim() || undefined,
+          priceBatchVerified: raw.priceBatchVerified || undefined,
         });
       }
 
@@ -2528,6 +2557,12 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 existing.invoiceNumber,
                 oldItems
               ),
+              ...reverseInvoiceItemsFromPriceBatches(
+                patched,
+                existing.type,
+                existing.invoiceNumber,
+                oldItems
+              ),
             };
           }
           const newItems = newByProd.get(prod.id);
@@ -2538,6 +2573,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 invoiceNumber: updated.invoiceNumber,
                 date: updated.date,
                 contactName: contact.name,
+              }),
+              ...applyInvoiceItemsToPriceBatches(patched, updated.type, newItems, {
+                invoiceNumber: updated.invoiceNumber,
+                date: updated.date,
               }),
             };
           }
@@ -2710,10 +2749,17 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             target.invoiceNumber,
             itemsForProd
           );
+          const batchPatch = reverseInvoiceItemsFromPriceBatches(
+            prod,
+            target.type,
+            target.invoiceNumber,
+            itemsForProd
+          );
           return {
             ...prod,
             stock: nextStock,
             ...variantPatch,
+            ...batchPatch,
           };
         });
 

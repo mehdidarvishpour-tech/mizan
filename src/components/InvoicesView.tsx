@@ -82,6 +82,16 @@ import {
   type SupplierInvoiceApplyPayload,
 } from './SupplierInvoiceImportModal';
 import { InvoiceReturnModal } from './InvoiceReturnModal';
+import {
+  MultiPriceSelectorModal,
+  type MultiPriceApplySelection,
+} from './MultiPriceSelectorModal';
+import {
+  buildSampleMultiPriceProduct,
+  getMultiPriceSummary,
+  hasMultipleActivePrices,
+  validateMultiPriceSaleLine,
+} from '../utils/multiPriceBatches';
 
 type SettlementFilter = 'all' | 'settled' | 'partial' | 'unpaid';
 
@@ -94,6 +104,11 @@ interface DraftLine {
   size?: string;
   color?: string;
   serialNumbers?: string[];
+  consumerPrice?: number;
+  salePrice?: number;
+  priceBatchId?: string;
+  priceBatchLabel?: string;
+  priceBatchVerified?: boolean;
 }
 
 interface InvoicesViewProps {
@@ -173,6 +188,12 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
   const [taxPercent, setTaxPercent] = useState<number>(0);
   const [settlementMode, setSettlementMode] = useState<'full' | 'credit' | 'partial'>('full');
   const [partialPaid, setPartialPaid] = useState('');
+  const [multiPriceTarget, setMultiPriceTarget] = useState<{
+    uid: string;
+    product: Product;
+    requestedQty: number;
+    initialBatchId?: string;
+  } | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pos');
   const [notes, setNotes] = useState('');
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
@@ -588,22 +609,34 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       ? state.products.find((p) => p.stock > 0) ?? state.products[0]
       : state.products[0];
     if (!fallbackProduct) return;
+    const uid = `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    const isMp = isSale && hasMultipleActivePrices(fallbackProduct);
     setLines((prev) => [
       ...prev,
       {
-        uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        uid,
         productId: fallbackProduct.id,
         quantity: 1,
         unitPrice: isSale
           ? Number(fallbackProduct.salePrice) || 0
           : Number(fallbackProduct.purchasePrice) || 0,
         lineDiscount: 0,
+        consumerPrice: Number(fallbackProduct.consumerPrice) || Number(fallbackProduct.salePrice) || 0,
+        salePrice: Number(fallbackProduct.salePrice) || 0,
       },
     ]);
+    if (isMp) {
+      setScanFeedback({
+        tone: 'error',
+        text: `کالای «${fallbackProduct.name}» چندقیمتی است! لطفاً قیمت مصرف‌کننده و فروش را بررسی و سری موردنظر را انتخاب کنید.`,
+      });
+      setMultiPriceTarget({ uid, product: fallbackProduct, requestedQty: 1 });
+    }
   };
 
   const handleProductChange = (uid: string, newProductId: string) => {
     const prod = state.products.find((p) => p.id === newProductId);
+    const isMp = Boolean(isSale && prod && hasMultipleActivePrices(prod));
     setLines((prev) =>
       prev.map((l) =>
         l.uid === uid
@@ -615,6 +648,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                   ? Number(prod.salePrice) || 0
                   : Number(prod.purchasePrice) || 0
                 : l.unitPrice,
+              consumerPrice: prod ? Number(prod.consumerPrice) || Number(prod.salePrice) || 0 : undefined,
+              salePrice: prod ? Number(prod.salePrice) || 0 : undefined,
+              priceBatchId: undefined,
+              priceBatchLabel: undefined,
+              priceBatchVerified: false,
               size: undefined,
               color: undefined,
               serialNumbers: undefined,
@@ -623,34 +661,145 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
       )
     );
     setSerialDrafts((prev) => ({ ...prev, [uid]: '' }));
+    if (isMp && prod) {
+      const currentQty = lines.find((x) => x.uid === uid)?.quantity ?? 1;
+      setScanFeedback({
+        tone: 'error',
+        text: `کالای چندقیمتی شناسایی شد: «${prod.name}». قیمت مصرف‌کننده و فروش را بررسی و انتخاب کنید.`,
+      });
+      setMultiPriceTarget({ uid, product: prod, requestedQty: currentQty });
+    }
   };
 
   const addOrIncrementProduct = (prod: Product) => {
+    const isMp = isSale && hasMultipleActivePrices(prod);
     const duplicatePolicy = isSale
       ? state.settings.saleDuplicateItemPolicy ?? 'merge'
       : state.settings.purchaseDuplicateItemPolicy ?? 'merge';
-    const existing = duplicatePolicy === 'merge' ? lines.find((l) => l.productId === prod.id) : undefined;
+    const existing =
+      !isMp && duplicatePolicy === 'merge' ? lines.find((l) => l.productId === prod.id) : undefined;
     if (existing) {
       setLines((prev) =>
         prev.map((l) => (l.uid === existing.uid ? { ...l, quantity: l.quantity + 1 } : l))
       );
       setScanFeedback({ tone: 'success', text: `تعداد «${prod.name}» افزایش یافت.` });
     } else {
+      const uid = `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
       setLines((prev) => [
         ...prev,
         {
-          uid: `ln-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+          uid,
           productId: prod.id,
           quantity: 1,
           unitPrice: isSale ? Number(prod.salePrice) || 0 : Number(prod.purchasePrice) || 0,
           lineDiscount: 0,
+          consumerPrice: Number(prod.consumerPrice) || Number(prod.salePrice) || 0,
+          salePrice: Number(prod.salePrice) || 0,
+          priceBatchVerified: false,
         },
       ]);
-      setScanFeedback({ tone: 'success', text: `«${prod.name}» به فاکتور اضافه شد.` });
+      if (isMp) {
+        setScanFeedback({
+          tone: 'error',
+          text: `هشدار کالای چندقیمتی: «${prod.name}» دارای موجودی با قیمت قدیم و جدید است. لطفاً قیمت مصرف‌کننده و فروش را بررسی و انتخاب کنید.`,
+        });
+        setMultiPriceTarget({ uid, product: prod, requestedQty: 1 });
+      } else {
+        setScanFeedback({ tone: 'success', text: `«${prod.name}» به فاکتور اضافه شد.` });
+      }
     }
     setProductQuery('');
     setProductDropdownOpen(false);
-    barcodeInputRef.current?.focus();
+    if (!isMp) barcodeInputRef.current?.focus();
+  };
+
+  const handleApplyMultiPriceSelection = (selection: MultiPriceApplySelection) => {
+    if (!multiPriceTarget) return;
+    const { uid, product } = multiPriceTarget;
+    if (selection.mode === 'fifo_split' && selection.selections.length > 1) {
+      setLines((prev) => {
+        const idx = prev.findIndex((l) => l.uid === uid);
+        if (idx === -1) return prev;
+        const base = prev[idx];
+        const expanded: DraftLine[] = selection.selections.map((s, i) => ({
+          ...base,
+          uid: i === 0 ? uid : `ln-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 5)}`,
+          quantity: s.quantity,
+          unitPrice: s.salePrice,
+          consumerPrice: s.consumerPrice,
+          salePrice: s.salePrice,
+          priceBatchId: s.batch.id,
+          priceBatchLabel: s.batch.label,
+          priceBatchVerified: true,
+        }));
+        return [...prev.slice(0, idx), ...expanded, ...prev.slice(idx + 1)];
+      });
+      setScanFeedback({
+        tone: 'success',
+        text: `تعداد «${product.name}» بین سری‌های قدیم و جدید تقسیم و قیمت مصرف‌کننده و فروش تأیید شد.`,
+      });
+    } else {
+      const chosen = selection.selections[0];
+      if (!chosen) return;
+      setLines((prev) =>
+        prev.map((l) =>
+          l.uid === uid
+            ? {
+                ...l,
+                quantity: chosen.quantity,
+                unitPrice: chosen.salePrice,
+                consumerPrice: chosen.consumerPrice,
+                salePrice: chosen.salePrice,
+                priceBatchId: chosen.batch.id,
+                priceBatchLabel: chosen.batch.label,
+                priceBatchVerified: true,
+              }
+            : l
+        )
+      );
+      setScanFeedback({
+        tone: 'success',
+        text: `قیمت «${product.name}» از «${chosen.batch.label || 'سری انتخاب‌شده'}» (مصرف‌کننده: ${formatToman(chosen.consumerPrice)} · فروش: ${formatToman(chosen.salePrice)}) انتخاب و تأیید شد.`,
+      });
+    }
+    setMultiPriceTarget(null);
+    setBuilderError('');
+  };
+
+  const handleLoadMultiPriceScenario = () => {
+    let mp = state.products.find((p) => hasMultipleActivePrices(p));
+    if (!mp) {
+      const sample = buildSampleMultiPriceProduct(date);
+      const created = addProduct({
+        sku: sample.sku,
+        barcode: sample.barcode,
+        alternateBarcodes: sample.alternateBarcodes,
+        name: sample.name,
+        category: sample.category,
+        subCategory: sample.subCategory,
+        unit: sample.unit,
+        majorUnit: sample.majorUnit,
+        unitConversionRatio: sample.unitConversionRatio,
+        isActive: sample.isActive,
+        isWeighted: sample.isWeighted,
+        purchasePrice: sample.purchasePrice,
+        salePrice: sample.salePrice,
+        consumerPrice: sample.consumerPrice,
+        stock: sample.stock,
+        minStock: sample.minStock,
+        isTaxable: sample.isTaxable,
+        taxRate: sample.taxRate,
+        warehouseNumber: sample.warehouseNumber,
+        aisleNumber: sample.aisleNumber,
+        shelfNumber: sample.shelfNumber,
+        priceBatches: sample.priceBatches,
+        notes: sample.notes,
+      });
+      mp = created;
+    }
+    if (mp) {
+      addOrIncrementProduct(mp);
+    }
   };
 
   const handleBarcodeOrSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -868,6 +1017,18 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         );
         return;
       }
+      if (isSale && prod && hasMultipleActivePrices(prod) && !l.priceBatchVerified) {
+        setBuilderError(
+          `کالای «${prod.name}» چندقیمتی است؛ لطفاً پیش از ثبت فاکتور فروش، قیمت مصرف‌کننده و قیمت فروش را بررسی و سری موردنظر را انتخاب کنید.`
+        );
+        setMultiPriceTarget({
+          uid: l.uid,
+          product: prod,
+          requestedQty: l.quantity,
+          initialBatchId: l.priceBatchId,
+        });
+        return;
+      }
     }
 
     if (editingInvoiceId) {
@@ -884,6 +1045,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
           size: l.size?.trim() || undefined,
           color: l.color?.trim() || undefined,
           serialNumbers: l.serialNumbers && l.serialNumbers.length > 0 ? l.serialNumbers : undefined,
+          consumerPrice: l.consumerPrice,
+          salePrice: l.salePrice,
+          priceBatchId: l.priceBatchId,
+          priceBatchLabel: l.priceBatchLabel,
+          priceBatchVerified: l.priceBatchVerified,
         })),
         discount: calc.invDiscount,
         taxPercent,
@@ -973,6 +1139,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         size: l.size?.trim() || undefined,
         color: l.color?.trim() || undefined,
         serialNumbers: l.serialNumbers && l.serialNumbers.length > 0 ? l.serialNumbers : undefined,
+        consumerPrice: l.consumerPrice,
+        salePrice: l.salePrice,
+        priceBatchId: l.priceBatchId,
+        priceBatchLabel: l.priceBatchLabel,
+        priceBatchVerified: l.priceBatchVerified,
       })),
       discount: calc.invDiscount,
       taxPercent,
@@ -1703,6 +1874,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                     <span>عکس / PDF / بله</span>
                   </button>
                 )}
+                {isSale && (
+                  <button
+                    type="button"
+                    onClick={handleLoadMultiPriceScenario}
+                    title="افزودن کالای نمونه چندقیمتی (سری قدیم و جدید) برای بررسی و انتخاب قیمت"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-md transition-colors"
+                  >
+                    <span>سناریوی چندقیمتی</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1790,6 +1971,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                         <div className="min-w-0">
                           <div className="flex items-center gap-2 text-xs font-semibold text-slate-900">
                             <span className="truncate">{p.name}</span>
+                            {hasMultipleActivePrices(p) && (
+                              <span className="text-[10px] font-bold text-amber-800 shrink-0">
+                                چندقیمتی ({toPersianDigits(getMultiPriceSummary(p).distinctPriceTierCount)} قیمت)
+                              </span>
+                            )}
                             {p.isActive === false && (
                               <span className="text-[10px] font-medium text-red-600">
                                 (غیرفعال)
@@ -1803,6 +1989,11 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             <span>
                               · موجودی: {toPersianDigits(p.stock)} {p.unit}
                             </span>
+                            {p.consumerPrice && (
+                              <span className="text-amber-800">
+                                · مصرف‌کننده: {formatToman(p.consumerPrice)}
+                              </span>
+                            )}
                           </div>
                         </div>
                         <div className="text-left shrink-0">
@@ -2177,6 +2368,95 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
                             <div className="text-[11px] text-red-600 mt-1">
                               بیشتر از موجودی انبار ({toPersianDigits(selectedProd.stock)}{' '}
                               {selectedProd.unit})
+                            </div>
+                          )}
+
+                          {/* Multi-price batch indicator & verification button (Sale) */}
+                          {isSale && selectedProd && hasMultipleActivePrices(selectedProd) && (() => {
+                            const check = validateMultiPriceSaleLine({
+                              product: selectedProd,
+                              quantity: line.quantity,
+                              unitPrice: line.unitPrice,
+                              consumerPrice: line.consumerPrice,
+                              priceBatchId: line.priceBatchId,
+                              priceBatchVerified: line.priceBatchVerified,
+                            });
+                            return (
+                              <div className="mt-1.5 p-2 rounded-lg border text-[11px] space-y-1 bg-amber-50/70 border-amber-200">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <span className="font-semibold text-amber-900">
+                                    {line.priceBatchVerified
+                                      ? `سری انتخاب‌شده: ${line.priceBatchLabel || 'تأییدشده'} · مصرف‌کننده: ${formatToman(line.consumerPrice || line.unitPrice)}`
+                                      : 'کالای چندقیمتی شناسایی شد — نیازمند بررسی و انتخاب قیمت'}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setMultiPriceTarget({
+                                        uid: line.uid,
+                                        product: selectedProd,
+                                        requestedQty: line.quantity,
+                                        initialBatchId: line.priceBatchId,
+                                      })
+                                    }
+                                    className="px-2 py-0.5 text-[10px] font-semibold text-teal-900 bg-white border border-teal-300 hover:bg-teal-50 rounded"
+                                  >
+                                    {line.priceBatchVerified ? 'تغییر / بررسی قیمت' : 'انتخاب قیمت'}
+                                  </button>
+                                </div>
+                                {check.warnings.map((w, i) => (
+                                  <div key={i} className="text-rose-700">{w}</div>
+                                ))}
+                              </div>
+                            );
+                          })()}
+
+                          {/* Purchase: allow recording new Consumer & Sale price as a distinct price batch */}
+                          {!isSale && selectedProd && (
+                            <div className="mt-1.5 grid grid-cols-2 gap-1.5 text-[10px] bg-slate-50 border border-slate-200 rounded-lg p-1.5">
+                              <label className="space-y-0.5">
+                                <span className="text-slate-600 block">مصرف‌کننده جدید (تومان)</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={line.consumerPrice ?? selectedProd.consumerPrice ?? selectedProd.salePrice ?? ''}
+                                  onChange={(e) =>
+                                    setLines((prev) =>
+                                      prev.map((item) =>
+                                        item.uid === line.uid
+                                          ? { ...item, consumerPrice: Math.max(0, Number(e.target.value) || 0) }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-1.5 py-1 bg-white border border-slate-300 rounded tabular-nums"
+                                />
+                              </label>
+                              <label className="space-y-0.5">
+                                <span className="text-slate-600 block">فروش جدید (تومان)</span>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  value={line.salePrice ?? selectedProd.salePrice ?? ''}
+                                  onChange={(e) =>
+                                    setLines((prev) =>
+                                      prev.map((item) =>
+                                        item.uid === line.uid
+                                          ? { ...item, salePrice: Math.max(0, Number(e.target.value) || 0) }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="w-full px-1.5 py-1 bg-white border border-slate-300 rounded tabular-nums"
+                                />
+                              </label>
+                              {((line.consumerPrice ?? 0) > 0 &&
+                                line.consumerPrice !== (selectedProd.consumerPrice ?? selectedProd.salePrice)) ||
+                              ((line.salePrice ?? 0) > 0 && line.salePrice !== selectedProd.salePrice) ? (
+                                <div className="col-span-2 text-teal-800 font-medium">
+                                  سری قیمتی جدید ایجاد می‌شود؛ موجودی قبلی با قیمت قدیم محفوظ می‌ماند.
+                                </div>
+                              ) : null}
                             </div>
                           )}
                         </td>
@@ -2729,6 +3009,16 @@ export const InvoicesView: React.FC<InvoicesViewProps> = ({
         financialAccounts={state.financialAccounts}
         onClose={() => setReturnTargetInvoice(null)}
         onSubmit={(input) => createInvoiceReturn(input)}
+      />
+
+      {/* Multi-price Batch Detection & Selection Modal */}
+      <MultiPriceSelectorModal
+        open={Boolean(multiPriceTarget)}
+        product={multiPriceTarget?.product ?? null}
+        requestedQty={multiPriceTarget?.requestedQty ?? 1}
+        initialBatchId={multiPriceTarget?.initialBatchId}
+        onClose={() => setMultiPriceTarget(null)}
+        onApply={handleApplyMultiPriceSelection}
       />
 
       {/* Issued Returns History Strip */}

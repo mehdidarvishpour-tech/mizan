@@ -56,6 +56,22 @@ export interface ProductVariantStock {
   priceOverride?: number;
 }
 
+/**
+ * سری/بچ قیمتی برای کالاهای چندقیمتی (نگهداری هم‌زمان موجودی قدیم و جدید با قیمت مصرف‌کننده و فروش مجزا)
+ */
+export interface ProductPriceBatch {
+  id: string;
+  label?: string;
+  purchasePrice: number;
+  salePrice: number;
+  consumerPrice: number;
+  initialQty: number;
+  remainingQty: number;
+  purchaseDate?: string; // YYYY-MM-DD
+  purchaseInvoiceNumber?: string;
+  note?: string;
+}
+
 export interface Product {
   id: string;
   sku: string;
@@ -72,6 +88,8 @@ export interface Product {
   pluCode?: string; // کد ترازو برای کالاهای وزنی
   purchasePrice: number;
   salePrice: number;
+  /** قیمت مصرف‌کننده پایه (درج‌شده روی کالا) */
+  consumerPrice?: number;
   stock: number;
   minStock: number;
   // کنترل سریال، سایز و رنگ
@@ -81,6 +99,8 @@ export interface Product {
   colors?: string[];
   serialNumbers?: ProductSerialRecord[];
   variantStocks?: ProductVariantStock[];
+  // سری‌های قیمتی برای شناسایی و مدیریت موجودی چندقیمتی (قدیم و جدید)
+  priceBatches?: ProductPriceBatch[];
   // اطلاعات مالیاتی
   isTaxable?: boolean;
   taxRate?: number;
@@ -115,6 +135,12 @@ export interface InvoiceItem {
   serialNumbers?: string[];
   size?: string;
   color?: string;
+  /** اطلاعات کالای چندقیمتی: قیمت مصرف‌کننده و سری انتخاب‌شده/ایجادشده */
+  consumerPrice?: number;
+  salePrice?: number;
+  priceBatchId?: string;
+  priceBatchLabel?: string;
+  priceBatchVerified?: boolean;
 }
 
 export type SalesScreenMode = 'simple' | 'restaurant' | 'hypermarket';
